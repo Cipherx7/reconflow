@@ -1,0 +1,179 @@
+{
+  "entities": {
+    "CloudWorkflow": {
+      "title": "CloudWorkflow",
+      "description": "Parent metadata document tracking ownership and latest version number for a workflow's cloud version history in Firestore. Never stores BYOS SSH credentials.",
+      "type": "object",
+      "properties": {
+        "workflowId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Stable identifier matching the workflow ID."
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the authenticated owner."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 140,
+          "description": "Display name of the workflow."
+        },
+        "targetLabel": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Primary target domain or label."
+        },
+        "latestVersionNumber": {
+          "type": "integer",
+          "description": "Monotonically increasing cloud version counter (1..10000)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when cloud tracking began (immutable)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the latest cloud version save."
+        }
+      },
+      "required": [
+        "workflowId",
+        "ownerId",
+        "name",
+        "targetLabel",
+        "latestVersionNumber",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "WorkflowVersion": {
+      "title": "WorkflowVersion",
+      "description": "Immutable cloud version snapshot of a ReconFlow workflow graph, scope, and non-secret settings stored in Firebase Firestore.",
+      "type": "object",
+      "properties": {
+        "versionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique identifier for this version snapshot."
+        },
+        "workflowId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Parent CloudWorkflow document ID."
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the owner."
+        },
+        "versionNumber": {
+          "type": "integer",
+          "description": "Sequential version number (1..10000)."
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160,
+          "description": "Human-readable commit/snapshot message."
+        },
+        "trigger": {
+          "type": "string",
+          "enum": ["manual", "pre_navigate", "restore", "autosave"],
+          "description": "Event that created this snapshot."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 140,
+          "description": "Workflow name at snapshot time."
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 1000,
+          "description": "Workflow description at snapshot time."
+        },
+        "targetLabel": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Primary target label at snapshot time."
+        },
+        "nodeCount": {
+          "type": "integer",
+          "description": "Number of nodes in the snapshot (0..200)."
+        },
+        "edgeCount": {
+          "type": "integer",
+          "description": "Number of edges in the snapshot (0..500)."
+        },
+        "nodes": {
+          "type": "array",
+          "description": "Native list of workflow node definitions (max 200)."
+        },
+        "edges": {
+          "type": "array",
+          "description": "Native list of workflow edge definitions (max 500)."
+        },
+        "scope": {
+          "type": "object",
+          "description": "Native map storing inScope, outOfScope, notes, and authorized flag."
+        },
+        "settings": {
+          "type": "object",
+          "description": "Native map storing non-secret rate limits, timeouts, and schedule."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the snapshot was saved."
+        }
+      },
+      "required": [
+        "versionId",
+        "workflowId",
+        "ownerId",
+        "versionNumber",
+        "label",
+        "trigger",
+        "name",
+        "description",
+        "targetLabel",
+        "nodeCount",
+        "edgeCount",
+        "nodes",
+        "edges",
+        "scope",
+        "settings",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/cloudWorkflows/{workflowId}": {
+      "schema": {
+        "$ref": "#/entities/CloudWorkflow"
+      },
+      "description": "Per-workflow cloud metadata and ownership root for version history."
+    },
+    "/cloudWorkflows/{workflowId}/versions/{versionId}": {
+      "schema": {
+        "$ref": "#/entities/WorkflowVersion"
+      },
+      "description": "Immutable cloud version snapshots belonging to a workflow."
+    }
+  }
+}

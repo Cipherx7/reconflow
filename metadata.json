@@ -1,0 +1,6 @@
+{
+  "name": "ReconFlow",
+  "description": "Visual node-based reconnaissance workflow builder with Bring-Your-Own-Server SSH execution, automated tool onboarding, scope guardrails, and live streaming results.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

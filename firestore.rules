@@ -1,0 +1,229 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---- Phase 3: Hardened Global Primitives ----
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    // ---- Validation Blueprints (Synchronized with firebase-blueprint.json) ----
+    function isValidCloudWorkflow(data, workflowId) {
+      return data.keys().hasAll([
+          'workflowId',
+          'ownerId',
+          'name',
+          'targetLabel',
+          'latestVersionNumber',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'workflowId',
+          'ownerId',
+          'name',
+          'targetLabel',
+          'latestVersionNumber',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.workflowId)
+        && data.workflowId == workflowId
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 140
+        && data.targetLabel is string && data.targetLabel.size() <= 200
+        && data.latestVersionNumber is int && data.latestVersionNumber >= 1 && data.latestVersionNumber <= 10000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidScopeMap(scope) {
+      return scope is map
+        && scope.keys().hasAll(['inScope', 'outOfScope', 'notes', 'authorized'])
+        && scope.keys().hasOnly(['inScope', 'outOfScope', 'notes', 'authorized'])
+        && scope.inScope is list && scope.inScope.size() <= 100
+        && (scope.inScope.size() == 0 || (scope.inScope[0] is string && scope.inScope[0].size() <= 200))
+        && scope.outOfScope is list && scope.outOfScope.size() <= 100
+        && (scope.outOfScope.size() == 0 || (scope.outOfScope[0] is string && scope.outOfScope[0].size() <= 200))
+        && scope.notes is string && scope.notes.size() <= 1000
+        && scope.authorized is bool;
+    }
+
+    function isValidSettingsMap(settings) {
+      return settings is map
+        && settings.keys().hasAll([
+          'schedule',
+          'defaultRate',
+          'concurrencyPerServer',
+          'nodeTimeoutMin',
+          'runTimeoutMin',
+          'notifyOnNew'
+        ])
+        && settings.keys().hasOnly([
+          'schedule',
+          'defaultRate',
+          'concurrencyPerServer',
+          'nodeTimeoutMin',
+          'runTimeoutMin',
+          'notifyOnNew'
+        ])
+        && settings.schedule is string && settings.schedule.size() >= 1 && settings.schedule.size() <= 100
+        && settings.defaultRate is int && settings.defaultRate >= 1 && settings.defaultRate <= 500
+        && settings.concurrencyPerServer is int && settings.concurrencyPerServer >= 1 && settings.concurrencyPerServer <= 20
+        && settings.nodeTimeoutMin is int && settings.nodeTimeoutMin >= 1 && settings.nodeTimeoutMin <= 1440
+        && settings.runTimeoutMin is int && settings.runTimeoutMin >= 1 && settings.runTimeoutMin <= 2880
+        && settings.notifyOnNew is bool;
+    }
+
+    function isValidWorkflowVersion(data, workflowId, versionId) {
+      return data.keys().hasAll([
+          'versionId',
+          'workflowId',
+          'ownerId',
+          'versionNumber',
+          'label',
+          'trigger',
+          'name',
+          'description',
+          'targetLabel',
+          'nodeCount',
+          'edgeCount',
+          'nodes',
+          'edges',
+          'scope',
+          'settings',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'versionId',
+          'workflowId',
+          'ownerId',
+          'versionNumber',
+          'label',
+          'trigger',
+          'name',
+          'description',
+          'targetLabel',
+          'nodeCount',
+          'edgeCount',
+          'nodes',
+          'edges',
+          'scope',
+          'settings',
+          'createdAt'
+        ])
+        && isValidId(data.versionId)
+        && data.versionId == versionId
+        && isValidId(data.workflowId)
+        && data.workflowId == workflowId
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.versionNumber is int && data.versionNumber >= 1 && data.versionNumber <= 10000
+        && data.label is string && data.label.size() >= 1 && data.label.size() <= 160
+        && data.trigger is string && data.trigger in ['manual', 'pre_navigate', 'restore', 'autosave']
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 140
+        && data.description is string && data.description.size() <= 1000
+        && data.targetLabel is string && data.targetLabel.size() <= 200
+        && data.nodeCount is int && data.nodeCount >= 0 && data.nodeCount <= 200
+        && data.edgeCount is int && data.edgeCount >= 0 && data.edgeCount <= 500
+        && data.nodes is list && data.nodes.size() <= 200 && data.nodes.size() == data.nodeCount
+        && (data.nodes.size() == 0 || data.nodes[0] is map)
+        && data.edges is list && data.edges.size() <= 500 && data.edges.size() == data.edgeCount
+        && (data.edges.size() == 0 || data.edges[0] is map)
+        && isValidScopeMap(data.scope)
+        && isValidSettingsMap(data.settings)
+        && data.createdAt is timestamp;
+    }
+
+    // ---- Master Source of Truth: /cloudWorkflows/{workflowId} ----
+    match /cloudWorkflows/{workflowId} {
+      allow get: if isVerifiedUser()
+        && isValidId(workflowId)
+        && existing().ownerId == request.auth.uid;
+
+      allow list: if isVerifiedUser()
+        && existing().ownerId == request.auth.uid;
+
+      allow create: if isVerifiedUser()
+        && isValidId(workflowId)
+        && isValidCloudWorkflow(incoming(), workflowId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(workflowId)
+        && isValidCloudWorkflow(incoming(), workflowId)
+        && existing().ownerId == request.auth.uid
+        && incoming().ownerId == existing().ownerId
+        && incoming().workflowId == existing().workflowId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Record new cloud version & sync workflow metadata
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name',
+            'targetLabel',
+            'latestVersionNumber',
+            'updatedAt'
+          ])
+          && incoming().latestVersionNumber >= existing().latestVersionNumber
+        );
+
+      allow delete: if isVerifiedUser()
+        && isValidId(workflowId)
+        && existing().ownerId == request.auth.uid;
+
+      // ---- Subcollection: /cloudWorkflows/{workflowId}/versions/{versionId} ----
+      match /versions/{versionId} {
+        allow get: if isVerifiedUser()
+          && isValidId(workflowId)
+          && isValidId(versionId)
+          && existing().ownerId == request.auth.uid
+          && get(/databases/$(database)/documents/cloudWorkflows/$(workflowId)).data.ownerId == request.auth.uid;
+
+        allow list: if isVerifiedUser()
+          && existing().ownerId == request.auth.uid;
+
+        allow create: if isVerifiedUser()
+          && isValidId(workflowId)
+          && isValidId(versionId)
+          && isValidWorkflowVersion(incoming(), workflowId, versionId)
+          && incoming().createdAt == request.time
+          && existsAfter(/databases/$(database)/documents/cloudWorkflows/$(workflowId))
+          && getAfter(/databases/$(database)/documents/cloudWorkflows/$(workflowId)).data.ownerId == request.auth.uid;
+
+        // Version snapshots are strictly immutable
+        allow update: if false;
+
+        allow delete: if isVerifiedUser()
+          && isValidId(workflowId)
+          && isValidId(versionId)
+          && existing().ownerId == request.auth.uid
+          && get(/databases/$(database)/documents/cloudWorkflows/$(workflowId)).data.ownerId == request.auth.uid;
+      }
+    }
+  }
+}

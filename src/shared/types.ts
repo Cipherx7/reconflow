@@ -1,0 +1,501 @@
+import type { ZodType } from 'zod';
+
+export type NodeCategory = 'Input' | 'Recon' | 'Scan' | 'Transform' | 'Output';
+
+export type PortType =
+  | 'any'
+  | 'domains'
+  | 'hosts'
+  | 'urls'
+  | 'ips'
+  | 'dns_records'
+  | 'emails'
+  | 'findings'
+  | 'graph';
+
+export type ItemKind =
+  | 'domain'
+  | 'subdomain'
+  | 'host'
+  | 'ip'
+  | 'url'
+  | 'dns_record'
+  | 'email'
+  | 'finding'
+  | 'graph_edge';
+
+export type FindingSeverity = 'info' | 'low' | 'medium' | 'high' | 'critical';
+
+export interface ReconItem {
+  key: string;
+  kind: ItemKind;
+  value: string;
+  rootDomain?: string;
+  source: string;
+  sources: string[];
+  firstSeen: string;
+  metadata?: {
+    statusCode?: number;
+    title?: string;
+    tech?: string[];
+    ip?: string;
+    recordType?: string;
+    recordValue?: string;
+    severity?: FindingSeverity;
+    templateId?: string;
+    templateName?: string;
+    matchedAt?: string;
+    requestSnippet?: string;
+    responseSnippet?: string;
+    relation?: string;
+    targetNode?: string;
+    params?: string[];
+    isJs?: boolean;
+    tags?: string[];
+    [k: string]: unknown;
+  };
+}
+
+export interface PortSpec {
+  id: string;
+  label: string;
+  type: PortType;
+  multiple?: boolean;
+}
+
+export interface InstallRecipe {
+  id: string;
+  method: 'go' | 'pipx' | 'apt' | 'binary';
+  label: string;
+  command: SafeCommand;
+}
+
+export interface ToolSpec {
+  binary: string;
+  versionArgs: string[];
+  versionRegex: string;
+  recipes: InstallRecipe[];
+  postInstall?: SafeCommand;
+}
+
+export interface SafeCommand {
+  binary: string;
+  args: string[];
+  stdinLines?: string[];
+  env?: Record<string, string>;
+  timeoutSec: number;
+  maxOutputBytes: number;
+  workDirRel?: string;
+  redactPatterns?: string[];
+}
+
+export interface FieldDescriptor {
+  key: string;
+  label: string;
+  type: 'text' | 'number' | 'boolean' | 'select' | 'textarea' | 'code' | 'tags';
+  placeholder?: string;
+  help?: string;
+  options?: string[];
+  min?: number;
+  max?: number;
+}
+
+export interface ReconNodePlugin<
+  Cfg extends Record<string, unknown> = Record<string, unknown>,
+  In = ReconItem[],
+  Out = ReconItem,
+> {
+  type: string;
+  category: NodeCategory;
+  label: string;
+  description: string;
+  tool?: ToolSpec;
+  requiresServer: boolean;
+  configSchema: ZodType<Cfg>;
+  defaultConfig: Cfg;
+  fields: FieldDescriptor[];
+  inputs: PortSpec[];
+  outputs: PortSpec[];
+  summarizeConfig(cfg: Cfg): string;
+  buildCommand?(cfg: Cfg, input: In, ctx?: CommandBuildContext): SafeCommand;
+  parseOutput?(stdout: AsyncIterable<string>, sourceNode: string): AsyncIterable<Out>;
+}
+
+export interface CommandBuildContext {
+  runDir: string;
+  providerConfigPath?: string;
+}
+
+export interface ScopeConfig {
+  inScope: string[];
+  outOfScope: string[];
+  notes: string;
+  authorized: boolean;
+  authorizedAt: string | null;
+  authorizedBy: string | null;
+}
+
+export interface NotifyChannelConfig {
+  type: 'discord' | 'slack' | 'telegram' | 'webhook';
+  enabled: boolean;
+  endpointUrl: string;
+}
+
+export interface WorkflowSettings {
+  scopeIn: string[];
+  scopeOut: string[];
+  defaultRate: number;
+  concurrencyPerServer: number;
+  nodeTimeoutMin: number;
+  runTimeoutMin: number;
+  schedule: string; // 'manual' or 5-field cron string
+  notifyOnNew: boolean;
+  notifyChannels: NotifyChannelConfig[];
+  authorizedAckAt: string | null;
+  authorizedAckBy: string | null;
+  defaultServerId: string | null;
+}
+
+export interface WorkspaceRecord {
+  id: string;
+  name: string;
+  ownerId: string;
+  createdAt: string;
+}
+
+export interface WorkflowNodeData {
+  type: string;
+  label: string;
+  serverId: string | null;
+  config: Record<string, unknown>;
+  pinnedInput?: ReconItem[];
+}
+
+export interface WorkflowNodeInstance {
+  id: string;
+  type: string;
+  position: { x: number; y: number };
+  data: WorkflowNodeData;
+}
+
+export interface WorkflowEdgeInstance {
+  id: string;
+  source: string;
+  sourceHandle?: string;
+  target: string;
+  targetHandle?: string;
+}
+
+export interface WorkflowGraph {
+  id: string;
+  workspaceId?: string;
+  name: string;
+  description: string;
+  targetLabel?: string;
+  nodes: WorkflowNodeInstance[];
+  edges: WorkflowEdgeInstance[];
+  scope: ScopeConfig;
+  settings?: WorkflowSettings;
+  scheduleCron?: string | null;
+  createdAt?: string;
+  updatedAt: string;
+  archivedAt?: string | null;
+}
+
+export type ServerStatus = 'online' | 'offline' | 'onboarding' | 'needs_attention';
+
+export interface ToolVersionInfo {
+  installed: boolean;
+  version: string | null;
+  pinnedVersion?: string | null;
+  checkedAt: string;
+  path?: string;
+}
+
+export interface ServerRecord {
+  id: string;
+  workspaceId: string;
+  name: string;
+  host: string;
+  port: number;
+  username: string;
+  authType: 'private_key' | 'password';
+  credentialFingerprint: string;
+  hostKeyFingerprint: string | null;
+  hostKeyTrusted: boolean;
+  jumpHost: string | null;
+  tags: string[];
+  status: ServerStatus;
+  osInfo: string | null;
+  arch: string | null;
+  packageManager: string | null;
+  hasSudo: boolean | null;
+  latencyMs: number | null;
+  onboarded: boolean;
+  maxConcurrency: number;
+  tools: Record<string, ToolVersionInfo>;
+  hasProviderConfig: boolean;
+  lastSeenAt: string | null;
+  createdAt: string;
+}
+
+export interface ServerHealthSummary {
+  serverId: string;
+  name: string;
+  host: string;
+  status: ServerStatus;
+  runningJobs: number;
+  queuedJobs: number;
+  maxConcurrency: number;
+  latencyMs: number | null;
+  loadLabel: string;
+}
+
+export type OnboardingStepStatus = 'pending' | 'running' | 'done' | 'failed' | 'skipped';
+
+export interface OnboardingStepState {
+  id: string;
+  index: number;
+  title: string;
+  status: OnboardingStepStatus;
+  durationMs: number | null;
+  summary: string;
+  logs: string[];
+  fixHint?: string;
+}
+
+export interface OnboardingSession {
+  serverId: string;
+  status: 'idle' | 'running' | 'done' | 'failed';
+  startedAt: string;
+  completedAt: string | null;
+  steps: OnboardingStepState[];
+}
+
+export type NodeRunStatus =
+  | 'idle'
+  | 'queued'
+  | 'installing'
+  | 'running'
+  | 'reconnecting'
+  | 'done'
+  | 'failed'
+  | 'stopped'
+  | 'skipped';
+
+export type WorkflowRunStatus =
+  | 'queued'
+  | 'running'
+  | 'paused'
+  | 'done'
+  | 'failed'
+  | 'stopped';
+
+export type WorkflowDisplayStatus =
+  | 'running'
+  | 'scheduled'
+  | 'idle'
+  | 'failed'
+  | 'completed'
+  | 'needs-attention';
+
+export type RunTrigger = 'manual' | 'schedule' | 'api';
+
+export interface RunCounts {
+  subdomains: number;
+  urls: number;
+  findings: number;
+  emails: number;
+}
+
+export interface LogEntry {
+  id: string;
+  ts: string;
+  nodeId: string;
+  level: 'sys' | 'cmd' | 'install' | 'stdout' | 'stderr' | 'scope' | 'ok' | 'err';
+  message: string;
+}
+
+export interface NodeRunResult {
+  nodeId: string;
+  nodeType: string;
+  nodeLabel: string;
+  serverId: string | null;
+  serverName: string | null;
+  status: NodeRunStatus;
+  progress?: number | null; // 0..1 when tool reports signal, null = indeterminate
+  progressNote?: string | null;
+  queuePosition?: number | null;
+  exitCode?: number | null;
+  remotePid?: number | null;
+  remoteLogPath?: string | null;
+  commandPreview: string | null;
+  startedAt: string | null;
+  finishedAt: string | null;
+  durationMs: number | null;
+  itemCount: number;
+  droppedOutOfScope: number;
+  error: string | null;
+  fixHint: string | null;
+  items: ReconItem[];
+  logs: LogEntry[];
+}
+
+export interface DiffSummary {
+  previousRunId: string | null;
+  added: ReconItem[];
+  removed: ReconItem[];
+  unchangedCount: number;
+}
+
+export interface DiffCounts {
+  subdomains: number;
+  urls: number;
+  findings: number;
+  emails: number;
+  totalAdded: number;
+  totalRemoved: number;
+}
+
+export interface RunRecord {
+  id: string;
+  workspaceId: string;
+  workflowId: string;
+  workflowName: string;
+  status: WorkflowRunStatus;
+  trigger?: RunTrigger;
+  transportMode: 'mock' | 'ssh';
+  startedAt: string;
+  finishedAt: string | null;
+  durationMs: number | null;
+  graphSnapshot: WorkflowGraph;
+  settingsSnapshot?: WorkflowSettings;
+  progress?: number; // 0..100 weighted progress
+  hasIndeterminateActiveNode?: boolean;
+  etaSec?: number | null;
+  nodesDone?: number;
+  nodesTotal?: number;
+  currentNodeLabel?: string | null;
+  failedNodeId?: string | null;
+  failedNodeLabel?: string | null;
+  failedReason?: string | null;
+  counts?: RunCounts;
+  diffCounts?: DiffCounts | null;
+  nodeResults: Record<string, NodeRunResult>;
+  mergedItems: ReconItem[];
+  diff: DiffSummary | null;
+  totalDroppedOutOfScope: number;
+}
+
+export interface WorkflowSummary {
+  id: string;
+  workspaceId: string;
+  name: string;
+  description: string;
+  targetLabel: string;
+  displayStatus: WorkflowDisplayStatus;
+  authorized: boolean;
+  schedule: string;
+  nextScheduledAt: string | null;
+  boundServers: Array<{ id: string; name: string }>;
+  nodeCount: number;
+  createdAt: string;
+  updatedAt: string;
+  archivedAt: string | null;
+  latestRun: {
+    id: string;
+    status: WorkflowRunStatus;
+    trigger: RunTrigger;
+    startedAt: string;
+    finishedAt: string | null;
+    durationMs: number | null;
+    progress: number;
+    hasIndeterminateActiveNode: boolean;
+    etaSec: number | null;
+    nodesDone: number;
+    nodesTotal: number;
+    currentNodeLabel: string | null;
+    failedNodeId: string | null;
+    failedNodeLabel: string | null;
+    failedReason: string | null;
+    counts: RunCounts;
+    diffCounts: DiffCounts | null;
+    totalDroppedOutOfScope: number;
+  } | null;
+}
+
+export type ActivityType =
+  | 'run_started'
+  | 'run_completed'
+  | 'run_failed'
+  | 'run_stopped'
+  | 'node_finished'
+  | 'finding_discovered'
+  | 'server_dropped'
+  | 'tool_installed'
+  | 'schedule_triggered'
+  | 'workflow_created';
+
+export interface ActivityEntry {
+  id: string;
+  workspaceId: string;
+  workflowId: string | null;
+  workflowName?: string | null;
+  runId: string | null;
+  type: ActivityType;
+  message: string;
+  createdAt: string;
+}
+
+export interface WorkspaceDashboardSummary {
+  runningNow: number;
+  queuedNow: number;
+  completed24h: number;
+  failed24h: number;
+  newFindings24h: number;
+  serversOnline: number;
+  serversTotal: number;
+}
+
+export interface AuditEntry {
+  id: string;
+  workspaceId: string;
+  userId: string;
+  userEmail: string;
+  runId: string | null;
+  nodeId: string | null;
+  serverId: string | null;
+  serverName: string | null;
+  action: string;
+  commandRedacted: string;
+  createdAt: string;
+}
+
+export interface RateLimitDefaults {
+  subfinderRate: number;
+  nucleiRate: number;
+  nucleiConcurrency: number;
+  gauThreads: number;
+  httpxThreads: number;
+  defaultTimeoutSec: number;
+  maxOutputMb: number;
+  perServerConcurrency: number;
+}
+
+export interface WorkspaceUser {
+  id: string;
+  email: string;
+  workspaceId: string;
+  role: 'owner' | 'member';
+}
+
+export interface WorkflowTemplate {
+  id: string;
+  name: string;
+  category: string;
+  description: string;
+  estimatedTime: string;
+  nodes: WorkflowNodeInstance[];
+  edges: WorkflowEdgeInstance[];
+  scope: ScopeConfig;
+}

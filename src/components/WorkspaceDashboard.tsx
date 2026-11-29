@@ -1,0 +1,825 @@
+import { useEffect, useMemo, useState } from 'react';
+import {
+  Archive,
+  Copy,
+  Pause,
+  Play,
+  Plus,
+  RotateCcw,
+  Search,
+  Square,
+  X,
+} from 'lucide-react';
+import { formatDurationCompact, formatEtaCompact } from '../shared/progress';
+import { describeSchedule } from '../shared/cron';
+import type { WorkflowDisplayStatus, WorkflowSummary } from '../shared/types';
+import { useReconStore } from '../store/useReconStore';
+
+type FilterChip = 'all' | 'running' | 'scheduled' | 'failed' | 'idle' | 'completed';
+type SortMode = 'recent' | 'name' | 'progress';
+
+function formatRelativeTime(iso: string | null | undefined, nowMs: number): string {
+  if (!iso) return 'never';
+  const diffSec = Math.max(0, Math.round((nowMs - new Date(iso).getTime()) / 1000));
+  if (diffSec < 45) return 'just now';
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
+  return `${Math.floor(diffSec / 86400)}d ago`;
+}
+
+function formatFutureDelta(iso: string | null, nowMs: number): string {
+  if (!iso) return '';
+  const diffSec = Math.max(0, Math.round((new Date(iso).getTime() - nowMs) / 1000));
+  if (diffSec < 60) return 'in <1m';
+  if (diffSec < 3600) return `in ${Math.floor(diffSec / 60)}m`;
+  if (diffSec < 86400) return `in ${Math.floor(diffSec / 3600)}h`;
+  return `in ${Math.floor(diffSec / 86400)}d`;
+}
+
+function StatusPill({ status }: { status: WorkflowDisplayStatus }) {
+  const styles: Record<WorkflowDisplayStatus, string> = {
+    running: 'border-[var(--rf-accent)]/60 text-[var(--rf-accent)] bg-[var(--rf-accent)]/10',
+    completed: 'border-[var(--rf-ok)]/50 text-[var(--rf-ok)] bg-[var(--rf-ok)]/10',
+    failed: 'border-[var(--rf-bad)]/60 text-[var(--rf-bad)] bg-[var(--rf-bad)]/10',
+    scheduled: 'border-[var(--rf-line)] text-[var(--rf-fg)] bg-[var(--rf-panel2)]',
+    idle: 'border-[var(--rf-line)] text-[var(--rf-mut)] bg-transparent',
+    'needs-attention': 'border-[var(--rf-warn)]/60 text-[var(--rf-warn)] bg-[var(--rf-warn)]/10',
+  };
+  return (
+    <span
+      className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border font-mono text-[11px] whitespace-nowrap ${styles[status]}`}
+    >
+      {status === 'running' && (
+        <span className="w-1.5 h-1.5 rounded-full bg-[var(--rf-accent)] animate-pulse" aria-hidden="true" />
+      )}
+      {status}
+    </span>
+  );
+}
+
+function NewWorkflowModal() {
+  const open = useReconStore((s) => s.newWorkflowModalOpen);
+  const setOpen = useReconStore((s) => s.setNewWorkflowModalOpen);
+  const templates = useReconStore((s) => s.templates);
+  const createWorkflow = useReconStore((s) => s.createWorkflow);
+  const openWorkflow = useReconStore((s) => s.openWorkflow);
+
+  const [name, setName] = useState('');
+  const [targetLabel, setTargetLabel] = useState('');
+  const [templateId, setTemplateId] = useState<string>('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  if (!open) return null;
+
+  const handleCreate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!name.trim()) {
+      setError('Workflow name is required.');
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      const wf = await createWorkflow({
+        name: name.trim(),
+        targetLabel: targetLabel.trim() || undefined,
+        templateId: templateId || undefined,
+      });
+      setName('');
+      setTargetLabel('');
+      setTemplateId('');
+      await openWorkflow(wf.id, 'graph');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to create workflow');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-black/65 flex items-center justify-center p-4"
+      onClick={() => setOpen(false)}
+      role="dialog"
+      aria-modal="true"
+      aria-label="New workflow"
+    >
+      <div
+        className="w-full max-w-lg rounded-lg border border-[var(--rf-line)] bg-[var(--rf-panel)] overflow-hidden shadow-2xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="px-5 py-3.5 border-b border-[var(--rf-line)] flex items-center justify-between">
+          <h2 className="text-[15px] font-semibold text-[var(--rf-fg)]">New workflow</h2>
+          <button
+            type="button"
+            onClick={() => setOpen(false)}
+            aria-label="Close modal"
+            className="text-[var(--rf-mut)] hover:text-[var(--rf-fg)]"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+        <form onSubmit={(e) => void handleCreate(e)} className="p-5 space-y-4">
+          {error && (
+            <div className="rounded border border-[var(--rf-bad)]/50 bg-[var(--rf-bad)]/10 px-3 py-2 text-[12px] text-[var(--rf-bad)]">
+              {error}
+            </div>
+          )}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <label className="block text-[12px] text-[var(--rf-mut)]">
+              Workflow name
+              <input
+                type="text"
+                required
+                autoFocus
+                placeholder="e.g. Acme full recon"
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                className="mt-1 block w-full rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-3 py-1.5 text-[13px] text-[var(--rf-fg)] focus:border-[var(--rf-accent)] focus:outline-none"
+              />
+            </label>
+            <label className="block text-[12px] text-[var(--rf-mut)]">
+              Primary target domain
+              <input
+                type="text"
+                placeholder="e.g. acme.example"
+                value={targetLabel}
+                onChange={(e) => setTargetLabel(e.target.value)}
+                className="mt-1 block w-full rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-3 py-1.5 font-mono text-[12.5px] text-[var(--rf-fg)] focus:border-[var(--rf-accent)] focus:outline-none"
+              />
+            </label>
+          </div>
+
+          <div className="space-y-2">
+            <div className="text-[12px] text-[var(--rf-mut)]">Start from</div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-56 overflow-y-auto pr-0.5">
+              <button
+                type="button"
+                onClick={() => setTemplateId('')}
+                className={`text-left rounded-md border p-2.5 transition-colors ${
+                  templateId === ''
+                    ? 'border-[var(--rf-accent)] bg-[var(--rf-panel2)]'
+                    : 'border-[var(--rf-line)] bg-[var(--rf-bg)] hover:border-[var(--rf-mut)]'
+                }`}
+              >
+                <div className="text-[12.5px] font-medium text-[var(--rf-fg)]">Blank starter</div>
+                <div className="text-[11px] text-[var(--rf-mut)] mt-0.5">Target + subfinder ready to wire</div>
+              </button>
+              {templates.map((tpl) => (
+                <button
+                  key={tpl.id}
+                  type="button"
+                  onClick={() => setTemplateId(tpl.id)}
+                  className={`text-left rounded-md border p-2.5 transition-colors ${
+                    templateId === tpl.id
+                      ? 'border-[var(--rf-accent)] bg-[var(--rf-panel2)]'
+                      : 'border-[var(--rf-line)] bg-[var(--rf-bg)] hover:border-[var(--rf-mut)]'
+                  }`}
+                >
+                  <div className="text-[12.5px] font-medium text-[var(--rf-fg)]">{tpl.name}</div>
+                  <div className="text-[11px] text-[var(--rf-mut)] mt-0.5 line-clamp-1">
+                    {tpl.nodes.length} nodes · {tpl.estimatedTime}
+                  </div>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="flex items-center justify-end gap-2 pt-2 border-t border-[var(--rf-line)]">
+            <button
+              type="button"
+              onClick={() => setOpen(false)}
+              className="px-3.5 py-1.5 rounded-md border border-[var(--rf-line)] text-[12.5px] text-[var(--rf-mut)] hover:text-[var(--rf-fg)]"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={busy}
+              className="px-4 py-1.5 rounded-md bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] text-[12.5px] font-medium hover:brightness-105 disabled:opacity-50"
+            >
+              {busy ? 'Creating...' : 'Create workflow'}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}
+
+function WorkflowRowProgress({ wf, nowMs }: { wf: WorkflowSummary; nowMs: number }) {
+  const lr = wf.latestRun;
+
+  if (!wf.authorized && (!lr || wf.displayStatus === 'idle')) {
+    return (
+      <div className="space-y-1.5 min-w-[180px] max-w-[260px]">
+        <div className="h-1.5 w-full rounded-full bg-[var(--rf-line)]/60 overflow-hidden" />
+        <div className="font-mono text-[11px] text-[var(--rf-mut)] truncate">
+          needs authorisation tick before first run
+        </div>
+      </div>
+    );
+  }
+
+  if (lr && (lr.status === 'running' || lr.status === 'paused' || lr.status === 'queued')) {
+    const elapsedMs = Math.max(0, nowMs - new Date(lr.startedAt).getTime());
+    const eta = formatEtaCompact(lr.etaSec);
+    const indeterminate = lr.hasIndeterminateActiveNode;
+    return (
+      <div className="space-y-1.5 min-w-[180px] max-w-[260px]">
+        <div
+          className="h-1.5 w-full rounded-full bg-[var(--rf-line)]/70 overflow-hidden"
+          title={indeterminate ? 'no progress signal from active tool' : `${lr.progress}% weighted completion`}
+        >
+          <div
+            className={`h-full rounded-full transition-all duration-300 ${
+              indeterminate ? 'bg-[var(--rf-accent)]/75 animate-pulse' : 'bg-[var(--rf-accent)]'
+            }`}
+            style={{ width: `${Math.max(indeterminate ? 22 : 4, Math.min(100, lr.progress))}%` }}
+          />
+        </div>
+        <div className="font-mono text-[11px] text-[var(--rf-mut)] tabular-nums truncate">
+          {indeterminate ? (
+            <span title="Active tool does not emit progress metrics">
+              {lr.nodesDone}/{lr.nodesTotal} nodes
+              {lr.currentNodeLabel ? ` · ${lr.currentNodeLabel}` : ''} · {formatDurationCompact(elapsedMs)} · no progress signal
+            </span>
+          ) : (
+            <span>
+              {lr.progress}% · {lr.nodesDone}/{lr.nodesTotal} nodes
+              {lr.currentNodeLabel ? ` · ${lr.currentNodeLabel}` : ''} · {formatDurationCompact(elapsedMs)}
+              {eta ? ` · ${eta}` : ''}
+            </span>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  if (lr && lr.status === 'failed') {
+    const failNode = lr.failedNodeLabel ?? 'node';
+    return (
+      <div className="space-y-1.5 min-w-[180px] max-w-[260px]">
+        <div className="h-1.5 w-full rounded-full bg-[var(--rf-line)]/70 overflow-hidden">
+          <div
+            className="h-full rounded-full bg-[var(--rf-bad)]"
+            style={{ width: `${Math.max(12, Math.min(100, lr.progress))}%` }}
+          />
+        </div>
+        <div className="font-mono text-[11px] text-[var(--rf-bad)] line-clamp-2" title={lr.failedReason ?? ''}>
+          failed at {failNode}: {lr.failedReason || 'execution error'}
+        </div>
+      </div>
+    );
+  }
+
+  if (wf.displayStatus === 'scheduled') {
+    const nextDelta = formatFutureDelta(wf.nextScheduledAt, nowMs);
+    const schedLabel = describeSchedule(wf.schedule).toLowerCase();
+    const lastText = lr?.finishedAt ? `last ${formatRelativeTime(lr.finishedAt, nowMs)}` : 'no prior runs';
+    return (
+      <div className="space-y-1.5 min-w-[180px] max-w-[260px]">
+        <div className="h-1.5 w-full rounded-full bg-[var(--rf-line)]/60 overflow-hidden">
+          {lr?.status === 'done' && <div className="h-full w-full rounded-full bg-[var(--rf-ok)]/50" />}
+        </div>
+        <div className="font-mono text-[11px] text-[var(--rf-mut)] truncate" title={`next run ${nextDelta} · ${schedLabel} · ${lastText}`}>
+          next run {nextDelta} · {schedLabel} · {lastText}
+        </div>
+      </div>
+    );
+  }
+
+  if (lr && lr.status === 'done') {
+    const durMs = Math.max(0, lr.durationMs ?? 0);
+    const dc = lr.diffCounts;
+    const diffParts: string[] = [];
+    if (dc && dc.subdomains > 0) diffParts.push(`+${dc.subdomains} subs`);
+    if (dc && dc.findings > 0) diffParts.push(`+${dc.findings} findings`);
+    return (
+      <div className="space-y-1.5 min-w-[180px] max-w-[260px]">
+        <div className="h-1.5 w-full rounded-full bg-[var(--rf-line)]/60 overflow-hidden">
+          <div className="h-full w-full rounded-full bg-[var(--rf-ok)]" />
+        </div>
+        <div className="font-mono text-[11px] text-[var(--rf-mut)] tabular-nums truncate">
+          finished in {formatDurationCompact(durMs)} · {formatRelativeTime(lr.finishedAt, nowMs)}
+          {diffParts.length > 0 && (
+            <span className="text-[var(--rf-ok)]"> · {diffParts.join(', ')}</span>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-1.5 min-w-[180px] max-w-[260px]">
+      <div className="h-1.5 w-full rounded-full bg-[var(--rf-line)]/60 overflow-hidden" />
+      <div className="font-mono text-[11px] text-[var(--rf-mut)]">ready · never run</div>
+    </div>
+  );
+}
+
+export function WorkspaceDashboard() {
+  const workspace = useReconStore((s) => s.workspace);
+  const summary = useReconStore((s) => s.workspaceSummary);
+  const workflows = useReconStore((s) => s.workflowSummaries);
+  const serversHealth = useReconStore((s) => s.serversHealth);
+  const activities = useReconStore((s) => s.activities);
+  const setNewWorkflowModalOpen = useReconStore((s) => s.setNewWorkflowModalOpen);
+  const openWorkflow = useReconStore((s) => s.openWorkflow);
+  const runWorkflowById = useReconStore((s) => s.runWorkflowById);
+  const pauseRunById = useReconStore((s) => s.pauseRunById);
+  const resumeRunById = useReconStore((s) => s.resumeRunById);
+  const stopRunById = useReconStore((s) => s.stopRunById);
+  const retryRunFromFailedNode = useReconStore((s) => s.retryRunFromFailedNode);
+  const duplicateWorkflow = useReconStore((s) => s.duplicateWorkflow);
+  const archiveWorkflow = useReconStore((s) => s.archiveWorkflow);
+  const setView = useReconStore((s) => s.setView);
+  const setSelectedServerId = useReconStore((s) => s.setSelectedServerId);
+
+  const [search, setSearch] = useState('');
+  const [filter, setFilter] = useState<FilterChip>('all');
+  const [sort, setSort] = useState<SortMode>('recent');
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  // Tick elapsed timers once per second while any workflow is actively running
+  const anyRunning = workflows.some(
+    (w) => w.latestRun?.status === 'running' || w.latestRun?.status === 'queued',
+  );
+  useEffect(() => {
+    const interval = setInterval(() => setNowMs(Date.now()), anyRunning ? 1000 : 15000);
+    return () => clearInterval(interval);
+  }, [anyRunning]);
+
+  const countsByStatus = useMemo(() => {
+    const c = { running: 0, scheduled: 0, failed: 0, idle: 0, completed: 0 };
+    for (const w of workflows) {
+      if (w.displayStatus === 'running') c.running++;
+      else if (w.displayStatus === 'scheduled') c.scheduled++;
+      else if (w.displayStatus === 'failed' || w.displayStatus === 'needs-attention') c.failed++;
+      else if (w.displayStatus === 'completed') c.completed++;
+      else c.idle++;
+    }
+    return c;
+  }, [workflows]);
+
+  const filteredWorkflows = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    const list = workflows.filter((w) => {
+      if (filter !== 'all') {
+        if (filter === 'failed') {
+          if (w.displayStatus !== 'failed' && w.displayStatus !== 'needs-attention') return false;
+        } else if (w.displayStatus !== filter) {
+          return false;
+        }
+      }
+      if (!q) return true;
+      return (
+        w.name.toLowerCase().includes(q) ||
+        w.targetLabel.toLowerCase().includes(q) ||
+        w.boundServers.some((s) => s.name.toLowerCase().includes(q))
+      );
+    });
+
+    return [...list].sort((a, b) => {
+      if (sort === 'name') return a.name.localeCompare(b.name);
+      if (sort === 'progress') {
+        const pa = a.latestRun?.progress ?? -1;
+        const pb = b.latestRun?.progress ?? -1;
+        return pb - pa;
+      }
+      // Recently active: running first, then latest run / updatedAt descending
+      const aRun = a.displayStatus === 'running' ? 1 : 0;
+      const bRun = b.displayStatus === 'running' ? 1 : 0;
+      if (aRun !== bRun) return bRun - aRun;
+      const ta = a.latestRun?.startedAt ?? a.updatedAt;
+      const tb = b.latestRun?.startedAt ?? b.updatedAt;
+      return tb.localeCompare(ta);
+    });
+  }, [workflows, filter, search, sort]);
+
+  const filterChips: Array<{ id: FilterChip; label: string; count?: number }> = [
+    { id: 'all', label: 'All' },
+    { id: 'running', label: 'Running', count: countsByStatus.running },
+    { id: 'scheduled', label: 'Scheduled', count: countsByStatus.scheduled },
+    { id: 'failed', label: 'Failed', count: countsByStatus.failed },
+    { id: 'idle', label: 'Idle', count: countsByStatus.idle },
+    { id: 'completed', label: 'Completed', count: countsByStatus.completed },
+  ];
+
+  return (
+    <div className="flex-1 min-h-0 overflow-y-auto bg-[var(--rf-bg)]" data-testid="workspace-dashboard">
+      <div className="max-w-[1380px] mx-auto px-5 py-6 space-y-5">
+        {/* Workspace Header Row */}
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <h1 className="text-[19px] font-semibold tracking-tight text-[var(--rf-fg)] truncate">
+              {workspace?.name ?? 'Bounty workspace'}
+            </h1>
+            <span className="font-mono text-[11px] text-[var(--rf-mut)] border border-[var(--rf-line)] rounded px-2 py-0.5">
+              {workflows.length} {workflows.length === 1 ? 'workflow' : 'workflows'}
+            </span>
+          </div>
+
+          <div className="flex items-center gap-2.5">
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 absolute left-3 top-2.5 text-[var(--rf-mut)]" aria-hidden="true" />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Search workflows"
+                aria-label="Search workflows"
+                className="w-52 sm:w-64 pl-8 pr-3 py-1.5 rounded-md border border-[var(--rf-line)] bg-[var(--rf-panel)] text-[13px] text-[var(--rf-fg)] placeholder:text-[var(--rf-mut)] focus:border-[var(--rf-accent)] focus:outline-none"
+              />
+            </div>
+            <button
+              type="button"
+              onClick={() => setNewWorkflowModalOpen(true)}
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] text-[13px] font-medium hover:brightness-105 transition-all whitespace-nowrap shrink-0"
+            >
+              <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+              New workflow
+            </button>
+          </div>
+        </div>
+
+        {/* 6-Card KPI Summary Strip */}
+        <section
+          aria-label="Workspace metrics"
+          className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3"
+        >
+          <div className="rounded-lg border border-[var(--rf-line)] bg-[var(--rf-panel)] px-4 py-3.5">
+            <div className="font-mono text-[22px] font-semibold text-[var(--rf-fg)] tabular-nums leading-tight">
+              {summary?.runningNow ?? 0}
+            </div>
+            <div className="mt-1 font-mono text-[11px] text-[var(--rf-mut)]">running now</div>
+          </div>
+          <div className="rounded-lg border border-[var(--rf-line)] bg-[var(--rf-panel)] px-4 py-3.5">
+            <div className="font-mono text-[22px] font-semibold text-[var(--rf-fg)] tabular-nums leading-tight">
+              {summary?.queuedNow ?? 0}
+            </div>
+            <div className="mt-1 font-mono text-[11px] text-[var(--rf-mut)]">queued</div>
+          </div>
+          <div className="rounded-lg border border-[var(--rf-line)] bg-[var(--rf-panel)] px-4 py-3.5">
+            <div className="font-mono text-[22px] font-semibold text-[var(--rf-fg)] tabular-nums leading-tight">
+              {summary?.completed24h ?? 0}
+            </div>
+            <div className="mt-1 font-mono text-[11px] text-[var(--rf-mut)]">completed (24h)</div>
+          </div>
+          <div className="rounded-lg border border-[var(--rf-line)] bg-[var(--rf-panel)] px-4 py-3.5">
+            <div className="font-mono text-[22px] font-semibold text-[var(--rf-fg)] tabular-nums leading-tight">
+              {summary?.failed24h ?? 0}
+            </div>
+            <div className="mt-1 font-mono text-[11px] text-[var(--rf-mut)]">failed (24h)</div>
+          </div>
+          <div className="rounded-lg border border-[var(--rf-line)] bg-[var(--rf-panel)] px-4 py-3.5">
+            <div className="font-mono text-[22px] font-semibold text-[var(--rf-fg)] tabular-nums leading-tight">
+              {summary?.newFindings24h ?? 0}
+            </div>
+            <div className="mt-1 font-mono text-[11px] text-[var(--rf-mut)]">new findings (24h)</div>
+          </div>
+          <div className="rounded-lg border border-[var(--rf-line)] bg-[var(--rf-panel)] px-4 py-3.5">
+            <div className="font-mono text-[22px] font-semibold text-[var(--rf-fg)] tabular-nums leading-tight">
+              {summary?.serversOnline ?? 0}{' '}
+              <span className="text-[var(--rf-mut)] font-normal">/ {summary?.serversTotal ?? 0}</span>
+            </div>
+            <div className="mt-1 font-mono text-[11px] text-[var(--rf-mut)]">servers online</div>
+          </div>
+        </section>
+
+        {/* Filter Chips & Sort Controls */}
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-1.5" role="tablist" aria-label="Filter workflows by status">
+            {filterChips.map((chip) => {
+              const active = filter === chip.id;
+              return (
+                <button
+                  key={chip.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => setFilter(chip.id)}
+                  className={`px-3 py-1 rounded-full text-[12px] font-medium border transition-colors ${
+                    active
+                      ? 'bg-[var(--rf-fg)] text-[var(--rf-bg)] border-[var(--rf-fg)]'
+                      : 'border-[var(--rf-line)] bg-[var(--rf-panel)] text-[var(--rf-mut)] hover:text-[var(--rf-fg)]'
+                  }`}
+                >
+                  {chip.label}
+                  {chip.count !== undefined && (
+                    <span className={`ml-1.5 font-mono text-[11px] ${active ? 'opacity-75' : 'text-[var(--rf-mut)]'}`}>
+                      {chip.count}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+
+          <label className="inline-flex items-center gap-2 text-[12px] text-[var(--rf-mut)]">
+            <span>Sort</span>
+            <select
+              value={sort}
+              onChange={(e) => setSort(e.target.value as SortMode)}
+              className="rounded-md border border-[var(--rf-line)] bg-[var(--rf-panel)] px-2.5 py-1 text-[12px] text-[var(--rf-fg)] focus:border-[var(--rf-accent)] focus:outline-none"
+            >
+              <option value="recent">Recently active</option>
+              <option value="name">Name</option>
+              <option value="progress">Progress</option>
+            </select>
+          </label>
+        </div>
+
+        {/* Main Content Grid: Workflows Table + Right Panel (Servers & Activity) */}
+        <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_280px] gap-4 items-start">
+          {/* Workflow List */}
+          <div className="rounded-lg border border-[var(--rf-line)] bg-[var(--rf-panel)] overflow-hidden">
+            {filteredWorkflows.length === 0 ? (
+              <div className="p-10 text-center space-y-2">
+                <div className="text-[14px] font-medium text-[var(--rf-fg)]">
+                  {workflows.length === 0 ? 'No workflows in this workspace yet' : 'No workflows match your filter'}
+                </div>
+                <p className="text-[12.5px] text-[var(--rf-mut)]">
+                  {workflows.length === 0
+                    ? 'Create a workflow from a recon template or blank canvas to get started.'
+                    : 'Try clearing the search query or switching to the All filter.'}
+                </p>
+                {workflows.length === 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setNewWorkflowModalOpen(true)}
+                    className="mt-2 inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] text-[12.5px] font-medium"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    New workflow
+                  </button>
+                )}
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-[var(--rf-line)] font-mono text-[10.5px] uppercase tracking-wider text-[var(--rf-mut)] bg-[var(--rf-bg)]/40">
+                      <th className="py-2.5 px-3.5 font-medium">Workflow</th>
+                      <th className="py-2.5 px-2.5 font-medium">Status</th>
+                      <th className="py-2.5 px-2.5 font-medium">Progress</th>
+                      <th className="py-2.5 px-2.5 font-medium">Found</th>
+                      <th className="py-2.5 px-3.5 font-medium text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[var(--rf-line)]">
+                    {filteredWorkflows.map((wf) => {
+                      const lr = wf.latestRun;
+                      const isActive = lr?.status === 'running' || lr?.status === 'queued';
+                      const isPaused = lr?.status === 'paused';
+                      const isFailed = lr?.status === 'failed' && Boolean(lr.failedNodeId);
+                      const counts = lr?.counts ?? { subdomains: 0, urls: 0, findings: 0, emails: 0 };
+
+                      return (
+                        <tr
+                          key={wf.id}
+                          data-testid={`workflow-row-${wf.id}`}
+                          className="hover:bg-[var(--rf-panel2)]/40 transition-colors"
+                        >
+                          {/* Workflow Name + Target + Bound Servers */}
+                          <td className="py-3.5 px-3.5 align-middle max-w-[190px]">
+                            <button
+                              type="button"
+                              onClick={() => void openWorkflow(wf.id, 'graph')}
+                              className="text-left group block w-full"
+                            >
+                              <div className="text-[13.5px] font-semibold text-[var(--rf-fg)] group-hover:text-[var(--rf-accent)] transition-colors truncate">
+                                {wf.name}
+                              </div>
+                              <div className="font-mono text-[11.5px] text-[var(--rf-mut)] truncate mt-0.5">
+                                {wf.targetLabel}
+                              </div>
+                              {wf.boundServers.length > 0 && (
+                                <div className="font-mono text-[10.5px] text-[var(--rf-mut)]/80 truncate mt-0.5">
+                                  {wf.boundServers.map((s) => s.name).join(', ')}
+                                </div>
+                              )}
+                            </button>
+                          </td>
+
+                          {/* Status Pill */}
+                          <td className="py-3.5 px-2.5 align-middle">
+                            <StatusPill status={wf.displayStatus} />
+                          </td>
+
+                          {/* Progress Bar + Live Detail */}
+                          <td className="py-3.5 px-2.5 align-middle">
+                            <WorkflowRowProgress wf={wf} nowMs={nowMs} />
+                          </td>
+
+                          {/* Live Counters */}
+                          <td className="py-3.5 px-2.5 align-middle font-mono text-[11.5px] text-[var(--rf-mut)] tabular-nums whitespace-nowrap">
+                            <div>
+                              <span className="text-[var(--rf-fg)]">{counts.subdomains.toLocaleString()}</span> subs
+                            </div>
+                            <div>
+                              <span className="text-[var(--rf-fg)]">{counts.urls.toLocaleString()}</span> URLs
+                            </div>
+                            <div>
+                              <span
+                                className={
+                                  counts.findings > 0 ? 'text-[var(--rf-warn)] font-medium' : 'text-[var(--rf-fg)]'
+                                }
+                              >
+                                {counts.findings.toLocaleString()}
+                              </span>{' '}
+                              findings
+                            </div>
+                          </td>
+
+                          {/* Actions */}
+                          <td className="py-3.5 px-3.5 align-middle text-right whitespace-nowrap">
+                            <div className="inline-flex items-center gap-1">
+                              {isActive ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => void pauseRunById(lr!.id)}
+                                    title="Pause run"
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-[var(--rf-line)] bg-[var(--rf-bg)] text-[12px] text-[var(--rf-fg)] hover:border-[var(--rf-accent)]"
+                                  >
+                                    <Pause className="w-3 h-3" aria-hidden="true" />
+                                    Pause
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => void stopRunById(lr!.id)}
+                                    title="Stop run (SIGTERM -> SIGKILL)"
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-[var(--rf-bad)]/60 bg-[var(--rf-bg)] text-[12px] text-[var(--rf-bad)] hover:bg-[var(--rf-bad)]/10"
+                                  >
+                                    <Square className="w-3 h-3 fill-current" aria-hidden="true" />
+                                    Stop
+                                  </button>
+                                </>
+                              ) : isPaused ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => void resumeRunById(lr!.id)}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-[var(--rf-accent)] text-[12px] text-[var(--rf-accent)] hover:bg-[var(--rf-accent)]/10"
+                                  >
+                                    <Play className="w-3 h-3 fill-current" aria-hidden="true" />
+                                    Resume
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => void stopRunById(lr!.id)}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-[var(--rf-bad)]/60 text-[12px] text-[var(--rf-bad)]"
+                                  >
+                                    Stop
+                                  </button>
+                                </>
+                              ) : isFailed ? (
+                                <button
+                                  type="button"
+                                  onClick={() => void retryRunFromFailedNode(lr!.id)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-[var(--rf-line)] bg-[var(--rf-bg)] text-[12px] text-[var(--rf-fg)] hover:border-[var(--rf-accent)]"
+                                >
+                                  <RotateCcw className="w-3 h-3" aria-hidden="true" />
+                                  Retry from {lr!.failedNodeLabel ?? 'failed'}
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => void runWorkflowById(wf.id)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-[var(--rf-line)] bg-[var(--rf-bg)] text-[12px] text-[var(--rf-fg)] hover:border-[var(--rf-accent)]"
+                                >
+                                  Run
+                                </button>
+                              )}
+
+                              <button
+                                type="button"
+                                onClick={() => void openWorkflow(wf.id, 'graph')}
+                                className="px-2.5 py-1 rounded border border-[var(--rf-line)] bg-[var(--rf-bg)] text-[12px] text-[var(--rf-fg)] hover:border-[var(--rf-accent)]"
+                              >
+                                Open
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={() => void duplicateWorkflow(wf.id)}
+                                title="Duplicate workflow"
+                                aria-label={`Duplicate ${wf.name}`}
+                                className="p-1.5 rounded text-[var(--rf-mut)] hover:text-[var(--rf-fg)] hover:bg-[var(--rf-bg)]"
+                              >
+                                <Copy className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void archiveWorkflow(wf.id)}
+                                title="Archive workflow"
+                                aria-label={`Archive ${wf.name}`}
+                                className="p-1.5 rounded text-[var(--rf-mut)] hover:text-[var(--rf-bad)] hover:bg-[var(--rf-bg)]"
+                              >
+                                <Archive className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+
+          {/* Right Panel: Servers Health + Live Activity Feed */}
+          <aside className="space-y-4">
+            {/* Servers Health */}
+            <div className="rounded-lg border border-[var(--rf-line)] bg-[var(--rf-panel)] p-4">
+              <div className="flex items-center justify-between mb-3">
+                <h2 className="font-mono text-[11px] uppercase tracking-wider text-[var(--rf-mut)]">Servers</h2>
+                <button
+                  type="button"
+                  onClick={() => setView('servers')}
+                  className="font-mono text-[11px] text-[var(--rf-accent)] hover:underline"
+                >
+                  Manage
+                </button>
+              </div>
+              {serversHealth.length === 0 ? (
+                <div className="text-[12px] text-[var(--rf-mut)]">No BYOS servers added yet.</div>
+              ) : (
+                <div className="space-y-2.5">
+                  {serversHealth.map((srv) => {
+                    const statusColor =
+                      srv.status === 'online'
+                        ? 'text-[var(--rf-ok)]'
+                        : srv.status === 'offline'
+                          ? 'text-[var(--rf-bad)]'
+                          : 'text-[var(--rf-warn)]';
+                    return (
+                      <button
+                        key={srv.serverId}
+                        type="button"
+                        onClick={() => {
+                          setSelectedServerId(srv.serverId);
+                          setView('servers');
+                        }}
+                        className="w-full flex items-center justify-between gap-2 text-left py-1 rounded hover:bg-[var(--rf-panel2)]/50 px-1.5 -mx-1.5 transition-colors"
+                      >
+                        <span className="font-mono text-[12.5px] text-[var(--rf-fg)] truncate">{srv.name}</span>
+                        <span className={`font-mono text-[11.5px] whitespace-nowrap tabular-nums ${statusColor}`}>
+                          {srv.status} · {srv.loadLabel}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {/* Live Activity Feed */}
+            <div className="rounded-lg border border-[var(--rf-line)] bg-[var(--rf-panel)] p-4">
+              <div className="flex items-center justify-between mb-3">
+                <h2 className="font-mono text-[11px] uppercase tracking-wider text-[var(--rf-mut)]">Activity</h2>
+                <span className="font-mono text-[10.5px] text-[var(--rf-mut)]">live</span>
+              </div>
+              {activities.length === 0 ? (
+                <div className="text-[12px] text-[var(--rf-mut)]">No recent workspace activity.</div>
+              ) : (
+                <div className="space-y-3 max-h-[420px] overflow-y-auto pr-1">
+                  {activities.slice(0, 15).map((act) => (
+                    <button
+                      key={act.id}
+                      type="button"
+                      onClick={() => {
+                        if (act.workflowId) void openWorkflow(act.workflowId, 'graph');
+                      }}
+                      className="w-full text-left block pb-2.5 border-b border-[var(--rf-line)]/60 last:border-b-0 last:pb-0 hover:opacity-90 transition-opacity"
+                    >
+                      <div
+                        className={`text-[12.5px] leading-snug ${
+                          act.type === 'run_failed' || act.type === 'server_dropped'
+                            ? 'text-[var(--rf-bad)]'
+                            : act.type === 'finding_discovered'
+                              ? 'text-[var(--rf-fg)] font-medium'
+                              : 'text-[var(--rf-fg)]'
+                        }`}
+                      >
+                        {act.message}
+                      </div>
+                      <div className="mt-0.5 font-mono text-[11px] text-[var(--rf-mut)]">
+                        {act.workflowName ?? 'Workspace'} · {formatRelativeTime(act.createdAt, nowMs)}
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          </aside>
+        </div>
+      </div>
+
+      <NewWorkflowModal />
+    </div>
+  );
+}

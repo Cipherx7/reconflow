@@ -1,0 +1,1562 @@
+import crypto from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import { getDownstreamSubgraph, validateAndPlanDag } from '../shared/dag';
+import { runJsInNodeSandbox } from './jsSandboxNode';
+import { getNodePlugin } from '../shared/nodes';
+import { parseTargetList } from '../shared/nodes/inputNodes';
+import { formatItemsExport } from '../shared/nodes/outputNodes';
+import { applyFilterConfig, applyMergeAndDedupe, applySortAndLimit } from '../shared/nodes/transformNodes';
+import { redactSecrets, renderCommandPreview } from '../shared/safeCommand';
+import { ScopeEngine } from '../shared/scope';
+import { getNextCronDate } from '../shared/cron';
+import {
+  computeDiffCounts,
+  computeItemCounts,
+  computeMovingAverageEta,
+  computeWeightedRunProgress,
+  deriveWorkflowStatus,
+  parseToolProgressSignal,
+  type ProgressSample,
+} from '../shared/progress';
+import type {
+  ActivityEntry,
+  ActivityType,
+  DiffSummary,
+  LogEntry,
+  NodeRunResult,
+  ReconItem,
+  RunRecord,
+  RunTrigger,
+  ScopeConfig,
+  ServerHealthSummary,
+  WorkflowGraph,
+  WorkflowSummary,
+  WorkspaceDashboardSummary,
+  WorkspaceRecord,
+} from '../shared/types';
+import { validateSafeWebhookUrl } from './crypto';
+import { db, DEFAULT_USER_EMAIL, DEFAULT_USER_ID, normalizeWorkflowGraph } from './db';
+import { ensureToolInstalled } from './onboarding';
+import {
+  createTransport,
+  SshDisconnectError,
+  type DetachedLaunchInfo,
+  type ExecutionTransport,
+} from './transport';
+
+export interface RunStreamEvent {
+  type: 'snapshot' | 'log' | 'node_update' | 'run_status';
+  runId: string;
+  payload: unknown;
+}
+
+export interface WorkspaceStreamEvent {
+  type: 'workspace_snapshot' | 'workflow_update' | 'activity' | 'servers_health';
+  workspaceId: string;
+  payload: unknown;
+}
+
+export interface WorkspaceSnapshotPayload {
+  workspace: WorkspaceRecord;
+  summary: WorkspaceDashboardSummary;
+  workflows: WorkflowSummary[];
+  serversHealth: ServerHealthSummary[];
+  activities: ActivityEntry[];
+}
+
+interface ActiveRunControl {
+  abortController: AbortController;
+  paused: boolean;
+  resumeResolvers: Array<() => void>;
+  transport: ExecutionTransport;
+  workspaceId: string;
+  detachedHandles: Map<string, { serverId: string; handle: DetachedLaunchInfo }>;
+}
+
+const runBus = new EventEmitter();
+runBus.setMaxListeners(100);
+const workspaceBus = new EventEmitter();
+workspaceBus.setMaxListeners(100);
+const activeRuns = new Map<string, ActiveRunControl>();
+const liveRunCache = new Map<string, RunRecord>();
+
+// ---- Global Cross-Workflow Per-Server Concurrency Queue ----
+class ServerConcurrencyPool {
+  private active = new Map<string, number>();
+  private queues = new Map<string, Array<{ onPositionChange?: (pos: number) => void; resolve: () => void }>>();
+
+  getStats(serverId: string): { runningJobs: number; queuedJobs: number } {
+    return {
+      runningJobs: this.active.get(serverId) ?? 0,
+      queuedJobs: this.queues.get(serverId)?.length ?? 0,
+    };
+  }
+
+  async acquire(
+    serverId: string,
+    maxConcurrency: number,
+    onPositionChange?: (pos: number) => void,
+    signal?: AbortSignal,
+  ): Promise<() => void> {
+    const cap = Math.max(1, maxConcurrency);
+    const cur = this.active.get(serverId) ?? 0;
+    if (cur < cap) {
+      this.active.set(serverId, cur + 1);
+      onPositionChange?.(0);
+      return () => this.release(serverId);
+    }
+
+    let queue = this.queues.get(serverId);
+    if (!queue) {
+      queue = [];
+      this.queues.set(serverId, queue);
+    }
+
+    await new Promise<void>((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(new Error('Aborted while queued'));
+        return;
+      }
+      const entry = { onPositionChange, resolve };
+      queue!.push(entry);
+      this.notifyPositions(serverId);
+
+      const onAbort = () => {
+        const idx = queue!.indexOf(entry);
+        if (idx >= 0) {
+          queue!.splice(idx, 1);
+          this.notifyPositions(serverId);
+        }
+        reject(new Error('Aborted while queued'));
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+      const origResolve = entry.resolve;
+      entry.resolve = () => {
+        signal?.removeEventListener('abort', onAbort);
+        origResolve();
+      };
+    });
+
+    this.active.set(serverId, (this.active.get(serverId) ?? 0) + 1);
+    onPositionChange?.(0);
+    return () => this.release(serverId);
+  }
+
+  private release(serverId: string): void {
+    const cur = this.active.get(serverId) ?? 0;
+    this.active.set(serverId, Math.max(0, cur - 1));
+    const queue = this.queues.get(serverId);
+    if (queue && queue.length > 0) {
+      const next = queue.shift()!;
+      this.notifyPositions(serverId);
+      next.resolve();
+    }
+  }
+
+  private notifyPositions(serverId: string): void {
+    const queue = this.queues.get(serverId);
+    if (!queue) return;
+    queue.forEach((entry, idx) => entry.onPositionChange?.(idx + 1));
+  }
+}
+
+export const globalServerPool = new ServerConcurrencyPool();
+
+// ---- Workspace Summaries & Live Bus ----
+export function buildServersHealth(workspaceId: string): ServerHealthSummary[] {
+  const servers = db.listServers(workspaceId);
+  return servers.map((s) => {
+    const q = globalServerPool.getStats(s.id);
+    const loadLabel =
+      q.queuedJobs > 0
+        ? `${q.runningJobs} jobs · ${q.queuedJobs} queued`
+        : `${q.runningJobs} ${q.runningJobs === 1 ? 'job' : 'jobs'}`;
+    return {
+      serverId: s.id,
+      name: s.name,
+      host: s.host,
+      status: s.status,
+      runningJobs: q.runningJobs,
+      queuedJobs: q.queuedJobs,
+      maxConcurrency: s.maxConcurrency,
+      latencyMs: s.latencyMs,
+      loadLabel,
+    };
+  });
+}
+
+function getLatestRunForWorkflowLiveFirst(workspaceId: string, workflowId: string): RunRecord | null {
+  let liveMatch: RunRecord | null = null;
+  for (const r of liveRunCache.values()) {
+    if (r.workspaceId === workspaceId && r.workflowId === workflowId) {
+      if (!liveMatch || r.startedAt > liveMatch.startedAt) {
+        liveMatch = r;
+      }
+    }
+  }
+  if (liveMatch) return liveMatch;
+  return db.getLatestRunForWorkflow(workspaceId, workflowId);
+}
+
+export function buildWorkflowSummary(workspaceId: string, wf: WorkflowGraph): WorkflowSummary {
+  const normalized = normalizeWorkflowGraph(wf, workspaceId);
+  const latest = getLatestRunForWorkflowLiveFirst(workspaceId, normalized.id);
+  const servers = db.listServers(workspaceId);
+  const serverMap = new Map(servers.map((s) => [s.id, s]));
+
+  const boundMap = new Map<string, { id: string; name: string }>();
+  for (const node of normalized.nodes) {
+    if (node.data.serverId) {
+      const srv = serverMap.get(node.data.serverId);
+      boundMap.set(node.data.serverId, { id: node.data.serverId, name: srv?.name ?? node.data.serverId });
+    }
+  }
+
+  const schedule = normalized.settings?.schedule ?? 'manual';
+  const nextDate = schedule !== 'manual' ? getNextCronDate(schedule, new Date()) : null;
+  const displayStatus = deriveWorkflowStatus(normalized, latest);
+
+  let latestRunSummary: WorkflowSummary['latestRun'] = null;
+  if (latest) {
+    const weighted = computeWeightedRunProgress(latest.nodeResults);
+    const counts = latest.counts ?? computeItemCounts(latest.mergedItems);
+    const failedNode = Object.values(latest.nodeResults).find((n) => n.status === 'failed');
+    latestRunSummary = {
+      id: latest.id,
+      status: latest.status,
+      trigger: latest.trigger ?? 'manual',
+      startedAt: latest.startedAt,
+      finishedAt: latest.finishedAt,
+      durationMs: latest.durationMs,
+      progress: latest.status === 'done' ? 100 : (latest.progress ?? weighted.progress),
+      hasIndeterminateActiveNode: latest.hasIndeterminateActiveNode ?? weighted.hasIndeterminateActiveNode,
+      etaSec: latest.etaSec ?? null,
+      nodesDone: latest.nodesDone ?? weighted.nodesDone,
+      nodesTotal: latest.nodesTotal ?? weighted.nodesTotal,
+      currentNodeLabel: latest.currentNodeLabel ?? weighted.currentNodeLabel,
+      failedNodeId: latest.failedNodeId ?? failedNode?.nodeId ?? null,
+      failedNodeLabel: latest.failedNodeLabel ?? failedNode?.nodeLabel ?? null,
+      failedReason: latest.failedReason ?? failedNode?.error ?? null,
+      counts,
+      diffCounts: latest.diffCounts ?? (latest.diff ? computeDiffCounts(latest.diff) : null),
+      totalDroppedOutOfScope: latest.totalDroppedOutOfScope,
+    };
+  }
+
+  return {
+    id: normalized.id,
+    workspaceId,
+    name: normalized.name,
+    description: normalized.description,
+    targetLabel: normalized.targetLabel ?? 'unassigned target',
+    displayStatus,
+    authorized: Boolean(normalized.scope.authorized && normalized.settings?.authorizedAckAt),
+    schedule,
+    nextScheduledAt: nextDate ? nextDate.toISOString() : null,
+    boundServers: Array.from(boundMap.values()),
+    nodeCount: normalized.nodes.length,
+    createdAt: normalized.createdAt ?? normalized.updatedAt,
+    updatedAt: normalized.updatedAt,
+    archivedAt: normalized.archivedAt ?? null,
+    latestRun: latestRunSummary,
+  };
+}
+
+export function buildWorkspaceSnapshot(workspaceId: string, includeArchived = false): WorkspaceSnapshotPayload {
+  const workspace = db.getWorkspace(workspaceId);
+  const workflows = db.listWorkflows(workspaceId, { includeArchived });
+  const workflowSummaries = workflows.map((wf) => buildWorkflowSummary(workspaceId, wf));
+  const serversHealth = buildServersHealth(workspaceId);
+  const activities = db.listActivities(workspaceId, 35);
+
+  const recentRuns = db.listRuns(workspaceId, 200);
+  const cutoff24h = Date.now() - 24 * 60 * 60 * 1000;
+  let runningNow = 0;
+  let queuedNow = 0;
+  let completed24h = 0;
+  let failed24h = 0;
+  let newFindings24h = 0;
+
+  // Deduplicate active live runs against DB rows
+  const seenRunIds = new Set<string>();
+  const allRuns: RunRecord[] = [];
+  for (const r of liveRunCache.values()) {
+    if (r.workspaceId === workspaceId) {
+      seenRunIds.add(r.id);
+      allRuns.push(r);
+    }
+  }
+  for (const r of recentRuns) {
+    if (!seenRunIds.has(r.id)) {
+      allRuns.push(r);
+    }
+  }
+
+  for (const r of allRuns) {
+    const startedMs = new Date(r.startedAt).getTime();
+    if (r.status === 'running' || r.status === 'paused') runningNow++;
+    if (r.status === 'queued') queuedNow++;
+    if (startedMs >= cutoff24h) {
+      if (r.status === 'done') {
+        completed24h++;
+        const fCount = r.diffCounts ? r.diffCounts.findings : (r.counts?.findings ?? 0);
+        newFindings24h += fCount;
+      } else if (r.status === 'failed') {
+        failed24h++;
+      }
+    }
+  }
+
+  // Also include queued remote nodes across servers
+  for (const sh of serversHealth) {
+    queuedNow += sh.queuedJobs;
+  }
+
+  const summary: WorkspaceDashboardSummary = {
+    runningNow,
+    queuedNow,
+    completed24h,
+    failed24h,
+    newFindings24h,
+    serversOnline: serversHealth.filter((s) => s.status === 'online').length,
+    serversTotal: serversHealth.length,
+  };
+
+  return {
+    workspace,
+    summary,
+    workflows: workflowSummaries,
+    serversHealth,
+    activities,
+  };
+}
+
+export function subscribeWorkspace(
+  workspaceId: string,
+  listener: (evt: WorkspaceStreamEvent) => void,
+): () => void {
+  const channel = `ws:${workspaceId}`;
+  workspaceBus.on(channel, listener);
+  listener({
+    type: 'workspace_snapshot',
+    workspaceId,
+    payload: buildWorkspaceSnapshot(workspaceId),
+  });
+  return () => workspaceBus.off(channel, listener);
+}
+
+export function emitWorkspaceWorkflowUpdate(workspaceId: string, workflowId: string): void {
+  const wf = db.getWorkflow(workspaceId, workflowId);
+  if (!wf) return;
+  const summary = buildWorkflowSummary(workspaceId, wf);
+  workspaceBus.emit(`ws:${workspaceId}`, {
+    type: 'workflow_update',
+    workspaceId,
+    payload: {
+      workflow: summary,
+      summary: buildWorkspaceSnapshot(workspaceId).summary,
+      serversHealth: buildServersHealth(workspaceId),
+    },
+  } satisfies WorkspaceStreamEvent);
+}
+
+export function emitWorkspaceServersHealth(workspaceId: string): void {
+  workspaceBus.emit(`ws:${workspaceId}`, {
+    type: 'servers_health',
+    workspaceId,
+    payload: buildServersHealth(workspaceId),
+  } satisfies WorkspaceStreamEvent);
+}
+
+export function recordWorkspaceActivity(entry: Omit<ActivityEntry, 'id' | 'createdAt'>): ActivityEntry {
+  const saved = db.appendActivity(entry);
+  workspaceBus.emit(`ws:${entry.workspaceId}`, {
+    type: 'activity',
+    workspaceId: entry.workspaceId,
+    payload: saved,
+  } satisfies WorkspaceStreamEvent);
+  return saved;
+}
+
+// ---- Per-Run SSE Subscriptions ----
+export function subscribeRun(runId: string, listener: (evt: RunStreamEvent) => void): () => void {
+  const channel = `run:${runId}`;
+  runBus.on(channel, listener);
+  const current = liveRunCache.get(runId);
+  if (current) {
+    listener({ type: 'snapshot', runId, payload: current });
+  }
+  return () => runBus.off(channel, listener);
+}
+
+function emitEvent(runId: string, type: RunStreamEvent['type'], payload: unknown): void {
+  runBus.emit(`run:${runId}`, { type, runId, payload } satisfies RunStreamEvent);
+}
+
+export function pauseRun(runId: string): boolean {
+  const ctrl = activeRuns.get(runId);
+  if (!ctrl) return false;
+  ctrl.paused = true;
+  const run = liveRunCache.get(runId);
+  if (run && run.status === 'running') {
+    run.status = 'paused';
+    db.saveRun(run);
+    emitEvent(runId, 'run_status', { status: 'paused' });
+    emitWorkspaceWorkflowUpdate(run.workspaceId, run.workflowId);
+  }
+  return true;
+}
+
+export function resumeRun(runId: string): boolean {
+  const ctrl = activeRuns.get(runId);
+  if (!ctrl) return false;
+  ctrl.paused = false;
+  while (ctrl.resumeResolvers.length > 0) {
+    ctrl.resumeResolvers.shift()?.();
+  }
+  const run = liveRunCache.get(runId);
+  if (run && run.status === 'paused') {
+    run.status = 'running';
+    db.saveRun(run);
+    emitEvent(runId, 'run_status', { status: 'running' });
+    emitWorkspaceWorkflowUpdate(run.workspaceId, run.workflowId);
+  }
+  return true;
+}
+
+export function stopRun(runId: string): boolean {
+  const ctrl = activeRuns.get(runId);
+  if (!ctrl) return false;
+  ctrl.paused = false;
+  while (ctrl.resumeResolvers.length > 0) {
+    ctrl.resumeResolvers.shift()?.();
+  }
+  ctrl.abortController.abort();
+
+  // Terminate any detached remote process groups cleanly (SIGTERM -> SIGKILL)
+  for (const { serverId, handle } of ctrl.detachedHandles.values()) {
+    const server = db.getServer(ctrl.workspaceId, serverId);
+    const secrets = server ? db.getServerDecryptedSecrets(ctrl.workspaceId, serverId) : null;
+    if (server && secrets) {
+      void ctrl.transport.stopRemoteProcessGroup(server, secrets, handle.remotePid).catch(() => undefined);
+    }
+  }
+
+  const run = liveRunCache.get(runId);
+  if (run) {
+    run.status = 'stopped';
+    run.finishedAt = new Date().toISOString();
+    run.durationMs = Date.now() - new Date(run.startedAt).getTime();
+    db.saveRun(run);
+    emitEvent(runId, 'run_status', { status: 'stopped' });
+    recordWorkspaceActivity({
+      workspaceId: run.workspaceId,
+      workflowId: run.workflowId,
+      workflowName: run.workflowName,
+      runId: run.id,
+      type: 'run_stopped',
+      message: `Stopped run ${run.id} on ${run.workflowName}`,
+    });
+    emitWorkspaceWorkflowUpdate(run.workspaceId, run.workflowId);
+  }
+  return true;
+}
+
+async function waitIfPaused(ctrl: ActiveRunControl): Promise<void> {
+  if (!ctrl.paused) return;
+  await new Promise<void>((resolve) => {
+    ctrl.resumeResolvers.push(resolve);
+  });
+}
+
+class LineStream implements AsyncIterable<string> {
+  private buffer: string[] = [];
+  private waiters: Array<(r: IteratorResult<string>) => void> = [];
+  private closed = false;
+
+  push(line: string): void {
+    if (this.closed) return;
+    const waiter = this.waiters.shift();
+    if (waiter) {
+      waiter({ value: line, done: false });
+    } else {
+      this.buffer.push(line);
+    }
+  }
+
+  end(): void {
+    if (this.closed) return;
+    this.closed = true;
+    while (this.waiters.length > 0) {
+      this.waiters.shift()?.({ value: undefined as unknown as string, done: true });
+    }
+  }
+
+  [Symbol.asyncIterator](): AsyncIterator<string> {
+    return {
+      next: () => {
+        if (this.buffer.length > 0) {
+          return Promise.resolve({ value: this.buffer.shift()!, done: false });
+        }
+        if (this.closed) {
+          return Promise.resolve({ value: undefined as unknown as string, done: true });
+        }
+        return new Promise((resolve) => {
+          this.waiters.push(resolve);
+        });
+      },
+    };
+  }
+}
+
+export function computeDiffAgainstPrevious(currentItems: ReconItem[], previousRun: RunRecord | null): DiffSummary {
+  if (!previousRun) {
+    return {
+      previousRunId: null,
+      added: currentItems,
+      removed: [],
+      unchangedCount: 0,
+    };
+  }
+  const prevMap = new Map(previousRun.mergedItems.map((i) => [i.key, i]));
+  const curMap = new Map(currentItems.map((i) => [i.key, i]));
+  const added: ReconItem[] = [];
+  const removed: ReconItem[] = [];
+  let unchangedCount = 0;
+
+  for (const [k, item] of curMap.entries()) {
+    if (prevMap.has(k)) unchangedCount++;
+    else added.push(item);
+  }
+  for (const [k, item] of prevMap.entries()) {
+    if (!curMap.has(k)) removed.push(item);
+  }
+
+  return {
+    previousRunId: previousRun.id,
+    added,
+    removed,
+    unchangedCount,
+  };
+}
+
+export interface StartRunOptions {
+  workspaceId: string;
+  userId: string;
+  userEmail: string;
+  graph: WorkflowGraph;
+  transport?: ExecutionTransport;
+  mode?: 'all' | 'from_node' | 'single_node';
+  targetNodeId?: string;
+  pinnedInput?: ReconItem[];
+  carryOverNodeResults?: Record<string, NodeRunResult>;
+  trigger?: RunTrigger;
+  waitForCompletion?: boolean;
+  fastReconnectBackoff?: boolean;
+}
+
+export async function startWorkflowRun(options: StartRunOptions): Promise<RunRecord> {
+  const {
+    workspaceId,
+    userId,
+    userEmail,
+    mode = 'all',
+    targetNodeId,
+    pinnedInput,
+    carryOverNodeResults,
+    trigger = 'manual',
+    fastReconnectBackoff = false,
+  } = options;
+
+  const graph = normalizeWorkflowGraph(options.graph, workspaceId);
+
+  if (!graph.scope.authorized || !graph.settings?.authorizedAckAt) {
+    throw new Error(
+      'Authorization acknowledgement is required before running this workflow. Tick "I am authorised to test these targets" in Workflow Settings.',
+    );
+  }
+
+  const servers = db.listServers(workspaceId);
+  const serverMap = new Map(servers.map((s) => [s.id, s]));
+  const serverIds = new Set(servers.map((s) => s.id));
+
+  let targetNodeIds: Set<string> | undefined;
+  if (mode === 'single_node' && targetNodeId) {
+    targetNodeIds = new Set([targetNodeId]);
+  } else if (mode === 'from_node' && targetNodeId) {
+    targetNodeIds = getDownstreamSubgraph(graph.edges, targetNodeId);
+  }
+
+  const plan = validateAndPlanDag(graph, { serverIds, targetNodeIds });
+  if (!plan.valid) {
+    const first = plan.errors[0]!;
+    throw new Error(`${first.message} ${first.fixHint}`);
+  }
+
+  const wsSettings = db.getSettings(workspaceId);
+  const transport = options.transport ?? createTransport(wsSettings.transportMode);
+
+  const runId = `run-${crypto.randomUUID().slice(0, 8)}`;
+  const startedAt = new Date().toISOString();
+
+  const nodeResults: Record<string, NodeRunResult> = {};
+  const nodeOutputs = new Map<string, ReconItem[]>();
+
+  for (const node of graph.nodes) {
+    const srv = node.data.serverId ? serverMap.get(node.data.serverId) : null;
+    const isIncluded = !targetNodeIds || targetNodeIds.has(node.id);
+    const carried = !isIncluded && carryOverNodeResults?.[node.id]?.status === 'done' ? carryOverNodeResults[node.id] : null;
+
+    if (carried) {
+      nodeResults[node.id] = structuredClone(carried);
+      nodeOutputs.set(node.id, structuredClone(carried.items));
+    } else {
+      nodeResults[node.id] = {
+        nodeId: node.id,
+        nodeType: node.data.type,
+        nodeLabel: node.data.label,
+        serverId: node.data.serverId,
+        serverName: srv?.name ?? null,
+        status: isIncluded ? 'queued' : 'skipped',
+        progress: 0,
+        progressNote: null,
+        queuePosition: null,
+        exitCode: null,
+        remotePid: null,
+        remoteLogPath: null,
+        commandPreview: null,
+        startedAt: null,
+        finishedAt: null,
+        durationMs: null,
+        itemCount: 0,
+        droppedOutOfScope: 0,
+        error: null,
+        fixHint: null,
+        items: [],
+        logs: [],
+      };
+    }
+  }
+
+  const initialWeighted = computeWeightedRunProgress(nodeResults);
+  const run: RunRecord = {
+    id: runId,
+    workspaceId,
+    workflowId: graph.id,
+    workflowName: graph.name,
+    status: 'running',
+    trigger,
+    transportMode: transport.mode,
+    startedAt,
+    finishedAt: null,
+    durationMs: null,
+    graphSnapshot: structuredClone(graph),
+    settingsSnapshot: structuredClone(graph.settings!),
+    progress: initialWeighted.progress,
+    hasIndeterminateActiveNode: false,
+    etaSec: null,
+    nodesDone: initialWeighted.nodesDone,
+    nodesTotal: initialWeighted.nodesTotal,
+    currentNodeLabel: null,
+    failedNodeId: null,
+    failedNodeLabel: null,
+    failedReason: null,
+    counts: { subdomains: 0, urls: 0, findings: 0, emails: 0 },
+    diffCounts: null,
+    nodeResults,
+    mergedItems: [],
+    diff: null,
+    totalDroppedOutOfScope: 0,
+  };
+
+  db.saveRun(run);
+  liveRunCache.set(runId, run);
+
+  const ctrl: ActiveRunControl = {
+    abortController: new AbortController(),
+    paused: false,
+    resumeResolvers: [],
+    transport,
+    workspaceId,
+    detachedHandles: new Map(),
+  };
+  activeRuns.set(runId, ctrl);
+
+  recordWorkspaceActivity({
+    workspaceId,
+    workflowId: graph.id,
+    workflowName: graph.name,
+    runId,
+    type: trigger === 'schedule' ? 'schedule_triggered' : 'run_started',
+    message:
+      trigger === 'schedule'
+        ? `Scheduled run started for ${graph.name}`
+        : mode === 'from_node' && targetNodeId
+          ? `Retrying ${graph.name} from ${nodeResults[targetNodeId]?.nodeLabel ?? targetNodeId}`
+          : `Started recon run for ${graph.name}`,
+  });
+  emitWorkspaceWorkflowUpdate(workspaceId, graph.id);
+
+  const progressSamples: ProgressSample[] = [{ tsMs: Date.now(), progress: run.progress ?? 0 }];
+  let lastWorkspacePushMs = 0;
+
+  const refreshRunMetrics = (forceBroadcast = false) => {
+    const weighted = computeWeightedRunProgress(nodeResults);
+    run.progress = weighted.progress;
+    run.hasIndeterminateActiveNode = weighted.hasIndeterminateActiveNode;
+    run.nodesDone = weighted.nodesDone;
+    run.nodesTotal = weighted.nodesTotal;
+    run.currentNodeLabel = weighted.currentNodeLabel;
+
+    const nowMs = Date.now();
+    const lastSample = progressSamples[progressSamples.length - 1];
+    if (!lastSample || Math.abs(lastSample.progress - weighted.progress) >= 0.5 || nowMs - lastSample.tsMs >= 1000) {
+      progressSamples.push({ tsMs: nowMs, progress: weighted.progress });
+      if (progressSamples.length > 24) progressSamples.shift();
+    }
+    run.etaSec = weighted.hasIndeterminateActiveNode ? null : computeMovingAverageEta(progressSamples, weighted.progress);
+
+    // Live item counts across completed + running nodes
+    const allItems: ReconItem[] = [];
+    for (const nr of Object.values(nodeResults)) {
+      allItems.push(...nr.items);
+    }
+    const merged = applyMergeAndDedupe(allItems, { dedupeBy: 'key', trackSources: true });
+    run.counts = computeItemCounts(merged);
+
+    if (forceBroadcast || nowMs - lastWorkspacePushMs >= 250) {
+      lastWorkspacePushMs = nowMs;
+      emitWorkspaceWorkflowUpdate(workspaceId, graph.id);
+    }
+  };
+
+  const pushLog = (nodeId: string, level: LogEntry['level'], message: string) => {
+    const entry: LogEntry = {
+      id: `log-${crypto.randomUUID().slice(0, 8)}`,
+      ts: new Date().toISOString(),
+      nodeId,
+      level,
+      message: redactSecrets(message),
+    };
+    nodeResults[nodeId]?.logs.push(entry);
+    emitEvent(runId, 'log', entry);
+  };
+
+  const emitNode = (nodeId: string, forceWorkspace = false) => {
+    const nr = nodeResults[nodeId];
+    if (!nr) return;
+    refreshRunMetrics(forceWorkspace);
+    emitEvent(runId, 'node_update', {
+      nodeId: nr.nodeId,
+      status: nr.status,
+      progress: nr.progress,
+      progressNote: nr.progressNote,
+      queuePosition: nr.queuePosition,
+      exitCode: nr.exitCode,
+      remotePid: nr.remotePid,
+      remoteLogPath: nr.remoteLogPath,
+      commandPreview: nr.commandPreview,
+      startedAt: nr.startedAt,
+      finishedAt: nr.finishedAt,
+      durationMs: nr.durationMs,
+      itemCount: nr.itemCount,
+      droppedOutOfScope: nr.droppedOutOfScope,
+      error: nr.error,
+      fixHint: nr.fixHint,
+      runProgress: run.progress,
+      runEtaSec: run.etaSec,
+      runCounts: run.counts,
+    });
+  };
+
+  const scopeEngine = new ScopeEngine(graph.scope);
+  const logScopeDrops = (
+    nodeId: string,
+    serverId: string | null,
+    serverName: string | null,
+    dropped: Array<{ item: ReconItem; reason: string; matchedRule?: string }>,
+    prefix: string,
+  ) => {
+    for (const d of dropped) {
+      const ruleText = d.matchedRule ? ` [rule: ${d.matchedRule}]` : '';
+      pushLog(nodeId, 'scope', `${prefix} "${d.item.value}": ${d.reason}${ruleText}`);
+      db.appendAuditLog({
+        workspaceId,
+        userId,
+        userEmail,
+        runId,
+        nodeId,
+        serverId,
+        serverName,
+        action: 'scope.drop',
+        commandRedacted: `dropped ${d.item.value} (${d.reason}${ruleText})`,
+      });
+    }
+  };
+
+  const nodeMap = new Map(graph.nodes.map((n) => [n.id, n]));
+  const previousRun = db.getLatestCompletedRunForWorkflow(workspaceId, graph.id, runId);
+
+  // Enforce workflow-level run timeout
+  const runTimeoutMs = Math.max(1, graph.settings?.runTimeoutMin ?? 240) * 60_000;
+  const runTimeoutTimer = setTimeout(() => {
+    if (activeRuns.has(runId)) {
+      stopRun(runId);
+    }
+  }, runTimeoutMs);
+
+  const executePromise = (async () => {
+    try {
+      for (const layer of plan.layers) {
+        if (ctrl.abortController.signal.aborted) break;
+        await waitIfPaused(ctrl);
+        if (ctrl.abortController.signal.aborted) break;
+
+        await Promise.all(
+          layer.map(async (nodeId) => {
+            const node = nodeMap.get(nodeId)!;
+            const plugin = getNodePlugin(node.data.type)!;
+            const nr = nodeResults[nodeId]!;
+            const t0 = Date.now();
+            nr.startedAt = new Date().toISOString();
+            nr.status = 'running';
+            nr.progress = null;
+            emitNode(nodeId, true);
+
+            const upstreamEdges = graph.edges.filter((e) => e.target === nodeId);
+            let incoming: ReconItem[] = [];
+            for (const edge of upstreamEdges) {
+              const out = nodeOutputs.get(edge.source);
+              if (out) incoming = incoming.concat(out);
+            }
+            if (incoming.length === 0 && nodeId === targetNodeId && pinnedInput && pinnedInput.length > 0) {
+              incoming = pinnedInput;
+              pushLog(nodeId, 'sys', `Using ${pinnedInput.length} pinned/upstream input item(s).`);
+            }
+
+            try {
+              const cfg = plugin.configSchema.parse(node.data.config);
+              let produced: ReconItem[] = [];
+
+              if (node.data.type === 'target') {
+                const rawTargets = parseTargetList(
+                  String(cfg.targets),
+                  node.data.label,
+                  Boolean(cfg.deduplicate),
+                );
+                const scoped = scopeEngine.filterItems(rawTargets);
+                produced = scoped.kept;
+                nr.droppedOutOfScope += scoped.dropped.length;
+                run.totalDroppedOutOfScope += scoped.dropped.length;
+                logScopeDrops(nodeId, null, null, scoped.dropped, 'Dropped out-of-scope target');
+                pushLog(nodeId, 'ok', `Validated ${produced.length} in-scope target(s): ${produced.map((i) => i.value).join(', ')}`);
+              } else if (node.data.type === 'scope_guard') {
+                const extraOut = String(cfg.extraOutOfScope ?? '')
+                  .split(',')
+                  .map((s) => s.trim())
+                  .filter(Boolean);
+                const effectiveScope: ScopeConfig = {
+                  ...graph.scope,
+                  outOfScope: [...graph.scope.outOfScope, ...extraOut],
+                };
+                const guardEngine = new ScopeEngine(effectiveScope);
+                const scoped = guardEngine.filterItems(incoming);
+                produced = scoped.kept;
+                nr.droppedOutOfScope += scoped.dropped.length;
+                run.totalDroppedOutOfScope += scoped.dropped.length;
+                if (cfg.logDropped) {
+                  logScopeDrops(nodeId, null, null, scoped.dropped, 'Scope guard dropped');
+                }
+                pushLog(nodeId, 'ok', `Scope guard passed ${produced.length} item(s), dropped ${scoped.dropped.length}.`);
+              } else if (node.data.type === 'merge') {
+                produced = applyMergeAndDedupe(incoming, cfg as Parameters<typeof applyMergeAndDedupe>[1]);
+                pushLog(
+                  nodeId,
+                  'ok',
+                  `Merged ${incoming.length} items -> ${produced.length} unique (${incoming.length - produced.length} duplicates collapsed).`,
+                );
+              } else if (node.data.type === 'filter') {
+                produced = applyFilterConfig(incoming, cfg as Parameters<typeof applyFilterConfig>[1]);
+                pushLog(
+                  nodeId,
+                  'ok',
+                  `Filter kept ${produced.length} of ${incoming.length} items (${incoming.length - produced.length} filtered out).`,
+                );
+              } else if (node.data.type === 'sort_limit') {
+                produced = applySortAndLimit(incoming, cfg as Parameters<typeof applySortAndLimit>[1]);
+                pushLog(nodeId, 'ok', `Sorted/limited ${incoming.length} -> ${produced.length} items.`);
+              } else if (node.data.type === 'javascript') {
+                const outputsByLabel: Record<string, ReconItem[]> = {};
+                for (const [id, items] of nodeOutputs.entries()) {
+                  const lbl = nodeMap.get(id)?.data.label ?? id;
+                  outputsByLabel[lbl] = items;
+                }
+                const res = await runJsInNodeSandbox(String(cfg.code), {
+                  items: incoming,
+                  nodeOutputs: outputsByLabel,
+                  timeoutMs: Number(cfg.timeoutMs ?? 5000),
+                });
+                for (const l of res.logs) pushLog(nodeId, 'stdout', l);
+                const scoped = scopeEngine.filterItems(res.items);
+                produced = scoped.kept;
+                nr.droppedOutOfScope += scoped.dropped.length;
+                run.totalDroppedOutOfScope += scoped.dropped.length;
+                logScopeDrops(nodeId, null, null, scoped.dropped, 'Dropped out-of-scope JS output');
+                pushLog(nodeId, 'ok', `JavaScript sandbox returned ${produced.length} item(s) in ${res.durationMs}ms.`);
+              } else if (node.data.type === 'export') {
+                produced = incoming;
+                const format = String(cfg.format) as 'json' | 'csv' | 'txt' | 'markdown';
+                const filename = String(cfg.filename || 'recon-report');
+                const ext = format === 'markdown' ? 'md' : format;
+                const rendered = formatItemsExport(incoming, format, graph.name);
+                pushLog(nodeId, 'ok', `Generated ${filename}.${ext} (${incoming.length} items, ${rendered.length} bytes).`);
+              } else if (node.data.type === 'save_workspace') {
+                const diff = computeDiffAgainstPrevious(incoming, previousRun);
+                run.diff = diff;
+                run.diffCounts = computeDiffCounts(diff);
+                produced = diff.added;
+                pushLog(
+                  nodeId,
+                  'ok',
+                  `Saved snapshot "${String(cfg.label)}": ${diff.added.length} new, ${diff.removed.length} removed, ${diff.unchangedCount} unchanged since ${previousRun ? previousRun.id : 'initial baseline'}.`,
+                );
+              } else if (node.data.type === 'webhook') {
+                const diff = computeDiffAgainstPrevious(incoming, previousRun);
+                const toNotify = cfg.onlyNewFindings ? diff.added : incoming;
+                const endpoint = String(cfg.endpointUrl || '').trim();
+                if (!endpoint) {
+                  pushLog(
+                    nodeId,
+                    'sys',
+                    `[${String(cfg.channel)}] Preview dry-run: ${toNotify.length} item(s) queued for notification (set an HTTPS webhook URL to deliver live).`,
+                  );
+                } else {
+                  const safeUrl = validateSafeWebhookUrl(endpoint);
+                  if (transport.mode === 'mock') {
+                    pushLog(nodeId, 'ok', `[${String(cfg.channel)}] Mock delivery to ${safeUrl.hostname}: ${toNotify.length} item(s).`);
+                  } else {
+                    const resp = await fetch(safeUrl.toString(), {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({
+                        text: `ReconFlow "${graph.name}": ${toNotify.length} new item(s) discovered.`,
+                        items: toNotify.slice(0, 25).map((i) => i.value),
+                      }),
+                    });
+                    if (!resp.ok) {
+                      throw new Error(`Webhook responded with HTTP ${resp.status}`);
+                    }
+                    pushLog(nodeId, 'ok', `[${String(cfg.channel)}] Delivered ${toNotify.length} item(s) to ${safeUrl.hostname}.`);
+                  }
+                }
+                produced = toNotify;
+              } else if (plugin.requiresServer && plugin.buildCommand && plugin.parseOutput && plugin.tool) {
+                const server = node.data.serverId ? db.getServer(workspaceId, node.data.serverId) : null;
+                if (!server) {
+                  throw new Error(`Bound server not found for node "${node.data.label}".`);
+                }
+                const secrets = db.getServerDecryptedSecrets(workspaceId, server.id);
+                if (!secrets) {
+                  throw new Error(
+                    `Failed to decrypt stored credentials for server "${server.name}". Verify RECONFLOW_MASTER_KEY or replace the credential in Servers.`,
+                  );
+                }
+
+                // Mandatory pre-flight scope enforcement
+                const scopedIn = scopeEngine.filterItems(incoming);
+                nr.droppedOutOfScope += scopedIn.dropped.length;
+                run.totalDroppedOutOfScope += scopedIn.dropped.length;
+                logScopeDrops(nodeId, server.id, server.name, scopedIn.dropped, `Blocked out-of-scope input before ${plugin.label}`);
+
+                if (scopedIn.kept.length === 0) {
+                  pushLog(nodeId, 'sys', `No in-scope inputs arrived for ${plugin.label}; skipping remote execution.`);
+                  produced = [];
+                } else {
+                  const maxConc = Math.min(
+                    server.maxConcurrency || wsSettings.rateLimits.perServerConcurrency,
+                    graph.settings?.concurrencyPerServer ?? wsSettings.rateLimits.perServerConcurrency,
+                  );
+
+                  nr.status = 'queued';
+                  const release = await globalServerPool.acquire(
+                    server.id,
+                    maxConc,
+                    (pos) => {
+                      nr.queuePosition = pos > 0 ? pos : null;
+                      if (pos > 0) {
+                        nr.progressNote = `queued (#${pos} on ${server.name})`;
+                      }
+                      emitNode(nodeId, true);
+                      emitWorkspaceServersHealth(workspaceId);
+                    },
+                    ctrl.abortController.signal,
+                  );
+                  emitWorkspaceServersHealth(workspaceId);
+
+                  try {
+                    pushLog(nodeId, 'sys', `Connecting to ${server.name} (${server.host}:${server.port}) via ${transport.mode.toUpperCase()}...`);
+
+                    // Runtime tool auto-install check
+                    nr.status = 'installing';
+                    nr.progressNote = `checking ${plugin.tool.binary}`;
+                    emitNode(nodeId, true);
+                    const wasInstalled = Boolean(server.tools[plugin.tool.binary]?.installed);
+                    const toolInfo = await ensureToolInstalled({
+                      workspaceId,
+                      server,
+                      secrets,
+                      tool: plugin.tool,
+                      transport,
+                      onLog: (lvl, msg) => pushLog(nodeId, lvl, msg),
+                      signal: ctrl.abortController.signal,
+                    });
+                    if (!wasInstalled && toolInfo.installed) {
+                      recordWorkspaceActivity({
+                        workspaceId,
+                        workflowId: graph.id,
+                        workflowName: graph.name,
+                        runId,
+                        type: 'tool_installed',
+                        message: `${plugin.tool.binary} installed ${toolInfo.version ?? ''} on ${server.name}`.trim(),
+                      });
+                    }
+                    pushLog(nodeId, 'sys', `${plugin.tool.binary} ${toolInfo.version ?? 'ready'} confirmed on ${server.name}.`);
+
+                    nr.status = 'running';
+                    nr.progress = null; // null until the tool reports an explicit signal
+                    nr.progressNote = null;
+                    emitNode(nodeId, true);
+
+                    const safeCmd = plugin.buildCommand(cfg, scopedIn.kept, {
+                      runDir: `~/reconflow/runs/${runId}`,
+                      providerConfigPath: server.hasProviderConfig ? '~/reconflow/configs/providers.yaml' : undefined,
+                    });
+                    const nodeTimeoutSec = Math.min(safeCmd.timeoutSec, Math.max(60, (graph.settings?.nodeTimeoutMin ?? 30) * 60));
+                    safeCmd.timeoutSec = nodeTimeoutSec;
+
+                    const cmdPreview = renderCommandPreview(safeCmd);
+                    nr.commandPreview = cmdPreview;
+                    emitNode(nodeId);
+                    pushLog(nodeId, 'cmd', `$ ${cmdPreview}`);
+
+                    db.appendAuditLog({
+                      workspaceId,
+                      userId,
+                      userEmail,
+                      runId,
+                      nodeId,
+                      serverId: server.id,
+                      serverName: server.name,
+                      action: `node.exec.${plugin.type}`,
+                      commandRedacted: cmdPreview,
+                    });
+
+                    // Stream stdout lines into parser concurrently
+                    const stream = new LineStream();
+                    const parsedItems: ReconItem[] = [];
+                    const parseTask = (async () => {
+                      for await (const item of plugin.parseOutput!(stream, node.data.label)) {
+                        parsedItems.push(item);
+                        nr.items = parsedItems;
+                        nr.itemCount = parsedItems.length;
+                      }
+                    })();
+
+                    const handleRef: { current: DetachedLaunchInfo | null } = { current: null };
+                    let deliveredLines = 0;
+
+                    const handleOutputLine = (line: string, isStderr: boolean) => {
+                      deliveredLines++;
+                      pushLog(nodeId, isStderr ? 'stderr' : 'stdout', line);
+                      if (!isStderr) stream.push(line);
+
+                      const sig = parseToolProgressSignal(plugin.type, line);
+                      if (sig) {
+                        nr.progress = sig.ratio;
+                        nr.progressNote = sig.note ?? null;
+                        emitNode(nodeId);
+                      }
+                    };
+
+                    let execRes: { exitCode: number; durationMs: number; truncated: boolean } | null = null;
+                    try {
+                      execRes = await transport.runDetachedCommand(server, secrets, safeCmd, {
+                        runId,
+                        nodeId,
+                        onLaunched: (info) => {
+                          handleRef.current = info;
+                          nr.remotePid = info.remotePid;
+                          nr.remoteLogPath = info.remoteLogPath;
+                          ctrl.detachedHandles.set(nodeId, { serverId: server.id, handle: info });
+                          db.saveRun(run);
+                          pushLog(nodeId, 'sys', `Detached remote process started (PID ${info.remotePid}, log ${info.remoteLogPath}).`);
+                        },
+                        onStdout: (line) => handleOutputLine(line, false),
+                        onStderr: (line) => handleOutputLine(line, true),
+                        signal: ctrl.abortController.signal,
+                      });
+                    } catch (err) {
+                      const launched = handleRef.current;
+                      if (err instanceof SshDisconnectError && launched) {
+                        // Resilient reconnect loop with exponential backoff
+                        deliveredLines = err.linesDelivered;
+                        const maxAttempts = 4;
+                        let reattached = false;
+                        for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+                          if (ctrl.abortController.signal.aborted) break;
+                          nr.status = 'reconnecting';
+                          nr.progressNote = `SSH dropped — reconnecting (${attempt}/${maxAttempts})`;
+                          emitNode(nodeId, true);
+                          pushLog(
+                            nodeId,
+                            'stderr',
+                            `SSH connection to ${server.name} dropped (${err.message}). Reconnecting to PID ${launched.remotePid} (attempt ${attempt}/${maxAttempts})...`,
+                          );
+                          if (attempt === 1) {
+                            recordWorkspaceActivity({
+                              workspaceId,
+                              workflowId: graph.id,
+                              workflowName: graph.name,
+                              runId,
+                              type: 'server_dropped',
+                              message: `SSH dropped on ${server.name} during ${plugin.label} — reattaching to PID ${launched.remotePid}`,
+                            });
+                          }
+                          const delayMs = fastReconnectBackoff ? 25 * attempt : 1000 * Math.pow(2, attempt - 1);
+                          await new Promise((r) => setTimeout(r, delayMs));
+                          if (ctrl.abortController.signal.aborted) break;
+
+                          try {
+                            nr.status = 'running';
+                            nr.progressNote = `reattached to PID ${launched.remotePid}`;
+                            emitNode(nodeId, true);
+                            execRes = await transport.reattachDetachedCommand(server, secrets, launched, {
+                              fromLine: deliveredLines,
+                              onStdout: (line) => handleOutputLine(line, false),
+                              onStderr: (line) => handleOutputLine(line, true),
+                              signal: ctrl.abortController.signal,
+                            });
+                            pushLog(nodeId, 'ok', `Reattached to PID ${launched.remotePid} on ${server.name} cleanly.`);
+                            reattached = true;
+                            break;
+                          } catch (reErr) {
+                            if (reErr instanceof SshDisconnectError) {
+                              deliveredLines = reErr.linesDelivered;
+                              continue;
+                            }
+                            throw reErr;
+                          }
+                        }
+                        if (!reattached && !ctrl.abortController.signal.aborted) {
+                          throw new Error(
+                            `SSH connection to ${server.name} dropped and could not reattach to PID ${launched.remotePid} after ${maxAttempts} attempts.`,
+                          );
+                        }
+                      } else {
+                        throw err;
+                      }
+                    } finally {
+                      ctrl.detachedHandles.delete(nodeId);
+                    }
+
+                    stream.end();
+                    await parseTask;
+
+                    if (ctrl.abortController.signal.aborted) {
+                      nr.status = 'stopped';
+                      nr.exitCode = 143;
+                      nr.finishedAt = new Date().toISOString();
+                      nr.durationMs = Date.now() - t0;
+                      emitNode(nodeId, true);
+                      return;
+                    }
+
+                    nr.exitCode = execRes?.exitCode ?? 0;
+                    if (!execRes || execRes.exitCode !== 0) {
+                      throw new Error(
+                        `${plugin.label} exited with code ${execRes?.exitCode ?? 1} on ${server.name}.`,
+                      );
+                    }
+
+                    // Mandatory post-flight scope filter
+                    const scopedOut = scopeEngine.filterItems(parsedItems);
+                    produced = scopedOut.kept;
+                    nr.droppedOutOfScope += scopedOut.dropped.length;
+                    run.totalDroppedOutOfScope += scopedOut.dropped.length;
+                    logScopeDrops(nodeId, server.id, server.name, scopedOut.dropped, 'Dropped out-of-scope hit');
+
+                    // Record finding discovery activity if nuclei found anything
+                    const findingsFound = produced.filter((i) => i.kind === 'finding');
+                    if (findingsFound.length > 0) {
+                      const top = findingsFound[0]!;
+                      const sev = String(top.metadata?.severity ?? 'info');
+                      recordWorkspaceActivity({
+                        workspaceId,
+                        workflowId: graph.id,
+                        workflowName: graph.name,
+                        runId,
+                        type: 'finding_discovered',
+                        message: `${plugin.label} found ${findingsFound.length} finding${findingsFound.length === 1 ? '' : 's'} (${sev}) on ${graph.targetLabel ?? graph.name}`,
+                      });
+                    }
+
+                    pushLog(
+                      nodeId,
+                      'ok',
+                      `${plugin.label} completed in ${(execRes.durationMs / 1000).toFixed(2)}s — ${produced.length} in-scope item(s)${execRes.truncated ? ' (output capped)' : ''}.`,
+                    );
+                  } finally {
+                    release();
+                    emitWorkspaceServersHealth(workspaceId);
+                  }
+                }
+              }
+
+              nodeOutputs.set(nodeId, produced);
+              nr.items = produced;
+              nr.itemCount = produced.length;
+              nr.progress = 1;
+              nr.progressNote = null;
+              nr.exitCode = nr.exitCode ?? 0;
+              nr.status = 'done';
+              nr.finishedAt = new Date().toISOString();
+              nr.durationMs = Date.now() - t0;
+              emitNode(nodeId, true);
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              nr.status = ctrl.abortController.signal.aborted ? 'stopped' : 'failed';
+              nr.error = redactSecrets(msg);
+              nr.exitCode = nr.exitCode ?? 1;
+              nr.fixHint = nr.serverName
+                ? `Check server "${nr.serverName}" connectivity, installed tool version, and node configuration.`
+                : `Inspect node "${node.data.label}" settings and upstream input data.`;
+              nr.finishedAt = new Date().toISOString();
+              nr.durationMs = Date.now() - t0;
+              if (nr.status === 'failed' && !run.failedNodeId) {
+                run.failedNodeId = nodeId;
+                run.failedNodeLabel = node.data.label;
+                run.failedReason = nr.error;
+              }
+              pushLog(nodeId, 'err', `${nr.error} (${nr.fixHint})`);
+              emitNode(nodeId, true);
+            }
+          }),
+        );
+      }
+
+      // Merge all unique discovered items across the run
+      const allItems: ReconItem[] = [];
+      for (const nr of Object.values(nodeResults)) {
+        allItems.push(...nr.items);
+      }
+      run.mergedItems = applyMergeAndDedupe(allItems, { dedupeBy: 'key', trackSources: true });
+      run.counts = computeItemCounts(run.mergedItems);
+      if (!run.diff) {
+        run.diff = computeDiffAgainstPrevious(run.mergedItems, previousRun);
+      }
+      run.diffCounts = computeDiffCounts(run.diff);
+
+      const failedNode = Object.values(nodeResults).find((r) => r.status === 'failed');
+      if (ctrl.abortController.signal.aborted) {
+        run.status = 'stopped';
+      } else if (failedNode) {
+        run.status = 'failed';
+        run.failedNodeId = failedNode.nodeId;
+        run.failedNodeLabel = failedNode.nodeLabel;
+        run.failedReason = failedNode.error;
+      } else {
+        run.status = 'done';
+        run.progress = 100;
+      }
+      run.etaSec = null;
+      run.currentNodeLabel = null;
+      run.finishedAt = new Date().toISOString();
+      run.durationMs = Date.now() - new Date(run.startedAt).getTime();
+      db.saveRun(run);
+
+      // Dispatch workflow-level notifications only on new items if configured
+      if (run.status === 'done' && graph.settings?.notifyChannels?.length && run.diff.added.length > 0) {
+        await dispatchWorkflowNotifications(graph, run, transport.mode);
+      }
+
+      // Record terminal workspace activity
+      if (run.status === 'done') {
+        const dc = run.diffCounts;
+        const diffSummary =
+          dc && dc.totalAdded > 0
+            ? `, +${dc.subdomains} subdomains, +${dc.findings} findings since last run`
+            : '';
+        recordWorkspaceActivity({
+          workspaceId,
+          workflowId: graph.id,
+          workflowName: graph.name,
+          runId,
+          type: 'run_completed',
+          message: `Run finished for ${graph.name}${diffSummary}`,
+        });
+      } else if (run.status === 'failed' && failedNode) {
+        recordWorkspaceActivity({
+          workspaceId,
+          workflowId: graph.id,
+          workflowName: graph.name,
+          runId,
+          type: 'run_failed',
+          message: `${failedNode.nodeLabel} failed: ${failedNode.error ?? 'execution error'}`,
+        });
+      }
+
+      emitEvent(runId, 'snapshot', run);
+      emitEvent(runId, 'run_status', { status: run.status });
+      emitWorkspaceWorkflowUpdate(workspaceId, graph.id);
+    } finally {
+      clearTimeout(runTimeoutTimer);
+      activeRuns.delete(runId);
+      liveRunCache.delete(runId);
+      emitWorkspaceWorkflowUpdate(workspaceId, graph.id);
+    }
+  })();
+
+  if (options.waitForCompletion) {
+    await executePromise;
+  }
+
+  return run;
+}
+
+async function dispatchWorkflowNotifications(
+  graph: WorkflowGraph,
+  run: RunRecord,
+  transportMode: 'mock' | 'ssh',
+): Promise<void> {
+  const channels = graph.settings?.notifyChannels ?? [];
+  const added = run.diff?.added ?? [];
+  if (added.length === 0) return;
+
+  for (const ch of channels) {
+    if (!ch.enabled || !ch.endpointUrl.trim()) continue;
+    try {
+      const safeUrl = validateSafeWebhookUrl(ch.endpointUrl.trim());
+      if (transportMode === 'ssh') {
+        await fetch(safeUrl.toString(), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            text: `ReconFlow [${graph.name}]: ${added.length} new asset(s) discovered (+${run.diffCounts?.subdomains ?? 0} subs, +${run.diffCounts?.findings ?? 0} findings).`,
+            workflowId: graph.id,
+            runId: run.id,
+            newItems: added.slice(0, 25).map((i) => i.value),
+          }),
+        });
+      }
+      db.appendAuditLog({
+        workspaceId: run.workspaceId,
+        userId: DEFAULT_USER_ID,
+        userEmail: DEFAULT_USER_EMAIL,
+        runId: run.id,
+        nodeId: null,
+        serverId: null,
+        serverName: null,
+        action: `notify.${ch.type}`,
+        commandRedacted: `${transportMode === 'mock' ? '[mock] ' : ''}notified ${safeUrl.hostname} (${added.length} new items)`,
+      });
+    } catch {
+      // Never crash run completion on webhook error
+    }
+  }
+}
+
+export async function retryFromFailedNode(opts: {
+  workspaceId: string;
+  runId: string;
+  userId: string;
+  userEmail: string;
+  transport?: ExecutionTransport;
+  waitForCompletion?: boolean;
+}): Promise<RunRecord> {
+  const previous = db.getRun(opts.workspaceId, opts.runId);
+  if (!previous) {
+    throw new Error('Original run not found');
+  }
+  const failedNode =
+    (previous.failedNodeId ? previous.nodeResults[previous.failedNodeId] : undefined) ??
+    Object.values(previous.nodeResults).find((n) => n.status === 'failed');
+
+  if (!failedNode) {
+    throw new Error('No failed node found on this run to retry from.');
+  }
+
+  const wf = db.getWorkflow(opts.workspaceId, previous.workflowId) ?? previous.graphSnapshot;
+  // Collect upstream items from the failed run so the retried node receives them cleanly
+  const upstreamEdges = wf.edges.filter((e) => e.target === failedNode.nodeId);
+  let pinnedInput: ReconItem[] = [];
+  for (const edge of upstreamEdges) {
+    const up = previous.nodeResults[edge.source];
+    if (up && up.items.length > 0) {
+      pinnedInput = pinnedInput.concat(up.items);
+    }
+  }
+
+  return startWorkflowRun({
+    workspaceId: opts.workspaceId,
+    userId: opts.userId,
+    userEmail: opts.userEmail,
+    graph: wf,
+    transport: opts.transport,
+    mode: 'from_node',
+    targetNodeId: failedNode.nodeId,
+    pinnedInput,
+    carryOverNodeResults: previous.nodeResults,
+    trigger: 'manual',
+    waitForCompletion: opts.waitForCompletion,
+  });
+}
+
+/**
+ * Startup recovery: inspects SQLite for runs left in 'running'/'queued'/'paused' before a backend restart.
+ * Re-attaches to any remote detached PID still alive on the target server, or cleanly fails unrecoverable nodes.
+ */
+export async function recoverRunningRuns(transportOverride?: ExecutionTransport): Promise<number> {
+  const incomplete = db.listIncompleteRuns();
+  let recoveredCount = 0;
+
+  for (const run of incomplete) {
+    if (activeRuns.has(run.id)) continue;
+    recoveredCount++;
+
+    const wsSettings = db.getSettings(run.workspaceId);
+    const transport = transportOverride ?? createTransport(wsSettings.transportMode);
+    const scopeEngine = new ScopeEngine(run.graphSnapshot.scope);
+    let anyFailed = false;
+
+    for (const nr of Object.values(run.nodeResults)) {
+      if (nr.status === 'done' || nr.status === 'skipped' || nr.status === 'failed' || nr.status === 'stopped') {
+        continue;
+      }
+
+      if (nr.remotePid && nr.remoteLogPath && nr.serverId) {
+        const server = db.getServer(run.workspaceId, nr.serverId);
+        const secrets = server ? db.getServerDecryptedSecrets(run.workspaceId, nr.serverId) : null;
+        const plugin = getNodePlugin(nr.nodeType);
+
+        if (server && secrets && plugin?.parseOutput) {
+          nr.status = 'reconnecting';
+          nr.progressNote = `reattaching to PID ${nr.remotePid} after restart`;
+          db.saveRun(run);
+
+          const stream = new LineStream();
+          const parsedItems: ReconItem[] = [];
+          const parseTask = (async () => {
+            for await (const item of plugin.parseOutput!(stream, nr.nodeLabel)) {
+              parsedItems.push(item);
+            }
+          })();
+
+          try {
+            const donePath = nr.remoteLogPath.replace(/\.log$/, '.done');
+            const res = await transport.reattachDetachedCommand(
+              server,
+              secrets,
+              { remotePid: nr.remotePid, remoteLogPath: nr.remoteLogPath, remoteDonePath: donePath },
+              {
+                fromLine: 0,
+                onStdout: (line) => {
+                  stream.push(line);
+                  nr.logs.push({
+                    id: `log-${crypto.randomUUID().slice(0, 8)}`,
+                    ts: new Date().toISOString(),
+                    nodeId: nr.nodeId,
+                    level: 'stdout',
+                    message: redactSecrets(line),
+                  });
+                },
+                onStderr: (line) => {
+                  nr.logs.push({
+                    id: `log-${crypto.randomUUID().slice(0, 8)}`,
+                    ts: new Date().toISOString(),
+                    nodeId: nr.nodeId,
+                    level: 'stderr',
+                    message: redactSecrets(line),
+                  });
+                },
+              },
+            );
+            stream.end();
+            await parseTask;
+
+            nr.exitCode = res.exitCode;
+            if (res.exitCode === 0) {
+              const scoped = scopeEngine.filterItems(parsedItems);
+              nr.items = scoped.kept;
+              nr.itemCount = scoped.kept.length;
+              nr.droppedOutOfScope += scoped.dropped.length;
+              run.totalDroppedOutOfScope += scoped.dropped.length;
+              nr.status = 'done';
+              nr.progress = 1;
+              nr.progressNote = null;
+              nr.finishedAt = new Date().toISOString();
+              continue;
+            } else {
+              nr.status = 'failed';
+              nr.error = `Remote process ${nr.remotePid} exited with code ${res.exitCode} during restart recovery.`;
+              nr.fixHint = `Retry from ${nr.nodeLabel} or inspect ${nr.remoteLogPath} on ${server.name}.`;
+              nr.finishedAt = new Date().toISOString();
+              anyFailed = true;
+              continue;
+            }
+          } catch (err) {
+            stream.end();
+            await parseTask;
+            nr.status = 'failed';
+            nr.error = `Could not reattach to PID ${nr.remotePid} after restart: ${err instanceof Error ? err.message : String(err)}`;
+            nr.fixHint = `Verify SSH reachability on ${server.name} and retry from ${nr.nodeLabel}.`;
+            nr.finishedAt = new Date().toISOString();
+            anyFailed = true;
+            continue;
+          }
+        }
+      }
+
+      // Node had no remote PID to reattach to (e.g., queued or local transform)
+      nr.status = 'failed';
+      nr.error = 'Interrupted by server restart before remote execution started.';
+      nr.fixHint = `Use "Retry from ${nr.nodeLabel}" to resume this workflow.`;
+      nr.finishedAt = new Date().toISOString();
+      anyFailed = true;
+    }
+
+    const allItems: ReconItem[] = [];
+    for (const nr of Object.values(run.nodeResults)) {
+      allItems.push(...nr.items);
+    }
+    run.mergedItems = applyMergeAndDedupe(allItems, { dedupeBy: 'key', trackSources: true });
+    run.counts = computeItemCounts(run.mergedItems);
+    const prev = db.getLatestCompletedRunForWorkflow(run.workspaceId, run.workflowId, run.id);
+    run.diff = computeDiffAgainstPrevious(run.mergedItems, prev);
+    run.diffCounts = computeDiffCounts(run.diff);
+
+    const failedNode = Object.values(run.nodeResults).find((n) => n.status === 'failed');
+    run.status = anyFailed || failedNode ? 'failed' : 'done';
+    run.progress = run.status === 'done' ? 100 : computeWeightedRunProgress(run.nodeResults).progress;
+    run.failedNodeId = failedNode?.nodeId ?? null;
+    run.failedNodeLabel = failedNode?.nodeLabel ?? null;
+    run.failedReason = failedNode?.error ?? null;
+    run.finishedAt = new Date().toISOString();
+    run.durationMs = Date.now() - new Date(run.startedAt).getTime();
+    db.saveRun(run);
+
+    recordWorkspaceActivity({
+      workspaceId: run.workspaceId,
+      workflowId: run.workflowId,
+      workflowName: run.workflowName,
+      runId: run.id,
+      type: run.status === 'done' ? 'run_completed' : 'run_failed',
+      message:
+        run.status === 'done'
+          ? `Recovered detached run ${run.id} for ${run.workflowName} cleanly after restart`
+          : `Run ${run.id} interrupted on restart (${failedNode?.nodeLabel ?? 'node'} marked failed)`,
+    });
+    emitWorkspaceWorkflowUpdate(run.workspaceId, run.workflowId);
+  }
+
+  return recoveredCount;
+}

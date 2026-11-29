@@ -1,0 +1,23 @@
+services:
+  reconflow:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "3000:3000"
+    environment:
+      - NODE_ENV=production
+      - PORT=3000
+      - RECONFLOW_TRANSPORT=${RECONFLOW_TRANSPORT:-ssh}
+      - RECONFLOW_MASTER_KEY=${RECONFLOW_MASTER_KEY:?Set a 64-char hex key via openssl rand -hex 32}
+      - RECONFLOW_DB_PATH=/data/reconflow.sqlite
+    volumes:
+      - reconflow-data:/data
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+volumes:
+  reconflow-data:
