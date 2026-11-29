@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { Check, Copy, KeyRound, Link2, X } from 'lucide-react';
 import { TopBar } from './components/TopBar';
 import { WorkspaceDashboard } from './components/WorkspaceDashboard';
 import { WorkflowEditor } from './components/WorkflowEditor';
@@ -13,79 +14,93 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { useGlobalHotkeys } from './hooks/useGlobalHotkeys';
 import { useReconStore } from './store/useReconStore';
 
-function WorkspaceSignInGate() {
-  const login = useReconStore((s) => s.login);
-  const register = useReconStore((s) => s.register);
-  const [mode, setMode] = useState<'login' | 'register'>('login');
-  const [email, setEmail] = useState('');
-  const [password, setPassword] = useState('');
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+function RecoveryKeyBanner() {
+  const recoveryKey = useReconStore((s) => s.recoveryKey);
+  const dismissed = useReconStore((s) => s.recoveryBannerDismissed);
+  const dismissRecoveryBanner = useReconStore((s) => s.dismissRecoveryBanner);
+  const getRecoveryLink = useReconStore((s) => s.getRecoveryLink);
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setError(null);
-    setBusy(true);
+  const [copiedKey, setCopiedKey] = useState(false);
+  const [copiedLink, setCopiedLink] = useState(false);
+
+  if (dismissed || !recoveryKey) return null;
+
+  const recoveryLink = getRecoveryLink() ?? '';
+
+  const copyText = async (text: string, which: 'key' | 'link') => {
     try {
-      if (mode === 'login') await login(email.trim(), password);
-      else await register(email.trim(), password);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Sign-in failed');
-    } finally {
-      setBusy(false);
+      await navigator.clipboard.writeText(text);
+    } catch {
+      // Fallback for non-HTTPS contexts
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+    }
+    if (which === 'key') {
+      setCopiedKey(true);
+      setTimeout(() => setCopiedKey(false), 2000);
+    } else {
+      setCopiedLink(true);
+      setTimeout(() => setCopiedLink(false), 2000);
     }
   };
 
   return (
-    <div className="h-full flex items-center justify-center p-6 bg-[var(--rf-bg)]">
-      <div className="w-full max-w-sm rounded-lg border border-[var(--rf-line)] bg-[var(--rf-panel)] p-6 space-y-4">
-        <div>
-          <h1 className="text-[17px] font-semibold text-[var(--rf-fg)]">ReconFlow</h1>
-          <p className="mt-1 text-[12.5px] text-[var(--rf-mut)]">
-            {mode === 'login' ? 'Sign in to access your reconnaissance workspace.' : 'Create a separate workspace account.'}
-          </p>
+    <div
+      role="region"
+      aria-label="Workspace recovery key"
+      data-testid="recovery-key-banner"
+      className="shrink-0 border-b border-[var(--rf-warn)]/40 bg-[var(--rf-warn)]/10 px-4 py-2 flex flex-wrap items-center justify-between gap-3 text-[12px]"
+    >
+      <div className="flex items-center gap-2.5 min-w-0">
+        <KeyRound className="w-4 h-4 text-[var(--rf-warn)] shrink-0" aria-hidden="true" />
+        <div className="min-w-0">
+          <span className="font-medium text-[var(--rf-fg)]">
+            Anyone with this key can open your workspace. Save it.
+          </span>{' '}
+          <span className="text-[var(--rf-mut)]">
+            No account needed — losing this key means losing access and encrypted server secrets.
+          </span>
         </div>
-        {error && (
-          <div className="rounded border border-[var(--rf-bad)]/50 bg-[var(--rf-bad)]/10 px-3 py-2 text-[12px] text-[var(--rf-bad)]">
-            {error}
-          </div>
-        )}
-        <form onSubmit={(e) => void handleSubmit(e)} className="space-y-3">
-          <label className="block text-[12px] text-[var(--rf-mut)]">
-            Email
-            <input
-              type="email"
-              required
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              className="mt-1 block w-full rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-3 py-1.5 text-[13px] text-[var(--rf-fg)]"
-            />
-          </label>
-          <label className="block text-[12px] text-[var(--rf-mut)]">
-            Password
-            <input
-              type="password"
-              required
-              minLength={8}
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              className="mt-1 block w-full rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-3 py-1.5 text-[13px] text-[var(--rf-fg)]"
-            />
-          </label>
-          <button
-            type="submit"
-            disabled={busy}
-            className="w-full py-2 rounded-md bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] text-[13px] font-medium"
-          >
-            {busy ? 'Authenticating...' : mode === 'login' ? 'Sign in' : 'Create account'}
-          </button>
-        </form>
+      </div>
+
+      <div className="flex items-center gap-2 shrink-0 flex-wrap">
+        <code
+          data-testid="recovery-key-value"
+          className="px-2 py-0.5 rounded border border-[var(--rf-line)] bg-[var(--rf-bg)] font-mono text-[11px] text-[var(--rf-fg)] select-all max-w-[230px] truncate"
+          title={recoveryKey}
+        >
+          {recoveryKey}
+        </code>
         <button
           type="button"
-          onClick={() => setMode(mode === 'login' ? 'register' : 'login')}
-          className="text-[12px] text-[var(--rf-accent)] hover:underline"
+          onClick={() => void copyText(recoveryKey, 'key')}
+          className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-[var(--rf-line)] bg-[var(--rf-panel)] text-[var(--rf-fg)] hover:border-[var(--rf-accent)] text-[11.5px] font-medium transition-colors"
         >
-          {mode === 'login' ? 'Need a new workspace? Register' : 'Already have an account? Sign in'}
+          {copiedKey ? <Check className="w-3 h-3 text-[var(--rf-ok)]" /> : <Copy className="w-3 h-3" />}
+          {copiedKey ? 'Copied key' : 'Copy key'}
+        </button>
+        <button
+          type="button"
+          onClick={() => void copyText(recoveryLink, 'link')}
+          className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-[var(--rf-line)] bg-[var(--rf-panel)] text-[var(--rf-fg)] hover:border-[var(--rf-accent)] text-[11.5px] font-medium transition-colors"
+        >
+          {copiedLink ? <Check className="w-3 h-3 text-[var(--rf-ok)]" /> : <Link2 className="w-3 h-3" />}
+          {copiedLink ? 'Copied link' : 'Copy recovery link'}
+        </button>
+        <button
+          type="button"
+          onClick={dismissRecoveryBanner}
+          aria-label="Dismiss recovery key banner"
+          data-testid="dismiss-recovery-banner"
+          className="p-1 rounded text-[var(--rf-mut)] hover:text-[var(--rf-fg)] hover:bg-[var(--rf-panel2)]"
+        >
+          <X className="w-3.5 h-3.5" />
         </button>
       </div>
     </div>
@@ -95,8 +110,6 @@ function WorkspaceSignInGate() {
 function AppShell() {
   const view = useReconStore((s) => s.view);
   const loading = useReconStore((s) => s.loading);
-  const user = useReconStore((s) => s.user);
-  const hasRegisteredUsers = useReconStore((s) => s.hasRegisteredUsers);
   const toast = useReconStore((s) => s.toast);
   const setToast = useReconStore((s) => s.setToast);
   const bootstrap = useReconStore((s) => s.bootstrap);
@@ -110,11 +123,15 @@ function AppShell() {
 
   useEffect(() => {
     const onHashChange = () => {
-      void applyHashRoute();
+      if (window.location.hash.startsWith('#recovery/')) {
+        void bootstrap();
+      } else {
+        void applyHashRoute();
+      }
     };
     window.addEventListener('hashchange', onHashChange);
     return () => window.removeEventListener('hashchange', onHashChange);
-  }, [applyHashRoute]);
+  }, [applyHashRoute, bootstrap]);
 
   if (loading) {
     return (
@@ -124,13 +141,10 @@ function AppShell() {
     );
   }
 
-  if (hasRegisteredUsers && !user) {
-    return <WorkspaceSignInGate />;
-  }
-
   return (
     <div className="h-full flex flex-col bg-[var(--rf-bg)] text-[var(--rf-fg)] overflow-hidden">
       <TopBar />
+      <RecoveryKeyBanner />
 
       {view === 'workspace' && <WorkspaceDashboard />}
       {view === 'workflow' && <WorkflowEditor />}

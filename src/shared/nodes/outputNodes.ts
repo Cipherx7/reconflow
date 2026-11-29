@@ -69,6 +69,12 @@ export const exportNode: ReconNodePlugin<ExportCfg> = {
   category: 'Output',
   label: 'Export',
   description: 'Render collected assets and findings as JSON, CSV, TXT, or Markdown report.',
+  docs: {
+    man: 'internal://export',
+    isExternal: false,
+    help: 'Converts canonical JSON item envelopes into a downloadable JSON, CSV, plain-text (TXT), or Markdown report. Tool nodes always emit JSON internally; use Export when you need flat text, spreadsheets, or human-readable reports.',
+    example: 'format: "markdown" · filename: "recon-report"',
+  },
   requiresServer: false,
   configSchema: ExportConfigSchema,
   defaultConfig: {
@@ -94,6 +100,12 @@ export const webhookNode: ReconNodePlugin<WebhookCfg> = {
   category: 'Output',
   label: 'Notify',
   description: 'Send Webhook, Slack, Discord, or Telegram alerts (new findings only by default).',
+  docs: {
+    man: 'internal://webhook',
+    isExternal: false,
+    help: 'Dispatches alerts over HTTPS to Slack, Discord, Telegram, or a custom webhook when items match the configured minimum severity. Enable diff-only mode to alert strictly on newly discovered findings.',
+    example: 'channel: "slack" · minSeverity: "medium" · onlyNewFindings: true',
+  },
   requiresServer: false,
   configSchema: WebhookConfigSchema,
   defaultConfig: {
@@ -104,7 +116,7 @@ export const webhookNode: ReconNodePlugin<WebhookCfg> = {
   },
   fields: [
     { key: 'channel', label: 'Channel', type: 'select', options: ['slack', 'discord', 'telegram', 'webhook'] },
-    { key: 'endpointUrl', label: 'HTTPS webhook URL (optional in preview)', type: 'text', placeholder: 'https://hooks.slack.com/services/...' },
+    { key: 'endpointUrl', label: 'HTTPS webhook URL', type: 'text', placeholder: 'https://hooks.slack.com/services/...' },
     { key: 'onlyNewFindings', label: 'Only notify on newly discovered items (diff)', type: 'boolean' },
     { key: 'minSeverity', label: 'Minimum finding severity', type: 'select', options: ['info', 'low', 'medium', 'high', 'critical'] },
   ],
@@ -120,6 +132,12 @@ export const saveWorkspaceNode: ReconNodePlugin<SaveWorkspaceCfg> = {
   category: 'Output',
   label: 'Save to workspace',
   description: 'Persist snapshot and compute diff against the previous run (new/removed assets).',
+  docs: {
+    man: 'internal://save_workspace',
+    isExternal: false,
+    help: 'Records a named run baseline inside the workspace and computes an asset diff against the previous completed run so scheduled monitoring workflows only surface newly appeared hosts, URLs, or findings.',
+    example: 'label: "daily-baseline" · computeDiff: true',
+  },
   requiresServer: false,
   configSchema: SaveWorkspaceConfigSchema,
   defaultConfig: {

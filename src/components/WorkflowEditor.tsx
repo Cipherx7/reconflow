@@ -4,7 +4,9 @@ import {
   Background,
   Controls,
   MiniMap,
+  Panel,
   useReactFlow,
+  useViewport,
   type Connection,
   type OnEdgesChange,
   type OnNodesChange,
@@ -17,7 +19,6 @@ import {
   Undo2,
   Redo2,
   LayoutGrid,
-  Upload,
   Download,
   Command,
   Pause,
@@ -31,30 +32,24 @@ import {
   PanelLeftOpen,
   PanelRightClose,
   PanelRightOpen,
-  Save,
-  Cloud,
+  History,
   AlertTriangle,
+  X,
 } from 'lucide-react';
 import { ALL_NODE_PLUGINS, NODE_CATEGORIES, arePortTypesCompatible, getNodePlugin } from '../shared/nodes';
 import { formatDurationCompact } from '../shared/progress';
-import type { WorkflowEdgeInstance, WorkflowNodeInstance } from '../shared/types';
-import { useReconStore, type AppView } from '../store/useReconStore';
+import type { ReconNodePlugin, WorkflowEdgeInstance, WorkflowNodeInstance } from '../shared/types';
+import { useReconStore } from '../store/useReconStore';
 import { ReconNodeCard } from './ReconNodeCard';
 import { NodeInspector } from './NodeInspector';
 import { RunConsole } from './RunConsole';
 import { WorkflowSettingsPanel } from './WorkflowSettingsPanel';
 import { CloudVersionHistoryModal } from './CloudVersionHistoryModal';
-
-const NAV_TARGET_LABELS: Record<AppView, string> = {
-  workspace: 'Workspace',
-  workflow: 'Workflow',
-  servers: 'Servers',
-  runs: 'Runs',
-  templates: 'Templates',
-  settings: 'Settings',
-};
+import { JavaScriptInspectorModal } from './JavaScriptInspectorModal';
+import { NodeDocsModal } from './NodeDocsModal';
 
 const nodeTypes = { reconNode: ReconNodeCard };
+const DEFAULT_CANVAS_ZOOM = 0.8;
 
 function CanvasAutoFit({ fitKey }: { fitKey: string }) {
   const { fitView } = useReactFlow();
@@ -63,11 +58,31 @@ function CanvasAutoFit({ fitKey }: { fitKey: string }) {
     if (!fitKey || lastFitRef.current === fitKey) return;
     lastFitRef.current = fitKey;
     const raf = requestAnimationFrame(() => {
-      void fitView({ padding: 0.14, duration: 120 });
+      void fitView({ padding: 0.2, minZoom: 0.25, maxZoom: DEFAULT_CANVAS_ZOOM, duration: 120 });
     });
     return () => cancelAnimationFrame(raf);
   }, [fitKey, fitView]);
   return null;
+}
+
+function CanvasZoomBadge() {
+  const { zoom } = useViewport();
+  const { zoomTo } = useReactFlow();
+  const pct = Math.round(zoom * 100);
+  return (
+    <Panel position="bottom-left" className="!ml-12 !mb-3.5">
+      <button
+        type="button"
+        onClick={() => void zoomTo(DEFAULT_CANVAS_ZOOM, { duration: 150 })}
+        title="Reset canvas zoom to default 80%"
+        aria-label={`Canvas zoom ${pct}%. Click to reset to 80%`}
+        data-testid="canvas-zoom-badge"
+        className="px-2 py-1 rounded border border-[var(--rf-line)] bg-[var(--rf-panel)]/95 font-mono text-[11px] text-[var(--rf-mut)] hover:text-[var(--rf-fg)] hover:border-[var(--rf-accent)] shadow-sm tabular-nums transition-colors"
+      >
+        {pct}%
+      </button>
+    </Panel>
+  );
 }
 
 function WorkflowRunsTab() {
@@ -212,34 +227,28 @@ export function WorkflowEditor() {
   const autoLayout = useReconStore((s) => s.autoLayout);
   const setCommandPaletteOpen = useReconStore((s) => s.setCommandPaletteOpen);
   const requestWorkflowExit = useReconStore((s) => s.requestWorkflowExit);
-  const pendingNavigationTarget = useReconStore((s) => s.pendingNavigationTarget);
-  const cancelWorkflowExit = useReconStore((s) => s.cancelWorkflowExit);
-  const confirmSaveAndExit = useReconStore((s) => s.confirmSaveAndExit);
-  const discardChangesAndExit = useReconStore((s) => s.discardChangesAndExit);
-  const hasUnsavedChanges = useReconStore((s) => s.hasUnsavedChanges);
-  const saveWorkflowNow = useReconStore((s) => s.saveWorkflowNow);
   const setCloudHistoryOpen = useReconStore((s) => s.setCloudHistoryOpen);
+  const conflictBanner = useReconStore((s) => s.conflictBanner);
+  const dismissConflictBanner = useReconStore((s) => s.dismissConflictBanner);
+  const restoreWorkflowVersion = useReconStore((s) => s.restoreWorkflowVersion);
   const pauseActiveRun = useReconStore((s) => s.pauseActiveRun);
   const resumeActiveRun = useReconStore((s) => s.resumeActiveRun);
-  const importWorkflowJson = useReconStore((s) => s.importWorkflowJson);
   const setToast = useReconStore((s) => s.setToast);
+  const jsEditorNodeId = useReconStore((s) => s.jsEditorNodeId);
+  const setJsEditorNodeId = useReconStore((s) => s.setJsEditorNodeId);
 
   const [paletteSearch, setPaletteSearch] = useState('');
   const [measuredMap, setMeasuredMap] = useState<Record<string, { width?: number; height?: number }>>({});
   const [layoutSeq, setLayoutSeq] = useState(0);
-  const [savingExit, setSavingExit] = useState(false);
-  const importInputRef = useRef<HTMLInputElement>(null);
+  const [jsDocsPlugin, setJsDocsPlugin] = useState<ReconNodePlugin | null>(null);
 
-  useEffect(() => {
-    if (!pendingNavigationTarget) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !savingExit) {
-        cancelWorkflowExit();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [pendingNavigationTarget, savingExit, cancelWorkflowExit]);
+  const activeJsEditorNode = useMemo(
+    () =>
+      jsEditorNodeId
+        ? workflow?.nodes.find((n) => n.id === jsEditorNodeId && n.data.type === 'javascript') ?? null
+        : null,
+    [workflow, jsEditorNodeId],
+  );
 
   // Side pane sizing & minimize / hover-peek drawer state
   const PANE_STORAGE_KEY = 'reconflow.editor.panes.v1';
@@ -516,14 +525,48 @@ export function WorkflowEditor() {
 
   const handleExportWorkflowJson = () => {
     if (!workflow) return;
-    const blob = new Blob([JSON.stringify(workflow, null, 2)], { type: 'application/json' });
+    const serverNameById = new Map(servers.map((s) => [s.id, s.name]));
+    // Never include server secrets or workspace credentials — only server names
+    const exportPayload = {
+      format: 'reconflow-workflow-v1',
+      exportedAt: new Date().toISOString(),
+      name: workflow.name,
+      description: workflow.description,
+      targetLabel: workflow.targetLabel,
+      scope: {
+        inScope: workflow.scope.inScope,
+        outOfScope: workflow.scope.outOfScope,
+        notes: workflow.scope.notes,
+        authorized: false,
+        authorizedAt: null,
+        authorizedBy: null,
+      },
+      settings: workflow.settings
+        ? {
+            ...workflow.settings,
+            defaultServerId: null,
+            authorizedAckAt: null,
+            authorizedAckBy: null,
+          }
+        : undefined,
+      nodes: workflow.nodes.map((n) => ({
+        ...n,
+        data: {
+          ...n.data,
+          serverId: null,
+          serverName: n.data.serverId ? (serverNameById.get(n.data.serverId) ?? null) : null,
+        },
+      })),
+      edges: workflow.edges,
+    };
+    const blob = new Blob([JSON.stringify(exportPayload, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `${workflow.name.toLowerCase().replace(/\s+/g, '-')}.reconflow.json`;
+    a.download = `${workflow.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'workflow'}.reconflow.json`;
     a.click();
     URL.revokeObjectURL(url);
-    setToast({ kind: 'ok', message: 'Workflow exported as JSON' });
+    setToast({ kind: 'ok', message: 'Workflow exported as JSON (server names only, no secrets)' });
   };
 
   const filteredPlugins = useMemo(() => {
@@ -644,29 +687,9 @@ export function WorkflowEditor() {
               </button>
               <button
                 type="button"
-                onClick={() => importInputRef.current?.click()}
-                title="Import workflow JSON"
-                className="inline-flex items-center gap-1 px-2 py-1 rounded text-[12px] text-[var(--rf-mut)] hover:text-[var(--rf-fg)] hover:bg-[var(--rf-panel2)] whitespace-nowrap"
-              >
-                <Upload className="w-3.5 h-3.5" aria-hidden="true" />
-                Import
-              </button>
-              <input
-                ref={importInputRef}
-                type="file"
-                accept="application/json,.json"
-                className="hidden"
-                onChange={(e) => {
-                  const file = e.target.files?.[0];
-                  if (!file) return;
-                  void file.text().then((txt) => importWorkflowJson(txt));
-                  e.target.value = '';
-                }}
-              />
-              <button
-                type="button"
                 onClick={handleExportWorkflowJson}
-                title="Export workflow JSON"
+                title="Export workflow JSON (no server secrets)"
+                data-testid="editor-export-btn"
                 className="inline-flex items-center gap-1 px-2 py-1 rounded text-[12px] text-[var(--rf-mut)] hover:text-[var(--rf-fg)] hover:bg-[var(--rf-panel2)] whitespace-nowrap"
               >
                 <Download className="w-3.5 h-3.5" aria-hidden="true" />
@@ -677,27 +700,12 @@ export function WorkflowEditor() {
 
           <button
             type="button"
-            onClick={() => void saveWorkflowNow({ notify: true })}
-            title="Save workflow & cloud snapshot (Ctrl+S)"
-            data-testid="save-workflow-btn"
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded border text-[12px] font-medium whitespace-nowrap transition-colors ${
-              hasUnsavedChanges
-                ? 'border-[var(--rf-warn)]/70 bg-[var(--rf-warn)]/10 text-[var(--rf-warn)] hover:bg-[var(--rf-warn)]/20'
-                : 'border-[var(--rf-line)] bg-[var(--rf-bg)] text-[var(--rf-mut)] hover:text-[var(--rf-fg)]'
-            }`}
-          >
-            <Save className="w-3.5 h-3.5" aria-hidden="true" />
-            <span>{hasUnsavedChanges ? 'Save*' : 'Save'}</span>
-          </button>
-
-          <button
-            type="button"
             onClick={() => setCloudHistoryOpen(true)}
-            title="Firebase Cloud Version History (stored in cloud, never on BYOS servers)"
+            title="Cloud revision history (last 20 versions)"
             data-testid="open-cloud-history-btn"
             className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded border border-[var(--rf-line)] bg-[var(--rf-bg)] text-[12px] text-[var(--rf-fg)] hover:border-[var(--rf-accent)]/70 hover:text-[var(--rf-accent)] whitespace-nowrap transition-colors"
           >
-            <Cloud className="w-3.5 h-3.5 text-[var(--rf-accent)]" aria-hidden="true" />
+            <History className="w-3.5 h-3.5 text-[var(--rf-accent)]" aria-hidden="true" />
             <span>Versions</span>
           </button>
 
@@ -712,6 +720,38 @@ export function WorkflowEditor() {
           </button>
         </div>
       </div>
+
+      {/* Multi-tab Conflict Resolution Banner */}
+      {conflictBanner && workflow && (
+        <div
+          data-testid="revision-conflict-banner"
+          className="shrink-0 px-4 py-2 border-b border-[var(--rf-warn)]/50 bg-[var(--rf-warn)]/10 flex flex-wrap items-center justify-between gap-2 text-[12px]"
+        >
+          <div className="flex items-center gap-2 text-[var(--rf-warn)]">
+            <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            <span>{conflictBanner.message}</span>
+          </div>
+          <div className="flex items-center gap-2">
+            {conflictBanner.previousVersionId && (
+              <button
+                type="button"
+                onClick={() => void restoreWorkflowVersion(workflow.id, conflictBanner.previousVersionId!)}
+                className="px-2.5 py-1 rounded border border-[var(--rf-warn)]/60 bg-[var(--rf-panel)] text-[var(--rf-fg)] hover:border-[var(--rf-accent)] text-[11.5px] font-medium"
+              >
+                Restore previous version
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={dismissConflictBanner}
+              aria-label="Dismiss conflict notice"
+              className="p-1 rounded text-[var(--rf-mut)] hover:text-[var(--rf-fg)]"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Tab Content */}
       {workflowTab === 'settings' ? (
@@ -948,14 +988,25 @@ export function WorkflowEditor() {
                     setSelectedNodeId(node.id);
                     if (inspectorCollapsed) openInspectorPeek();
                   }}
+                  onNodeDoubleClick={(_e, node) => {
+                    const wfNode = workflow?.nodes.find((n) => n.id === node.id);
+                    if (wfNode?.data.type === 'javascript') {
+                      setSelectedNodeId(wfNode.id);
+                      setJsEditorNodeId(wfNode.id);
+                    }
+                  }}
                   onPaneClick={() => setSelectedNodeId(null)}
                   snapToGrid
                   snapGrid={[20, 20]}
+                  minZoom={0.2}
+                  maxZoom={2}
+                  defaultViewport={{ x: 60, y: 60, zoom: DEFAULT_CANVAS_ZOOM }}
                   fitView
-                  fitViewOptions={{ padding: 0.14 }}
+                  fitViewOptions={{ padding: 0.2, minZoom: 0.25, maxZoom: DEFAULT_CANVAS_ZOOM }}
                 >
-                  <Background variant={BackgroundVariant.Dots} gap={20} size={2} color="var(--grid)" />
+                  <Background variant={BackgroundVariant.Dots} gap={20} size={2.5} color="var(--grid-dot)" />
                   <Controls showInteractive={false} />
+                  <CanvasZoomBadge />
                   <CanvasAutoFit fitKey={fitKey} />
                   <MiniMap
                     pannable
@@ -1080,94 +1131,18 @@ export function WorkflowEditor() {
         </>
       )}
 
-      {/* Firebase Cloud Version History Drawer */}
+      {/* Cloud Version History Drawer */}
       <CloudVersionHistoryModal />
 
-      {/* Save or Discard Changes Confirmation Modal (on hamburger navigation) */}
-      {pendingNavigationTarget && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-[1px] p-4"
-          onClick={() => {
-            if (!savingExit) cancelWorkflowExit();
-          }}
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="unsaved-exit-title"
-          data-testid="unsaved-exit-modal"
-        >
-          <div
-            className="w-full max-w-md rounded-lg border border-[var(--rf-line)] bg-[var(--rf-panel)] shadow-2xl overflow-hidden"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="px-5 py-4 border-b border-[var(--rf-line)] flex items-start gap-3">
-              <div className="p-2 rounded-md border border-[var(--rf-warn)]/40 bg-[var(--rf-warn)]/10 text-[var(--rf-warn)] shrink-0">
-                <AlertTriangle className="w-4 h-4" aria-hidden="true" />
-              </div>
-              <div className="min-w-0">
-                <h2 id="unsaved-exit-title" className="text-[14.5px] font-semibold text-[var(--rf-fg)]">
-                  Save or discard changes?
-                </h2>
-                <p className="mt-1 text-[12.5px] text-[var(--rf-mut)] leading-relaxed">
-                  {hasUnsavedChanges ? (
-                    <>
-                      You have unsaved changes in{' '}
-                      <span className="text-[var(--rf-fg)] font-medium">{workflow?.name ?? 'this workflow'}</span>.
-                      Save before jumping to{' '}
-                      <span className="text-[var(--rf-fg)] font-medium">
-                        {NAV_TARGET_LABELS[pendingNavigationTarget]}
-                      </span>
-                      , or discard your edits.
-                    </>
-                  ) : (
-                    <>
-                      You are leaving{' '}
-                      <span className="text-[var(--rf-fg)] font-medium">{workflow?.name ?? 'this workflow'}</span> for{' '}
-                      <span className="text-[var(--rf-fg)] font-medium">
-                        {NAV_TARGET_LABELS[pendingNavigationTarget]}
-                      </span>
-                      . Save a snapshot (and sync to Firebase Cloud if signed in) or discard changes to continue.
-                    </>
-                  )}
-                </p>
-              </div>
-            </div>
-
-            <div className="px-5 py-3 bg-[var(--rf-bg)]/50 flex items-center justify-end gap-2">
-              <button
-                type="button"
-                disabled={savingExit}
-                onClick={cancelWorkflowExit}
-                data-testid="exit-cancel-btn"
-                className="px-3 py-1.5 rounded-md border border-[var(--rf-line)] bg-[var(--rf-panel)] text-[12.5px] text-[var(--rf-mut)] hover:text-[var(--rf-fg)] disabled:opacity-50"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                disabled={savingExit}
-                onClick={discardChangesAndExit}
-                data-testid="exit-discard-btn"
-                className="px-3 py-1.5 rounded-md border border-[var(--rf-bad)]/60 bg-[var(--rf-bad)]/10 text-[12.5px] font-medium text-[var(--rf-bad)] hover:bg-[var(--rf-bad)]/20 disabled:opacity-50"
-              >
-                Discard changes
-              </button>
-              <button
-                type="button"
-                disabled={savingExit}
-                onClick={() => {
-                  setSavingExit(true);
-                  void confirmSaveAndExit().finally(() => setSavingExit(false));
-                }}
-                data-testid="exit-save-btn"
-                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] text-[12.5px] font-medium hover:brightness-105 disabled:opacity-50"
-              >
-                <Save className="w-3.5 h-3.5" aria-hidden="true" />
-                {savingExit ? 'Saving...' : 'Save & continue'}
-              </button>
-            </div>
-          </div>
-        </div>
+      {/* Floating JavaScript Advanced Editor Window (portaled over the canvas) */}
+      {activeJsEditorNode && (
+        <JavaScriptInspectorModal
+          node={activeJsEditorNode}
+          onClose={() => setJsEditorNodeId(null)}
+          onOpenDocs={() => setJsDocsPlugin(getNodePlugin('javascript') ?? null)}
+        />
       )}
+      <NodeDocsModal plugin={jsDocsPlugin} onClose={() => setJsDocsPlugin(null)} />
     </div>
   );
 }

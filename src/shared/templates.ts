@@ -1,3 +1,4 @@
+import { hashJsCode } from './envelope';
 import { getNodePlugin } from './nodes';
 import { JS_SNIPPETS } from './nodes/transformNodes';
 import type { ScopeConfig, WorkflowEdgeInstance, WorkflowNodeInstance, WorkflowTemplate } from './types';
@@ -46,7 +47,10 @@ export function createDefaultScope(): ScopeConfig {
   };
 }
 
-export function buildTemplates(primaryServerId = 'srv-recon-01', secondaryServerId = 'srv-lab-02'): WorkflowTemplate[] {
+export function buildTemplates(
+  primaryServerId: string | null = null,
+  secondaryServerId: string | null = null,
+): WorkflowTemplate[] {
   return [
     {
       id: 'tpl-full-recon',
@@ -134,8 +138,34 @@ export function buildTemplates(primaryServerId = 'srv-recon-01', secondaryServer
         mkNode('u2', 'subfinder', 300, 180, primaryServerId, { rateLimit: 50 }),
         mkNode('u3', 'httpx', 560, 180, primaryServerId, { threads: 30, statusCode: true, techDetect: true }),
         mkNode('u4', 'gau', 820, 180, primaryServerId, { threads: 5, includeSubs: true }),
-        mkNode('u5', 'javascript', 1080, 100, null, { code: JS_SNIPPETS[0]!.code, timeoutMs: 5000 }, 'Extract params'),
-        mkNode('u6', 'javascript', 1080, 270, null, { code: JS_SNIPPETS[3]!.code, timeoutMs: 5000 }, 'Extract JS files'),
+        mkNode(
+          'u5',
+          'javascript',
+          1080,
+          100,
+          null,
+          {
+            code: JS_SNIPPETS[0]!.code,
+            timeoutMs: 5000,
+            validationState: 'valid',
+            validatedCodeHash: hashJsCode(JS_SNIPPETS[0]!.code),
+          },
+          'Extract params',
+        ),
+        mkNode(
+          'u6',
+          'javascript',
+          1080,
+          270,
+          null,
+          {
+            code: JS_SNIPPETS[3]!.code,
+            timeoutMs: 5000,
+            validationState: 'valid',
+            validatedCodeHash: hashJsCode(JS_SNIPPETS[3]!.code),
+          },
+          'Extract JS files',
+        ),
         mkNode('u7', 'export', 1350, 180, null, { format: 'json', filename: 'url-param-inventory' }),
       ],
       edges: [

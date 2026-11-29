@@ -593,14 +593,6 @@ export class SshTransport implements ExecutionTransport {
       };
 
       if (server.authType === 'private_key') {
-        if (secrets.secret.startsWith('preview-demo-key-placeholder-')) {
-          reject(
-            new Error(
-              `Server "${server.name}" (${server.host}) is a built-in preview demo server with a placeholder key. Add your own server with a real SSH key in Servers, or switch Transport Mode to Mock in Settings.`,
-            ),
-          );
-          return;
-        }
         config.privateKey = secrets.secret;
         if (secrets.passphrase) config.passphrase = secrets.passphrase;
       } else {
@@ -1030,6 +1022,13 @@ export class SshTransport implements ExecutionTransport {
   }
 }
 
-export function createTransport(mode: 'mock' | 'ssh', opts?: { fast?: boolean; stepDelayMs?: number; simulateDisconnectOnce?: boolean }): ExecutionTransport {
-  return mode === 'ssh' ? new SshTransport() : new MockTransport(opts);
+export function createTransport(
+  mode: 'mock' | 'ssh',
+  opts?: { fast?: boolean; stepDelayMs?: number; simulateDisconnectOnce?: boolean },
+): ExecutionTransport {
+  const allowMock = process.env.RECONFLOW_ALLOW_MOCK === 'true' || process.env.NODE_ENV === 'test';
+  if (mode === 'mock' && allowMock) {
+    return new MockTransport(opts);
+  }
+  return new SshTransport();
 }

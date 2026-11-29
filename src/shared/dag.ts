@@ -1,3 +1,4 @@
+import { hashJsCode } from './envelope';
 import { arePortTypesCompatible, getNodePlugin } from './nodes';
 import type { WorkflowEdgeInstance, WorkflowGraph, WorkflowNodeInstance } from './types';
 
@@ -8,6 +9,7 @@ export interface DagValidationError {
     | 'INCOMPATIBLE_PORTS'
     | 'MISSING_SERVER'
     | 'INVALID_CONFIG'
+    | 'INVALID_JS_NODE'
     | 'EMPTY_WORKFLOW'
     | 'MISSING_SCOPE';
   nodeId?: string;
@@ -20,6 +22,24 @@ export interface DagValidationResult {
   valid: boolean;
   errors: DagValidationError[];
   layers: string[][];
+}
+
+export function isJsNodeValidated(config: Record<string, unknown>): {
+  status: 'valid' | 'invalid' | 'not_run';
+  stale: boolean;
+} {
+  const code = typeof config.code === 'string' ? config.code : '';
+  const state = config.validationState;
+  const hash = typeof config.validatedCodeHash === 'string' ? config.validatedCodeHash : '';
+  const currentHash = hashJsCode(code);
+
+  if (state === 'invalid') {
+    return { status: 'invalid', stale: hash !== currentHash };
+  }
+  if (state === 'valid' && hash === currentHash) {
+    return { status: 'valid', stale: false };
+  }
+  return { status: 'not_run', stale: Boolean(hash && hash !== currentHash) };
 }
 
 export function validateAndPlanDag(
@@ -46,7 +66,7 @@ export function validateAndPlanDag(
     errors.push({
       code: 'MISSING_SCOPE',
       message: 'Workflow scope has no in-scope domains or wildcards.',
-      fixHint: 'Open Scope & Settings and add at least one authorized domain (e.g., *.example.com).',
+      fixHint: 'Open Workflow settings and add at least one authorized domain (e.g., *.example.com).',
     });
   }
 
@@ -74,6 +94,25 @@ export function validateAndPlanDag(
         message: `${plugin.label}: ${firstIssue?.path.join('.') || 'config'} — ${firstIssue?.message ?? 'invalid configuration'}`,
         fixHint: `Select "${node.data.label}" in the inspector and correct its settings.`,
       });
+    }
+
+    // JavaScript nodes MUST pass test validation before workflow execution can start
+    if (node.data.type === 'javascript') {
+      const jsState = isJsNodeValidated(node.data.config);
+      if (jsState.status !== 'valid') {
+        const reason =
+          jsState.status === 'invalid'
+            ? `JavaScript node "${node.data.label}" failed output validation.`
+            : jsState.stale
+              ? `JavaScript node "${node.data.label}" was edited since its last test run and must be re-validated.`
+              : `JavaScript node "${node.data.label}" has not been tested yet.`;
+        errors.push({
+          code: 'INVALID_JS_NODE',
+          nodeId: node.id,
+          message: reason,
+          fixHint: `Select "${node.data.label}", click "Open editor", and run a valid test before starting the workflow.`,
+        });
+      }
     }
 
     // Validate server binding for tool nodes

@@ -147,12 +147,13 @@ export async function runServerOnboarding(params: {
   transport: ExecutionTransport;
   acceptNewHostKey?: boolean;
   fromStepIndex?: number;
+  ephemeralSecrets?: StoredServerSecrets;
 }): Promise<OnboardingSession> {
-  const { workspaceId, userId, userEmail, serverId, transport, acceptNewHostKey = true, fromStepIndex = 0 } = params;
+  const { workspaceId, userId, userEmail, serverId, transport, acceptNewHostKey = true, fromStepIndex = 0, ephemeralSecrets } = params;
   const server = db.getServer(workspaceId, serverId);
-  const secrets = db.getServerDecryptedSecrets(workspaceId, serverId);
+  const secrets = ephemeralSecrets ?? db.getServerDecryptedSecrets(workspaceId, serverId);
   if (!server || !secrets) {
-    throw new Error(`Server ${serverId} not found`);
+    throw new Error(`Server ${serverId} credentials unavailable. Decrypt in browser with your recovery key and retry.`);
   }
 
   db.updateServerRuntime(workspaceId, serverId, { status: 'onboarding' });
@@ -425,10 +426,13 @@ export async function checkAllServerTools(params: {
   workspaceId: string;
   serverId: string;
   transport: ExecutionTransport;
+  ephemeralSecrets?: StoredServerSecrets;
 }): Promise<ServerRecord> {
   const server = db.getServer(params.workspaceId, params.serverId);
-  const secrets = db.getServerDecryptedSecrets(params.workspaceId, params.serverId);
-  if (!server || !secrets) throw new Error('Server not found');
+  const secrets = params.ephemeralSecrets ?? db.getServerDecryptedSecrets(params.workspaceId, params.serverId);
+  if (!server || !secrets) {
+    throw new Error('Server credentials unavailable. Ensure your recovery key is loaded in this browser.');
+  }
 
   const updatedTools: Record<string, ToolVersionInfo> = { ...server.tools };
   for (const bin of CORE_TOOL_BINARIES) {

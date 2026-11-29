@@ -1,4 +1,5 @@
 import { NucleiConfigSchema } from '../schemas';
+import { NucleiEnvelopeSchema } from '../envelope';
 import {
   SAFE_DEFAULT_NUCLEI_EXCLUDE_TAGS,
   buildSafeCommand,
@@ -31,6 +32,10 @@ export const nucleiNode: ReconNodePlugin<NucleiCfg> = {
   category: 'Scan',
   label: 'nuclei',
   description: 'Template-based security checks. Enforces non-intrusive recon tags by default.',
+  docs: {
+    man: 'https://docs.projectdiscovery.io/opensource/nuclei/overview',
+    isExternal: true,
+  },
   requiresServer: true,
   tool: {
     binary: 'nuclei',
@@ -118,18 +123,30 @@ export const nucleiNode: ReconNodePlugin<NucleiCfg> = {
       timeoutSec: cfg.timeoutSec,
     });
   },
-  async *parseOutput(stdout, sourceNode) {
+  async *parseOutput(stdout, sourceNode, options) {
     const seen = new Set<string>();
     for await (const rawLine of stdout) {
       const line = rawLine.trim();
-      if (!line || !line.startsWith('{')) continue;
+      if (!line) continue;
+      if (!line.startsWith('{')) {
+        options?.onMalformedLine?.(line, 'Non-JSON line from nuclei');
+        continue;
+      }
       let obj: Record<string, unknown>;
       try {
         obj = JSON.parse(line) as Record<string, unknown>;
       } catch {
+        options?.onMalformedLine?.(line, 'Malformed JSON line from nuclei');
         continue;
       }
-      if (!obj['template-id'] && !obj.templateID) continue;
+      // Ignore nuclei -stats-json progress objects cleanly
+      if ('percent' in obj || 'requests' in obj || 'rps' in obj) {
+        if (!obj['template-id'] && !obj.templateID) continue;
+      }
+      if (!obj['template-id'] && !obj.templateID) {
+        options?.onMalformedLine?.(line, 'Missing template-id in nuclei JSONL');
+        continue;
+      }
       const templateId = String(obj['template-id'] ?? obj.templateID ?? 'unknown-template');
       const info = (obj.info && typeof obj.info === 'object' ? obj.info : {}) as Record<string, unknown>;
       const rawSeverity = String(info.severity ?? 'info').toLowerCase();
@@ -138,26 +155,63 @@ export const nucleiNode: ReconNodePlugin<NucleiCfg> = {
         : 'info';
       const templateName = String(info.name ?? templateId);
       const matchedAt = String(obj['matched-at'] ?? obj.matched ?? obj.host ?? '');
-      if (!matchedAt) continue;
+      if (!matchedAt) {
+        options?.onMalformedLine?.(line, 'Missing matched-at in nuclei finding');
+        continue;
+      }
 
       const key = `finding:${templateId}:${matchedAt}`;
       if (seen.has(key)) continue;
       seen.add(key);
 
+      const tags = Array.isArray(info.tags)
+        ? info.tags.map(String)
+        : typeof info.tags === 'string'
+          ? info.tags.split(',').map((t) => t.trim()).filter(Boolean)
+          : [];
+      const evidence =
+        Array.isArray(obj['extracted-results']) && obj['extracted-results'].length > 0
+          ? obj['extracted-results'].map(String).join(', ')
+          : typeof obj['matcher-name'] === 'string'
+            ? obj['matcher-name']
+            : typeof obj.response === 'string'
+              ? obj.response.slice(0, 300)
+              : undefined;
+
+      const env = NucleiEnvelopeSchema.safeParse({
+        type: 'finding',
+        value: `[${severity}] ${templateId} — ${matchedAt}`,
+        source: sourceNode,
+        firstSeen: new Date().toISOString(),
+        meta: {
+          templateId,
+          severity,
+          matchedAt,
+          tags,
+          ...(evidence ? { evidence } : {}),
+        },
+      });
+      if (!env.success) {
+        options?.onMalformedLine?.(line, env.error.issues[0]?.message);
+        continue;
+      }
+
       yield {
         key,
         kind: 'finding',
-        value: `[${severity}] ${templateId} — ${matchedAt}`,
+        type: 'finding',
+        value: env.data.value,
         rootDomain: extractRootDomain(matchedAt),
-        source: sourceNode,
+        source: env.data.source,
         sources: [sourceNode],
-        firstSeen: new Date().toISOString(),
+        firstSeen: env.data.firstSeen,
+        meta: env.data.meta,
         metadata: {
           severity,
           templateId,
           templateName,
           matchedAt,
-          tags: Array.isArray(info.tags) ? info.tags.map(String) : undefined,
+          tags,
           requestSnippet: typeof obj.request === 'string' ? obj.request.slice(0, 1500) : undefined,
           responseSnippet: typeof obj.response === 'string' ? obj.response.slice(0, 1500) : undefined,
         },

@@ -1,10 +1,22 @@
 import { create } from 'zustand';
+import { apiUrl } from '../client/apiBase';
 import {
-  isCloudUserVerified,
-  saveWorkflowVersionToCloud,
-  type CloudVersionTrigger,
-  type CloudWorkflowVersionRecord,
-} from '../firebase';
+  buildRecoveryLink,
+  computeClientFingerprint,
+  decryptSecretsFromCloud,
+  deriveAuthVerifier,
+  encryptSecretsForCloud,
+  generateRecoveryKey,
+  generateWorkspaceId,
+  loadLocalWorkspaceSession,
+  parseRecoveryHash,
+  saveLocalWorkspaceSession,
+} from '../client/cryptoVault';
+import {
+  enqueueOfflineMutation,
+  listOfflineMutations,
+  removeOfflineMutation,
+} from '../client/offlineQueue';
 import { computeAutoLayout } from '../shared/dag';
 import { getNodePlugin } from '../shared/nodes';
 import type {
@@ -24,6 +36,7 @@ import type {
   WorkflowSettings,
   WorkflowSummary,
   WorkflowTemplate,
+  WorkflowVersionRecord,
   WorkspaceDashboardSummary,
   WorkspaceRecord,
   WorkspaceUser,
@@ -32,6 +45,7 @@ import type {
 export type AppView = 'workspace' | 'workflow' | 'servers' | 'runs' | 'templates' | 'settings';
 export type WorkflowEditorTab = 'graph' | 'settings' | 'runs';
 export type EdgeLineStyle = 'straight' | 'curved';
+export type CloudSyncStatus = 'idle' | 'saving' | 'saved' | 'offline' | 'conflict';
 
 function loadInitialEdgeStyle(): EdgeLineStyle {
   try {
@@ -41,6 +55,22 @@ function loadInitialEdgeStyle(): EdgeLineStyle {
     // Ignore storage unavailability
   }
   return 'straight';
+}
+
+function loadInitialTheme(): 'dark' | 'light' {
+  try {
+    const saved = window.localStorage.getItem('reconflow-theme');
+    if (saved === 'light' || saved === 'dark') return saved;
+  } catch {
+    // Ignore storage unavailability
+  }
+  return 'dark';
+}
+
+function applyThemeToDom(theme: 'dark' | 'light'): void {
+  if (typeof document === 'undefined') return;
+  document.documentElement.classList.toggle('dark', theme === 'dark');
+  document.documentElement.dataset.theme = theme;
 }
 
 function updateUrlHash(hash: string): void {
@@ -66,6 +96,29 @@ interface WorkspaceSnapshotResponse {
   activities: ActivityEntry[];
 }
 
+interface EphemeralServerSecret {
+  secret: string;
+  passphrase: string;
+  providerConfigYaml: string;
+}
+
+export interface ConflictBannerState {
+  message: string;
+  previousVersionId: string | null;
+  latestRevision: number;
+}
+
+class ApiError extends Error {
+  readonly status: number;
+  readonly payload: Record<string, unknown>;
+  constructor(message: string, status: number, payload: Record<string, unknown>) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.payload = payload;
+  }
+}
+
 interface ReconStoreState {
   // Navigation & Theme
   view: AppView;
@@ -74,15 +127,25 @@ interface ReconStoreState {
   edgeStyle: EdgeLineStyle;
   commandPaletteOpen: boolean;
   newWorkflowModalOpen: boolean;
+  importWorkflowModalOpen: boolean;
+  jsEditorNodeId: string | null;
   authModalOpen: boolean;
   pendingRunAction: (() => Promise<void>) | null;
   toast: { kind: 'ok' | 'err' | 'info'; message: string } | null;
 
-  // Auth (in-memory Bearer token only — never localStorage)
-  authToken: string | null;
-  hasRegisteredUsers: boolean;
-  previewMode: boolean;
+  // Anonymous Recovery-Key Workspace Auth (zero sign-in / zero sign-up)
+  workspaceId: string | null;
+  recoveryKey: string | null;
+  authVerifier: string | null;
+  recoveryBannerDismissed: boolean;
+  allowMockTransport: boolean;
   user: WorkspaceUser | null;
+
+  // Automatic Cloud Sync Status
+  syncStatus: CloudSyncStatus;
+  lastSavedAt: string | null;
+  pendingOfflineCount: number;
+  conflictBanner: ConflictBannerState | null;
 
   // Workspace Data
   loading: boolean;
@@ -105,14 +168,13 @@ interface ReconStoreState {
   transportMode: 'mock' | 'ssh';
   rateLimits: RateLimitDefaults;
 
-  // Undo / Redo, Unsaved Guard & Cloud Version History
+  // Undo / Redo & Version History (last 20 revisions per workflow)
   past: HistoryEntry[];
   future: HistoryEntry[];
   clipboardNode: WorkflowNodeInstance | null;
-  hasUnsavedChanges: boolean;
-  lastSavedWorkflowSnapshot: WorkflowGraph | null;
-  pendingNavigationTarget: AppView | null;
   cloudHistoryOpen: boolean;
+  workflowVersions: WorkflowVersionRecord[];
+  workflowVersionsLoading: boolean;
 
   // Onboarding live session
   onboardingSessions: Record<string, OnboardingSession>;
@@ -131,12 +193,12 @@ interface ReconStoreState {
   setEdgeStyle: (style: EdgeLineStyle) => void;
   setCommandPaletteOpen: (open: boolean) => void;
   setNewWorkflowModalOpen: (open: boolean) => void;
+  setImportWorkflowModalOpen: (open: boolean) => void;
+  setJsEditorNodeId: (nodeId: string | null) => void;
   setCloudHistoryOpen: (open: boolean) => void;
-  requestWorkflowExit: (target: AppView, opts?: { alwaysPrompt?: boolean }) => void;
-  cancelWorkflowExit: () => void;
-  confirmSaveAndExit: () => Promise<void>;
-  discardChangesAndExit: () => void;
-  restoreWorkflowFromCloudVersion: (version: CloudWorkflowVersionRecord) => Promise<void>;
+  dismissRecoveryBanner: () => void;
+  dismissConflictBanner: () => void;
+  requestWorkflowExit: (target: AppView) => void;
   setToast: (toast: { kind: 'ok' | 'err' | 'info'; message: string } | null) => void;
   setConsoleOpen: (open: boolean) => void;
   setConsoleHeight: (h: number) => void;
@@ -147,13 +209,13 @@ interface ReconStoreState {
   setOnboardingModalServerId: (id: string | null) => void;
   closeAuthAckModal: () => void;
 
-  // API & Lifecycle
+  // Lifecycle & Recovery Key
   bootstrap: () => Promise<void>;
   applyHashRoute: () => Promise<void>;
   refreshWorkspaceSummary: () => Promise<void>;
-  login: (email: string, password: string) => Promise<void>;
-  register: (email: string, password: string) => Promise<void>;
-  logout: () => Promise<void>;
+  getRecoveryLink: () => string | null;
+  rotateRecoveryKey: () => Promise<string>;
+  flushOfflineQueue: () => Promise<void>;
 
   // Multi-Workflow Workspace Actions
   openWorkflow: (workflowId: string, tab?: WorkflowEditorTab) => Promise<void>;
@@ -163,19 +225,26 @@ interface ReconStoreState {
     targetLabel?: string;
     templateId?: string;
   }) => Promise<WorkflowGraph>;
+  importWorkflowFromJson: (rawJson: string) => Promise<{
+    workflow: WorkflowGraph;
+    unknownNodeTypes: string[];
+  }>;
   duplicateWorkflow: (workflowId: string) => Promise<void>;
   archiveWorkflow: (workflowId: string) => Promise<void>;
   saveWorkflowSettings: (
     workflowId: string,
     payload: { name?: string; description?: string; targetLabel?: string; settings: WorkflowSettings },
+    opts?: { silent?: boolean },
   ) => Promise<void>;
+  loadWorkflowVersions: (workflowId: string) => Promise<void>;
+  restoreWorkflowVersion: (workflowId: string, versionId: string) => Promise<void>;
   runWorkflowById: (workflowId: string) => Promise<void>;
   pauseRunById: (runId: string) => Promise<void>;
   resumeRunById: (runId: string) => Promise<void>;
   stopRunById: (runId: string) => Promise<void>;
   retryRunFromFailedNode: (runId: string) => Promise<void>;
 
-  // Workflow mutations
+  // Workflow mutations (all trigger debounced cloud autosave)
   setNodesAndEdges: (nodes: WorkflowNodeInstance[], edges: WorkflowEdgeInstance[], pushHistory?: boolean) => void;
   addNode: (type: string, position?: { x: number; y: number }) => void;
   updateNodeConfig: (nodeId: string, patch: Record<string, unknown>) => void;
@@ -189,14 +258,7 @@ interface ReconStoreState {
   autoLayout: () => void;
   updateScope: (patch: Partial<ScopeConfig>) => void;
   acknowledgeAuthorization: () => Promise<void>;
-  loadTemplate: (templateId: string) => void;
-  importWorkflowJson: (jsonText: string) => void;
-  saveWorkflowNow: (opts?: {
-    notify?: boolean;
-    versionLabel?: string;
-    trigger?: CloudVersionTrigger;
-    skipCloud?: boolean;
-  }) => Promise<void>;
+  flushWorkflowAutosaveNow: () => Promise<void>;
 
   // Execution
   runWorkflow: (opts?: { mode?: 'all' | 'from_node' | 'single_node'; targetNodeId?: string; pinnedInput?: ReconItem[] }) => Promise<void>;
@@ -205,47 +267,93 @@ interface ReconStoreState {
   stopActiveRun: () => Promise<void>;
   selectRun: (runId: string) => void;
 
-  // Servers & Onboarding
-  addServer: (payload: Record<string, unknown>) => Promise<ServerRecord>;
-  replaceServerSecret: (serverId: string, payload: { authType: 'private_key' | 'password'; secret: string; passphrase: string }) => Promise<void>;
+  // Servers & Onboarding (browser-encrypted zero-knowledge secrets)
+  addServer: (payload: {
+    name: string;
+    host: string;
+    port: number;
+    username: string;
+    authType: 'private_key' | 'password';
+    secret: string;
+    passphrase?: string;
+    jumpHost?: string;
+    tags?: string[];
+    maxConcurrency?: number;
+    providerConfigYaml?: string;
+  }) => Promise<ServerRecord>;
+  updateServer: (
+    serverId: string,
+    payload: {
+      name?: string;
+      host?: string;
+      port?: number;
+      username?: string;
+      authType?: 'private_key' | 'password';
+      jumpHost?: string | null;
+      tags?: string[];
+      maxConcurrency?: number;
+      secret?: string;
+      passphrase?: string;
+      providerConfigYaml?: string;
+    },
+  ) => Promise<ServerRecord>;
+  replaceServerSecret: (
+    serverId: string,
+    payload: { authType: 'private_key' | 'password'; secret: string; passphrase: string; providerConfigYaml?: string },
+  ) => Promise<void>;
   deleteServer: (serverId: string) => Promise<void>;
   startOnboarding: (serverId: string, fromStepIndex?: number) => Promise<void>;
   checkServerTools: (serverId: string) => Promise<void>;
   updateServerTool: (serverId: string, binary: string) => Promise<void>;
+  fetchToolHelp: (serverId: string, binary: string) => Promise<{ binary: string; exitCode: number; output: string }>;
 
-  // Settings
+  // Settings (autosaved)
   updateWorkspaceSettings: (patch: Partial<{ transportMode: 'mock' | 'ssh'; rateLimits: RateLimitDefaults }>) => Promise<void>;
   refreshAuditLogs: () => Promise<void>;
 }
 
-let saveTimer: ReturnType<typeof setTimeout> | null = null;
+let workflowSaveTimer: ReturnType<typeof setTimeout> | null = null;
+let offlineRetryTimer: ReturnType<typeof setTimeout> | null = null;
+let offlineRetryAttempt = 0;
+let onlineListenerBound = false;
 let runStreamAbort: AbortController | null = null;
 let onboardStreamAbort: AbortController | null = null;
 let workspaceStreamAbort: AbortController | null = null;
 let workspacePollTimer: ReturnType<typeof setInterval> | null = null;
+let localMutationSeq = 0;
+
+interface AuthContext {
+  workspaceId: string | null;
+  authVerifier: string | null;
+}
 
 async function apiFetch<T>(
   url: string,
   options: RequestInit = {},
-  token?: string | null,
+  auth?: AuthContext,
 ): Promise<T> {
   const headers: Record<string, string> = {
     'X-Requested-With': 'ReconFlow',
     ...(options.body ? { 'Content-Type': 'application/json' } : {}),
-    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    ...(auth?.workspaceId ? { 'X-ReconFlow-Workspace': auth.workspaceId } : {}),
+    ...(auth?.authVerifier ? { Authorization: `Bearer ${auth.authVerifier}` } : {}),
     ...((options.headers as Record<string, string> | undefined) ?? {}),
   };
-  const res = await fetch(url, { ...options, headers });
+  const res = await fetch(apiUrl(url), { ...options, headers });
   const data = (await res.json().catch(() => ({}))) as T & { error?: string };
   if (!res.ok) {
-    throw new Error(data.error || `Request failed (${res.status})`);
+    throw new ApiError(
+      data.error || `Request failed (${res.status})`,
+      res.status,
+      data as unknown as Record<string, unknown>,
+    );
   }
   return data;
 }
 
 async function consumeSseStream(
   url: string,
-  token: string | null,
+  auth: AuthContext,
   signal: AbortSignal,
   onMessage: (data: unknown) => void,
   onOpen?: () => void,
@@ -253,10 +361,11 @@ async function consumeSseStream(
 ): Promise<void> {
   const headers: Record<string, string> = {
     Accept: 'text/event-stream',
-    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    ...(auth.workspaceId ? { 'X-ReconFlow-Workspace': auth.workspaceId } : {}),
+    ...(auth.authVerifier ? { Authorization: `Bearer ${auth.authVerifier}` } : {}),
   };
   try {
-    const resp = await fetch(url, { headers, signal });
+    const resp = await fetch(apiUrl(url), { headers, signal });
     if (!resp.ok || !resp.body) {
       onClose?.();
       return;
@@ -291,6 +400,14 @@ async function consumeSseStream(
 }
 
 export const useReconStore = create<ReconStoreState>((set, get) => {
+  const initialTheme = loadInitialTheme();
+  applyThemeToDom(initialTheme);
+
+  const getAuth = (): AuthContext => ({
+    workspaceId: get().workspaceId,
+    authVerifier: get().authVerifier,
+  });
+
   const showToast = (kind: 'ok' | 'err' | 'info', message: string) => {
     set({ toast: { kind, message } });
     setTimeout(() => {
@@ -298,12 +415,166 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
     }, 4500);
   };
 
+  const decryptEphemeralSecretsForServers = async (
+    serverIds: string[],
+  ): Promise<Record<string, EphemeralServerSecret>> => {
+    const key = get().recoveryKey;
+    if (!key) return {};
+    const out: Record<string, EphemeralServerSecret> = {};
+    const unique = Array.from(new Set(serverIds.filter(Boolean)));
+    for (const id of unique) {
+      const srv = get().servers.find((s) => s.id === id);
+      if (!srv?.clientEncryptedSecrets) continue;
+      try {
+        const plain = await decryptSecretsFromCloud(key, srv.clientEncryptedSecrets);
+        out[id] = {
+          secret: plain.secret ?? '',
+          passphrase: plain.passphrase ?? '',
+          providerConfigYaml: plain.providerConfigYaml ?? '',
+        };
+      } catch {
+        // Skip undecryptable entries
+      }
+    }
+    return out;
+  };
+
+  const scheduleOfflineRetry = () => {
+    if (offlineRetryTimer) clearTimeout(offlineRetryTimer);
+    const delayMs = Math.min(30_000, 1000 * 2 ** Math.min(offlineRetryAttempt, 5));
+    offlineRetryAttempt += 1;
+    offlineRetryTimer = setTimeout(() => {
+      void get().flushOfflineQueue();
+    }, delayMs);
+  };
+
+  const refreshPendingOfflineCount = async () => {
+    const wsId = get().workspaceId ?? undefined;
+    const queued = await listOfflineMutations(wsId);
+    set({ pendingOfflineCount: queued.length });
+    return queued;
+  };
+
+  const persistWorkflowToCloud = async (wf: WorkflowGraph, seqAtStart: number) => {
+    const wsId = get().workspaceId;
+    if (!wsId) return;
+    const queueKey = `workflow:${wf.id}`;
+    const body = {
+      ...wf,
+      expectedRevision: wf.revision ?? 1,
+      recordVersion: true,
+      versionLabel: 'Autosave',
+    };
+
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      await enqueueOfflineMutation({
+        key: queueKey,
+        workspaceId: wsId,
+        method: 'PUT',
+        url: `/api/workflows/${encodeURIComponent(wf.id)}`,
+        body,
+        updatedAt: new Date().toISOString(),
+        attempts: 1,
+      });
+      await refreshPendingOfflineCount();
+      set({ syncStatus: 'offline' });
+      scheduleOfflineRetry();
+      return;
+    }
+
+    set({ syncStatus: 'saving' });
+    try {
+      const res = await apiFetch<{ workflow: WorkflowGraph; summary: WorkflowSummary }>(
+        `/api/workflows/${encodeURIComponent(wf.id)}`,
+        {
+          method: 'PUT',
+          body: JSON.stringify(body),
+        },
+        getAuth(),
+      );
+      await removeOfflineMutation(queueKey);
+      offlineRetryAttempt = 0;
+      const remaining = await refreshPendingOfflineCount();
+
+      const cur = get().workflow;
+      // Preserve newer local edits if user kept typing while request was in flight
+      const updatedCurrent =
+        cur && cur.id === res.workflow.id
+          ? seqAtStart === localMutationSeq
+            ? res.workflow
+            : { ...cur, revision: res.workflow.revision, updatedAt: res.workflow.updatedAt }
+          : cur;
+
+      set({
+        workflow: updatedCurrent,
+        workflows: [res.workflow, ...get().workflows.filter((w) => w.id !== res.workflow.id)],
+        workflowSummaries: get().workflowSummaries.some((s) => s.id === res.summary.id)
+          ? get().workflowSummaries.map((s) => (s.id === res.summary.id ? res.summary : s))
+          : [res.summary, ...get().workflowSummaries],
+        syncStatus: remaining.length > 0 ? 'offline' : 'saved',
+        lastSavedAt: new Date().toISOString(),
+        conflictBanner: null,
+      });
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        const latest = err.payload.latestWorkflow as WorkflowGraph | undefined;
+        const previousVersionId =
+          typeof err.payload.previousVersionId === 'string' ? err.payload.previousVersionId : null;
+        await removeOfflineMutation(queueKey);
+        await refreshPendingOfflineCount();
+        if (latest) {
+          set({
+            workflow: latest,
+            workflows: [latest, ...get().workflows.filter((w) => w.id !== latest.id)],
+            syncStatus: 'conflict',
+            conflictBanner: {
+              message: `Updated in another tab (Rev ${latest.revision ?? 1}) — keeping newest version.`,
+              previousVersionId,
+              latestRevision: latest.revision ?? 1,
+            },
+          });
+        }
+        return;
+      }
+
+      // Network or transient server failure: queue in IndexedDB for retry with backoff
+      await enqueueOfflineMutation({
+        key: queueKey,
+        workspaceId: wsId,
+        method: 'PUT',
+        url: `/api/workflows/${encodeURIComponent(wf.id)}`,
+        body,
+        updatedAt: new Date().toISOString(),
+        attempts: 1,
+      });
+      await refreshPendingOfflineCount();
+      set({ syncStatus: 'offline' });
+      scheduleOfflineRetry();
+    }
+  };
+
+  const scheduleWorkflowAutosave = () => {
+    const wf = get().workflow;
+    if (!wf) return;
+    localMutationSeq += 1;
+    const seq = localMutationSeq;
+    set({ syncStatus: 'saving' });
+    if (workflowSaveTimer) clearTimeout(workflowSaveTimer);
+    workflowSaveTimer = setTimeout(() => {
+      workflowSaveTimer = null;
+      const latestWf = get().workflow;
+      if (latestWf) {
+        void persistWorkflowToCloud(latestWf, seq);
+      }
+    }, 800);
+  };
+
   const attachRunStream = (runId: string) => {
     runStreamAbort?.abort();
     runStreamAbort = new AbortController();
     void consumeSseStream(
       `/api/runs/${encodeURIComponent(runId)}/stream`,
-      get().authToken,
+      getAuth(),
       runStreamAbort.signal,
       (rawEvt) => {
         const evt = rawEvt as { type: string; runId: string; payload: unknown };
@@ -317,7 +588,7 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
             runs: [snap, ...get().runs.filter((r) => r.id !== snap.id)],
           });
           if (snap.status === 'done' || snap.status === 'failed' || snap.status === 'stopped') {
-            void apiFetch<{ servers: ServerRecord[] }>('/api/servers', {}, get().authToken)
+            void apiFetch<{ servers: ServerRecord[] }>('/api/servers', {}, getAuth())
               .then((s) => set({ servers: s.servers }))
               .catch(() => {});
             void get().refreshAuditLogs();
@@ -371,10 +642,10 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
     const signal = workspaceStreamAbort.signal;
 
     const connect = () => {
-      if (signal.aborted) return;
+      if (signal.aborted || !get().workspaceId || !get().authVerifier) return;
       void consumeSseStream(
         '/api/workspace/stream',
-        get().authToken,
+        getAuth(),
         signal,
         (rawEvt) => {
           const evt = rawEvt as { type: string; payload: unknown };
@@ -427,10 +698,9 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
 
     connect();
 
-    // Fallback polling when SSE is temporarily disconnected
     if (workspacePollTimer) clearInterval(workspacePollTimer);
     workspacePollTimer = setInterval(() => {
-      if (!get().workspaceSseConnected && !get().loading) {
+      if (!get().workspaceSseConnected && !get().loading && get().workspaceId) {
         void get().refreshWorkspaceSummary();
       }
     }, 5000);
@@ -439,18 +709,27 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
   return {
     view: 'workspace',
     workflowTab: 'graph',
-    theme: 'dark',
+    theme: initialTheme,
     edgeStyle: loadInitialEdgeStyle(),
     commandPaletteOpen: false,
     newWorkflowModalOpen: false,
+    importWorkflowModalOpen: false,
+    jsEditorNodeId: null,
     authModalOpen: false,
     pendingRunAction: null,
     toast: null,
 
-    authToken: null,
-    hasRegisteredUsers: false,
-    previewMode: true,
+    workspaceId: null,
+    recoveryKey: null,
+    authVerifier: null,
+    recoveryBannerDismissed: true,
+    allowMockTransport: false,
     user: null,
+
+    syncStatus: 'idle',
+    lastSavedAt: null,
+    pendingOfflineCount: 0,
+    conflictBanner: null,
 
     loading: true,
     workspace: null,
@@ -469,7 +748,7 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
     activeRun: null,
     templates: [],
     auditLogs: [],
-    transportMode: 'mock',
+    transportMode: 'ssh',
     rateLimits: {
       subfinderRate: 50,
       nucleiRate: 75,
@@ -484,10 +763,9 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
     past: [],
     future: [],
     clipboardNode: null,
-    hasUnsavedChanges: false,
-    lastSavedWorkflowSnapshot: null,
-    pendingNavigationTarget: null,
     cloudHistoryOpen: false,
+    workflowVersions: [],
+    workflowVersionsLoading: false,
 
     onboardingSessions: {},
     onboardingModalServerId: null,
@@ -498,7 +776,7 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
     selectedLogNodeId: 'all',
 
     setView: (view) => {
-      set({ view, pendingNavigationTarget: null });
+      set({ view });
       if (view === 'workflow' && get().workflow) {
         const tab = get().workflowTab;
         updateUrlHash(tab === 'graph' ? `#workflow/${get().workflow!.id}` : `#workflow/${get().workflow!.id}/${tab}`);
@@ -514,7 +792,12 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
       }
     },
     setTheme: (theme) => {
-      document.documentElement.classList.toggle('dark', theme === 'dark');
+      applyThemeToDom(theme);
+      try {
+        window.localStorage.setItem('reconflow-theme', theme);
+      } catch {
+        // ignore
+      }
       set({ theme });
     },
     setEdgeStyle: (edgeStyle) => {
@@ -528,106 +811,32 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
     },
     setCommandPaletteOpen: (commandPaletteOpen) => set({ commandPaletteOpen }),
     setNewWorkflowModalOpen: (newWorkflowModalOpen) => set({ newWorkflowModalOpen }),
-    setCloudHistoryOpen: (cloudHistoryOpen) => set({ cloudHistoryOpen }),
-    requestWorkflowExit: (target, opts) => {
-      const { view, workflow, hasUnsavedChanges } = get();
-      if (view === 'workflow' && workflow && (opts?.alwaysPrompt || hasUnsavedChanges)) {
-        set({ pendingNavigationTarget: target });
-        return;
-      }
-      get().setView(target);
-    },
-    cancelWorkflowExit: () => set({ pendingNavigationTarget: null }),
-    confirmSaveAndExit: async () => {
-      const target = get().pendingNavigationTarget;
-      await get().saveWorkflowNow({
-        notify: true,
-        versionLabel: 'Saved before leaving editor',
-        trigger: 'pre_navigate',
-      });
-      set({ pendingNavigationTarget: null });
-      if (target) {
-        get().setView(target);
-      }
-    },
-    discardChangesAndExit: () => {
-      const { pendingNavigationTarget, lastSavedWorkflowSnapshot, workflow } = get();
-      if (saveTimer) {
-        clearTimeout(saveTimer);
-        saveTimer = null;
-      }
-      if (lastSavedWorkflowSnapshot && workflow && lastSavedWorkflowSnapshot.id === workflow.id) {
-        const restored = structuredClone(lastSavedWorkflowSnapshot);
-        set({
-          workflow: restored,
-          workflows: get().workflows.map((w) => (w.id === restored.id ? restored : w)),
-          hasUnsavedChanges: false,
-          past: [],
-          future: [],
-          selectedNodeId: null,
-          pendingNavigationTarget: null,
-        });
-      } else {
-        set({
-          hasUnsavedChanges: false,
-          pendingNavigationTarget: null,
-        });
-      }
-      showToast('info', 'Discarded unsaved workflow changes');
-      if (pendingNavigationTarget) {
-        get().setView(pendingNavigationTarget);
-      }
-    },
-    restoreWorkflowFromCloudVersion: async (version) => {
+    setImportWorkflowModalOpen: (importWorkflowModalOpen) => set({ importWorkflowModalOpen }),
+    setJsEditorNodeId: (jsEditorNodeId) => set({ jsEditorNodeId }),
+    setCloudHistoryOpen: (cloudHistoryOpen) => {
+      set({ cloudHistoryOpen });
       const wf = get().workflow;
-      if (!wf) return;
-      const previousState: HistoryEntry = {
-        nodes: structuredClone(wf.nodes),
-        edges: structuredClone(wf.edges),
-      };
-      const restoredSettings: WorkflowSettings | undefined = wf.settings
-        ? {
-            ...wf.settings,
-            scopeIn: [...version.scope.inScope],
-            scopeOut: [...version.scope.outOfScope],
-            schedule: version.settings.schedule,
-            defaultRate: version.settings.defaultRate,
-            concurrencyPerServer: version.settings.concurrencyPerServer,
-            nodeTimeoutMin: version.settings.nodeTimeoutMin,
-            runTimeoutMin: version.settings.runTimeoutMin,
-            notifyOnNew: version.settings.notifyOnNew,
-          }
-        : undefined;
-      const restoredWorkflow: WorkflowGraph = {
-        ...wf,
-        name: version.name || wf.name,
-        description: version.description,
-        targetLabel: version.targetLabel,
-        nodes: structuredClone(version.nodes),
-        edges: structuredClone(version.edges),
-        scope: {
-          ...wf.scope,
-          inScope: [...version.scope.inScope],
-          outOfScope: [...version.scope.outOfScope],
-          notes: version.scope.notes,
-          authorized: version.scope.authorized,
-        },
-        settings: restoredSettings,
-        updatedAt: new Date().toISOString(),
-      };
-      set({
-        workflow: restoredWorkflow,
-        selectedNodeId: null,
-        past: [...get().past.slice(-24), previousState],
-        future: [],
-        hasUnsavedChanges: true,
-      });
-      await get().saveWorkflowNow({
-        notify: false,
-        versionLabel: `Restored from v${version.versionNumber}`,
-        trigger: 'restore',
-      });
-      showToast('ok', `Restored cloud version v${version.versionNumber} ("${version.label}")`);
+      if (cloudHistoryOpen && wf) {
+        void get().loadWorkflowVersions(wf.id);
+      }
+    },
+    dismissRecoveryBanner: () => {
+      const { workspaceId, recoveryKey } = get();
+      if (workspaceId && recoveryKey) {
+        saveLocalWorkspaceSession({
+          workspaceId,
+          recoveryKey,
+          bannerDismissed: true,
+          createdAt: get().workspace?.createdAt ?? new Date().toISOString(),
+        });
+      }
+      set({ recoveryBannerDismissed: true });
+    },
+    dismissConflictBanner: () => set({ conflictBanner: null }),
+    requestWorkflowExit: (target) => {
+      // Automatic cloud save flushes silently — no save/discard prompt required
+      void get().flushWorkflowAutosaveNow();
+      get().setView(target);
     },
     setToast: (toast) => set({ toast }),
     setConsoleOpen: (consoleOpen) => set({ consoleOpen }),
@@ -639,9 +848,82 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
     setOnboardingModalServerId: (onboardingModalServerId) => set({ onboardingModalServerId }),
     closeAuthAckModal: () => set({ authModalOpen: false, pendingRunAction: null }),
 
+    getRecoveryLink: () => {
+      const { workspaceId, recoveryKey } = get();
+      if (!workspaceId || !recoveryKey) return null;
+      return buildRecoveryLink(workspaceId, recoveryKey);
+    },
+
+    flushOfflineQueue: async () => {
+      const wsId = get().workspaceId;
+      if (!wsId) return;
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        set({ syncStatus: 'offline' });
+        return;
+      }
+      const queued = await listOfflineMutations(wsId);
+      if (queued.length === 0) {
+        set({ pendingOfflineCount: 0 });
+        return;
+      }
+      set({ syncStatus: 'saving' });
+      let hadFailure = false;
+      for (const item of queued) {
+        try {
+          const res = await apiFetch<Record<string, unknown>>(
+            item.url,
+            {
+              method: item.method,
+              body: JSON.stringify(item.body),
+            },
+            getAuth(),
+          );
+          await removeOfflineMutation(item.key);
+          if (item.key.startsWith('workflow:') && res.workflow) {
+            const savedWf = res.workflow as WorkflowGraph;
+            const cur = get().workflow;
+            set({
+              workflow: cur?.id === savedWf.id ? savedWf : cur,
+              workflows: [savedWf, ...get().workflows.filter((w) => w.id !== savedWf.id)],
+            });
+          }
+        } catch (err) {
+          if (err instanceof ApiError && err.status === 409) {
+            const latest = err.payload.latestWorkflow as WorkflowGraph | undefined;
+            const previousVersionId =
+              typeof err.payload.previousVersionId === 'string' ? err.payload.previousVersionId : null;
+            await removeOfflineMutation(item.key);
+            if (latest) {
+              set({
+                workflow: latest,
+                workflows: [latest, ...get().workflows.filter((w) => w.id !== latest.id)],
+                syncStatus: 'conflict',
+                conflictBanner: {
+                  message: `Updated in another tab (Rev ${latest.revision ?? 1}) — keeping newest version.`,
+                  previousVersionId,
+                  latestRevision: latest.revision ?? 1,
+                },
+              });
+            }
+          } else {
+            hadFailure = true;
+          }
+        }
+      }
+      const remaining = await refreshPendingOfflineCount();
+      if (hadFailure || remaining.length > 0) {
+        set({ syncStatus: 'offline' });
+        scheduleOfflineRetry();
+      } else {
+        offlineRetryAttempt = 0;
+        set({ syncStatus: 'saved', lastSavedAt: new Date().toISOString() });
+      }
+    },
+
     refreshWorkspaceSummary: async () => {
+      if (!get().workspaceId || !get().authVerifier) return;
       try {
-        const snap = await apiFetch<WorkspaceSnapshotResponse>('/api/workspace/summary', {}, get().authToken);
+        const snap = await apiFetch<WorkspaceSnapshotResponse>('/api/workspace/summary', {}, getAuth());
         set({
           workspace: snap.workspace,
           workspaceSummary: snap.summary,
@@ -656,7 +938,7 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
 
     applyHashRoute: async () => {
       const hash = window.location.hash.replace(/^#\/?/, '').trim();
-      if (!hash || hash === 'workspace') {
+      if (!hash || hash === 'workspace' || hash.startsWith('recovery/')) {
         set({ view: 'workspace' });
         return;
       }
@@ -677,7 +959,11 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
         const runId = hash.slice(4);
         if (runId) {
           try {
-            const res = await apiFetch<{ run: RunRecord }>(`/api/runs/${encodeURIComponent(runId)}`, {}, get().authToken);
+            const res = await apiFetch<{ run: RunRecord }>(
+              `/api/runs/${encodeURIComponent(runId)}`,
+              {},
+              getAuth(),
+            );
             const wf = get().workflows.find((w) => w.id === res.run.workflowId) ?? res.run.graphSnapshot;
             set({
               workflow: wf,
@@ -699,26 +985,17 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
 
     bootstrap: async () => {
       set({ loading: true });
-      try {
-        const status = await apiFetch<{
-          hasRegisteredUsers: boolean;
-          authenticated: boolean;
-          previewMode: boolean;
-          user: WorkspaceUser | null;
-        }>('/api/auth/status', {}, get().authToken);
+      applyThemeToDom(get().theme);
 
-        set({
-          hasRegisteredUsers: status.hasRegisteredUsers,
-          previewMode: status.previewMode,
-          user: status.user,
+      if (typeof window !== 'undefined' && !onlineListenerBound) {
+        onlineListenerBound = true;
+        window.addEventListener('online', () => {
+          void get().flushOfflineQueue();
         });
+      }
 
-        if (!status.authenticated) {
-          set({ loading: false });
-          return;
-        }
-
-        const data = await apiFetch<{
+      const fetchBootstrapFor = async (workspaceId: string, authVerifier: string) =>
+        apiFetch<{
           user: WorkspaceUser;
           workspace: WorkspaceRecord;
           workspaceSnapshot: WorkspaceSnapshotResponse;
@@ -728,70 +1005,168 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
           settings: { transportMode: 'mock' | 'ssh'; rateLimits: RateLimitDefaults };
           auditLogs: AuditEntry[];
           templates: WorkflowTemplate[];
-        }>('/api/bootstrap', {}, get().authToken);
+          allowMockTransport?: boolean;
+        }>('/api/bootstrap', {}, { workspaceId, authVerifier });
 
-        const wf = data.workflows[0] ?? null;
+      try {
+        let activeWsId: string | null = null;
+        let activeRecoveryKey: string | null = null;
+        let activeVerifier: string | null = null;
+        let bannerDismissed = false;
+        let bootstrapData: Awaited<ReturnType<typeof fetchBootstrapFor>> | null = null;
+
+        // 1. Check for recovery link in URL fragment (#recovery/<wsId>.<key>)
+        const fromHash = typeof window !== 'undefined' ? parseRecoveryHash(window.location.hash) : null;
+        if (fromHash) {
+          try {
+            const verifier = await deriveAuthVerifier(fromHash.recoveryKey);
+            bootstrapData = await fetchBootstrapFor(fromHash.workspaceId, verifier);
+            activeWsId = fromHash.workspaceId;
+            activeRecoveryKey = fromHash.recoveryKey;
+            activeVerifier = verifier;
+            bannerDismissed = true;
+            saveLocalWorkspaceSession({
+              workspaceId: activeWsId,
+              recoveryKey: activeRecoveryKey,
+              bannerDismissed: true,
+              createdAt: bootstrapData.workspace.createdAt,
+            });
+            // Strip recovery key from URL bar immediately so it isn't leaked in screenshots/history
+            window.history.replaceState(null, '', `${window.location.pathname}#workspace`);
+            showToast('ok', `Opened workspace "${bootstrapData.workspace.name}" via recovery link`);
+          } catch {
+            showToast('err', 'Recovery link is invalid or workspace was not found. Opening local workspace.');
+          }
+        }
+
+        // 2. Otherwise check existing local anonymous session
+        if (!bootstrapData) {
+          const local = loadLocalWorkspaceSession();
+          if (local) {
+            try {
+              const verifier = await deriveAuthVerifier(local.recoveryKey);
+              bootstrapData = await fetchBootstrapFor(local.workspaceId, verifier);
+              activeWsId = local.workspaceId;
+              activeRecoveryKey = local.recoveryKey;
+              activeVerifier = verifier;
+              bannerDismissed = local.bannerDismissed;
+            } catch {
+              // Stored workspace no longer exists on server; provision fresh anonymous workspace below
+            }
+          }
+        }
+
+        // 3. First visit: provision a brand-new anonymous workspace automatically (zero sign-in)
+        if (!bootstrapData) {
+          const newWsId = generateWorkspaceId();
+          const newKey = generateRecoveryKey();
+          const newVerifier = await deriveAuthVerifier(newKey);
+          await apiFetch<{ workspace: WorkspaceRecord }>('/api/workspaces/anonymous', {
+            method: 'POST',
+            body: JSON.stringify({
+              workspaceId: newWsId,
+              authVerifier: newVerifier,
+              name: 'Recon workspace',
+            }),
+          });
+          bootstrapData = await fetchBootstrapFor(newWsId, newVerifier);
+          activeWsId = newWsId;
+          activeRecoveryKey = newKey;
+          activeVerifier = newVerifier;
+          bannerDismissed = false;
+          saveLocalWorkspaceSession({
+            workspaceId: newWsId,
+            recoveryKey: newKey,
+            bannerDismissed: false,
+            createdAt: bootstrapData.workspace.createdAt,
+          });
+        }
+
+        const wf = bootstrapData.workflows[0] ?? null;
         set({
-          user: data.user,
-          workspace: data.workspace,
-          workspaceSummary: data.workspaceSnapshot.summary,
-          workflowSummaries: data.workspaceSnapshot.workflows,
-          serversHealth: data.workspaceSnapshot.serversHealth,
-          activities: data.workspaceSnapshot.activities,
-          servers: data.servers,
-          selectedServerId: data.servers[0]?.id ?? null,
-          workflows: data.workflows,
+          workspaceId: activeWsId,
+          recoveryKey: activeRecoveryKey,
+          authVerifier: activeVerifier,
+          recoveryBannerDismissed: bannerDismissed,
+          allowMockTransport: Boolean(bootstrapData.allowMockTransport),
+          user: bootstrapData.user,
+          workspace: bootstrapData.workspace,
+          workspaceSummary: bootstrapData.workspaceSnapshot.summary,
+          workflowSummaries: bootstrapData.workspaceSnapshot.workflows,
+          serversHealth: bootstrapData.workspaceSnapshot.serversHealth,
+          activities: bootstrapData.workspaceSnapshot.activities,
+          servers: bootstrapData.servers,
+          selectedServerId: bootstrapData.servers[0]?.id ?? null,
+          workflows: bootstrapData.workflows,
           workflow: wf,
-          lastSavedWorkflowSnapshot: wf ? structuredClone(wf) : null,
-          hasUnsavedChanges: false,
-          pendingNavigationTarget: null,
-          runs: data.runs,
-          activeRun: wf ? (data.runs.find((r) => r.workflowId === wf.id) ?? null) : (data.runs[0] ?? null),
-          templates: data.templates,
-          auditLogs: data.auditLogs,
-          transportMode: data.settings.transportMode,
-          rateLimits: data.settings.rateLimits,
+          runs: bootstrapData.runs,
+          activeRun: wf ? (bootstrapData.runs.find((r) => r.workflowId === wf.id) ?? null) : (bootstrapData.runs[0] ?? null),
+          templates: bootstrapData.templates,
+          auditLogs: bootstrapData.auditLogs,
+          transportMode: bootstrapData.settings.transportMode,
+          rateLimits: bootstrapData.settings.rateLimits,
+          syncStatus: 'saved',
+          lastSavedAt: new Date().toISOString(),
           loading: false,
         });
 
         startWorkspaceStream();
+        await get().flushOfflineQueue();
         await get().applyHashRoute();
       } catch (err) {
         set({ loading: false });
-        showToast('err', err instanceof Error ? err.message : 'Failed to load workspace');
+        showToast('err', err instanceof Error ? err.message : 'Failed to initialize workspace');
       }
     },
 
-    login: async (email, password) => {
-      const res = await apiFetch<{ token: string; user: WorkspaceUser }>('/api/auth/login', {
-        method: 'POST',
-        body: JSON.stringify({ email, password }),
-      });
-      set({ authToken: res.token, user: res.user, previewMode: false, hasRegisteredUsers: true });
-      await get().bootstrap();
-      showToast('ok', `Signed in as ${res.user.email}`);
-    },
-
-    register: async (email, password) => {
-      const res = await apiFetch<{ token: string; user: WorkspaceUser }>('/api/auth/register', {
-        method: 'POST',
-        body: JSON.stringify({ email, password }),
-      });
-      set({ authToken: res.token, user: res.user, previewMode: false, hasRegisteredUsers: true });
-      await get().bootstrap();
-      showToast('ok', `Workspace claimed by ${res.user.email}`);
-    },
-
-    logout: async () => {
-      workspaceStreamAbort?.abort();
-      try {
-        await apiFetch('/api/auth/logout', { method: 'POST' }, get().authToken);
-      } catch {
-        // ignore
+    rotateRecoveryKey: async () => {
+      const oldKey = get().recoveryKey;
+      const wsId = get().workspaceId;
+      if (!oldKey || !wsId) {
+        throw new Error('Workspace recovery key is not initialized.');
       }
-      set({ authToken: null, user: null });
-      await get().bootstrap();
-      showToast('info', 'Signed out');
+      const newKey = generateRecoveryKey();
+      const newVerifier = await deriveAuthVerifier(newKey);
+
+      // Re-encrypt every server's browser-encrypted secret envelope locally before uploading
+      const reEncryptedServers: Array<{ id: string; clientEncryptedSecrets: string }> = [];
+      for (const srv of get().servers) {
+        if (!srv.clientEncryptedSecrets) continue;
+        const plain = await decryptSecretsFromCloud(oldKey, srv.clientEncryptedSecrets);
+        const reCipher = await encryptSecretsForCloud(newKey, plain);
+        reEncryptedServers.push({ id: srv.id, clientEncryptedSecrets: reCipher });
+      }
+
+      const res = await apiFetch<{ ok: boolean; servers: ServerRecord[] }>(
+        '/api/workspace/rotate-recovery-key',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            newAuthVerifier: newVerifier,
+            reEncryptedServers,
+          }),
+        },
+        getAuth(),
+      );
+
+      saveLocalWorkspaceSession({
+        workspaceId: wsId,
+        recoveryKey: newKey,
+        bannerDismissed: false,
+        createdAt: get().workspace?.createdAt ?? new Date().toISOString(),
+      });
+
+      set({
+        recoveryKey: newKey,
+        authVerifier: newVerifier,
+        recoveryBannerDismissed: false,
+        servers: res.servers,
+      });
+
+      startWorkspaceStream();
+      void get().refreshAuditLogs();
+      showToast('ok', 'Recovery key rotated and server secrets re-encrypted. Save your new key.');
+      return newKey;
     },
 
     openWorkflow: async (workflowId, tab = 'graph') => {
@@ -800,17 +1175,15 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
           workflow: WorkflowGraph;
           summary: WorkflowSummary;
           runs: RunRecord[];
-        }>(`/api/workflows/${encodeURIComponent(workflowId)}`, {}, get().authToken);
+        }>(`/api/workflows/${encodeURIComponent(workflowId)}`, {}, getAuth());
         const latest = res.runs[0] ?? null;
         set({
           workflow: res.workflow,
-          lastSavedWorkflowSnapshot: structuredClone(res.workflow),
-          hasUnsavedChanges: false,
-          pendingNavigationTarget: null,
           workflows: [res.workflow, ...get().workflows.filter((w) => w.id !== res.workflow.id)],
           selectedNodeId: null,
           past: [],
           future: [],
+          conflictBanner: null,
           activeRun: latest,
           runs: [
             ...res.runs,
@@ -832,15 +1205,38 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
       const res = await apiFetch<{ workflow: WorkflowGraph; summary: WorkflowSummary }>(
         '/api/workflows',
         { method: 'POST', body: JSON.stringify(input) },
-        get().authToken,
+        getAuth(),
       );
       set({
         workflows: [res.workflow, ...get().workflows],
         workflowSummaries: [res.summary, ...get().workflowSummaries.filter((w) => w.id !== res.summary.id)],
         newWorkflowModalOpen: false,
+        syncStatus: 'saved',
+        lastSavedAt: new Date().toISOString(),
       });
       showToast('ok', `Created workflow "${res.workflow.name}"`);
       return res.workflow;
+    },
+
+    importWorkflowFromJson: async (rawJson) => {
+      const res = await apiFetch<{
+        workflow: WorkflowGraph;
+        summary: WorkflowSummary;
+        unknownNodeTypes: string[];
+      }>(
+        '/api/workflows/import',
+        { method: 'POST', body: JSON.stringify({ rawJson }) },
+        getAuth(),
+      );
+      set({
+        workflows: [res.workflow, ...get().workflows],
+        workflowSummaries: [res.summary, ...get().workflowSummaries.filter((w) => w.id !== res.summary.id)],
+        importWorkflowModalOpen: false,
+        syncStatus: 'saved',
+        lastSavedAt: new Date().toISOString(),
+      });
+      showToast('ok', `Imported workflow "${res.workflow.name}" (server bindings reset)`);
+      return { workflow: res.workflow, unknownNodeTypes: res.unknownNodeTypes };
     },
 
     duplicateWorkflow: async (workflowId) => {
@@ -848,11 +1244,13 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
         const res = await apiFetch<{ workflow: WorkflowGraph; summary: WorkflowSummary }>(
           `/api/workflows/${encodeURIComponent(workflowId)}/duplicate`,
           { method: 'POST' },
-          get().authToken,
+          getAuth(),
         );
         set({
           workflows: [res.workflow, ...get().workflows],
           workflowSummaries: [res.summary, ...get().workflowSummaries.filter((w) => w.id !== res.summary.id)],
+          syncStatus: 'saved',
+          lastSavedAt: new Date().toISOString(),
         });
         showToast('ok', `Duplicated "${res.workflow.name}"`);
       } catch (err) {
@@ -865,11 +1263,13 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
         await apiFetch(
           `/api/workflows/${encodeURIComponent(workflowId)}/archive`,
           { method: 'POST', body: JSON.stringify({ archived: true }) },
-          get().authToken,
+          getAuth(),
         );
         set({
           workflowSummaries: get().workflowSummaries.filter((w) => w.id !== workflowId),
           workflows: get().workflows.filter((w) => w.id !== workflowId),
+          syncStatus: 'saved',
+          lastSavedAt: new Date().toISOString(),
         });
         if (get().workflow?.id === workflowId) {
           set({ view: 'workspace' });
@@ -881,21 +1281,80 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
       }
     },
 
-    saveWorkflowSettings: async (workflowId, payload) => {
+    saveWorkflowSettings: async (workflowId, payload, opts) => {
+      set({ syncStatus: 'saving' });
+      const queueKey = `workflow-settings:${workflowId}`;
+      const wsId = get().workspaceId;
+      try {
+        const res = await apiFetch<{ workflow: WorkflowGraph; summary: WorkflowSummary }>(
+          `/api/workflows/${encodeURIComponent(workflowId)}/settings`,
+          { method: 'PUT', body: JSON.stringify(payload) },
+          getAuth(),
+        );
+        await removeOfflineMutation(queueKey);
+        await refreshPendingOfflineCount();
+        const isCurrent = get().workflow?.id === workflowId;
+        set({
+          workflow: isCurrent ? res.workflow : get().workflow,
+          workflows: [res.workflow, ...get().workflows.filter((w) => w.id !== workflowId)],
+          workflowSummaries: get().workflowSummaries.map((w) => (w.id === workflowId ? res.summary : w)),
+          syncStatus: 'saved',
+          lastSavedAt: new Date().toISOString(),
+        });
+        if (!opts?.silent) {
+          showToast('ok', `Saved settings for "${res.workflow.name}"`);
+        }
+      } catch (err) {
+        if (wsId && (!(err instanceof ApiError) || err.status >= 500)) {
+          await enqueueOfflineMutation({
+            key: queueKey,
+            workspaceId: wsId,
+            method: 'PUT',
+            url: `/api/workflows/${encodeURIComponent(workflowId)}/settings`,
+            body: payload,
+            updatedAt: new Date().toISOString(),
+            attempts: 1,
+          });
+          await refreshPendingOfflineCount();
+          set({ syncStatus: 'offline' });
+          scheduleOfflineRetry();
+          return;
+        }
+        set({ syncStatus: 'idle' });
+        throw err;
+      }
+    },
+
+    loadWorkflowVersions: async (workflowId) => {
+      set({ workflowVersionsLoading: true });
+      try {
+        const res = await apiFetch<{ versions: WorkflowVersionRecord[] }>(
+          `/api/workflows/${encodeURIComponent(workflowId)}/versions`,
+          {},
+          getAuth(),
+        );
+        set({ workflowVersions: res.versions, workflowVersionsLoading: false });
+      } catch {
+        set({ workflowVersionsLoading: false });
+      }
+    },
+
+    restoreWorkflowVersion: async (workflowId, versionId) => {
       const res = await apiFetch<{ workflow: WorkflowGraph; summary: WorkflowSummary }>(
-        `/api/workflows/${encodeURIComponent(workflowId)}/settings`,
-        { method: 'PUT', body: JSON.stringify(payload) },
-        get().authToken,
+        `/api/workflows/${encodeURIComponent(workflowId)}/versions/${encodeURIComponent(versionId)}/restore`,
+        { method: 'POST' },
+        getAuth(),
       );
-      const isCurrent = get().workflow?.id === workflowId;
       set({
-        workflow: isCurrent ? res.workflow : get().workflow,
-        lastSavedWorkflowSnapshot: isCurrent ? structuredClone(res.workflow) : get().lastSavedWorkflowSnapshot,
-        hasUnsavedChanges: isCurrent ? false : get().hasUnsavedChanges,
+        workflow: get().workflow?.id === workflowId ? res.workflow : get().workflow,
         workflows: [res.workflow, ...get().workflows.filter((w) => w.id !== workflowId)],
         workflowSummaries: get().workflowSummaries.map((w) => (w.id === workflowId ? res.summary : w)),
+        conflictBanner: null,
+        syncStatus: 'saved',
+        lastSavedAt: new Date().toISOString(),
       });
-      showToast('ok', `Saved settings for "${res.workflow.name}"`);
+      await get().loadWorkflowVersions(workflowId);
+      showToast('ok', `Restored workflow to revision ${res.workflow.revision ?? ''}`);
     },
 
     runWorkflowById: async (workflowId) => {
@@ -906,10 +1365,16 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
         return;
       }
       try {
+        const wf = get().workflows.find((w) => w.id === workflowId);
+        const serverIds = wf ? wf.nodes.map((n) => n.data.serverId).filter((id): id is string => Boolean(id)) : get().servers.map((s) => s.id);
+        const ephemeralServerSecrets = await decryptEphemeralSecretsForServers(serverIds);
         const res = await apiFetch<{ run: RunRecord; summary: WorkflowSummary }>(
           `/api/workflows/${encodeURIComponent(workflowId)}/run`,
-          { method: 'POST' },
-          get().authToken,
+          {
+            method: 'POST',
+            body: JSON.stringify({ ephemeralServerSecrets }),
+          },
+          getAuth(),
         );
         set({
           runs: [res.run, ...get().runs.filter((r) => r.id !== res.run.id)],
@@ -926,24 +1391,29 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
     },
 
     pauseRunById: async (runId) => {
-      await apiFetch(`/api/runs/${encodeURIComponent(runId)}/pause`, { method: 'POST' }, get().authToken);
+      await apiFetch(`/api/runs/${encodeURIComponent(runId)}/pause`, { method: 'POST' }, getAuth());
     },
 
     resumeRunById: async (runId) => {
-      await apiFetch(`/api/runs/${encodeURIComponent(runId)}/resume`, { method: 'POST' }, get().authToken);
+      await apiFetch(`/api/runs/${encodeURIComponent(runId)}/resume`, { method: 'POST' }, getAuth());
     },
 
     stopRunById: async (runId) => {
-      await apiFetch(`/api/runs/${encodeURIComponent(runId)}/stop`, { method: 'POST' }, get().authToken);
+      await apiFetch(`/api/runs/${encodeURIComponent(runId)}/stop`, { method: 'POST' }, getAuth());
       showToast('info', 'Stop signal sent (SIGTERM -> SIGKILL)');
     },
 
     retryRunFromFailedNode: async (runId) => {
       try {
+        const runRecord = get().runs.find((r) => r.id === runId);
+        const serverIds = runRecord
+          ? runRecord.graphSnapshot.nodes.map((n) => n.data.serverId).filter((id): id is string => Boolean(id))
+          : get().servers.map((s) => s.id);
+        const ephemeralServerSecrets = await decryptEphemeralSecretsForServers(serverIds);
         const res = await apiFetch<{ run: RunRecord }>(
           `/api/runs/${encodeURIComponent(runId)}/retry`,
-          { method: 'POST' },
-          get().authToken,
+          { method: 'POST', body: JSON.stringify({ ephemeralServerSecrets }) },
+          getAuth(),
         );
         set({
           runs: [res.run, ...get().runs.filter((r) => r.id !== res.run.id)],
@@ -968,8 +1438,8 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
         workflow: { ...wf, nodes, edges, updatedAt: new Date().toISOString() },
         past,
         future: pushHistory ? [] : get().future,
-        hasUnsavedChanges: true,
       });
+      scheduleWorkflowAutosave();
     },
 
     addNode: (type, position) => {
@@ -1062,11 +1532,11 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
       if (!workflow || past.length === 0) return;
       const prev = past[past.length - 1]!;
       set({
-        workflow: { ...workflow, nodes: prev.nodes, edges: prev.edges },
+        workflow: { ...workflow, nodes: prev.nodes, edges: prev.edges, updatedAt: new Date().toISOString() },
         past: past.slice(0, -1),
         future: [{ nodes: workflow.nodes, edges: workflow.edges }, ...get().future.slice(0, 24)],
-        hasUnsavedChanges: true,
       });
+      scheduleWorkflowAutosave();
     },
 
     redo: () => {
@@ -1074,11 +1544,11 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
       if (!workflow || future.length === 0) return;
       const next = future[0]!;
       set({
-        workflow: { ...workflow, nodes: next.nodes, edges: next.edges },
+        workflow: { ...workflow, nodes: next.nodes, edges: next.edges, updatedAt: new Date().toISOString() },
         past: [...get().past.slice(-24), { nodes: workflow.nodes, edges: workflow.edges }],
         future: future.slice(1),
-        hasUnsavedChanges: true,
       });
+      scheduleWorkflowAutosave();
     },
 
     autoLayout: () => {
@@ -1104,15 +1574,15 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
         : undefined;
       set({
         workflow: { ...wf, scope: nextScope, settings: nextSettings, updatedAt: new Date().toISOString() },
-        hasUnsavedChanges: true,
       });
+      scheduleWorkflowAutosave();
     },
 
     acknowledgeAuthorization: async () => {
       const wf = get().workflow;
       if (!wf) return;
       const now = new Date().toISOString();
-      const email = get().user?.email ?? 'researcher@reconflow.local';
+      const email = get().user?.email ?? 'workspace-owner';
       const updatedScope: ScopeConfig = {
         ...wf.scope,
         authorized: true,
@@ -1123,7 +1593,7 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
         ? { ...wf.settings, authorizedAckAt: now, authorizedAckBy: email }
         : undefined;
       set({ workflow: { ...wf, scope: updatedScope, settings: updatedSettings }, authModalOpen: false });
-      await get().saveWorkflowNow();
+      await get().flushWorkflowAutosaveNow();
       const pending = get().pendingRunAction;
       set({ pendingRunAction: null });
       if (pending) {
@@ -1131,127 +1601,15 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
       }
     },
 
-    loadTemplate: (templateId) => {
-      const tpl = get().templates.find((t) => t.id === templateId);
-      const cur = get().workflow;
-      if (!tpl) return;
-      const primarySrv = get().servers[0]?.id ?? null;
-      const secondarySrv = get().servers[1]?.id ?? primarySrv;
-      const remappedNodes = tpl.nodes.map((n) => {
-        const plugin = getNodePlugin(n.data.type);
-        if (!plugin?.requiresServer) return structuredClone(n);
-        const targetSrv = n.data.serverId === 'srv-lab-02' ? secondarySrv : primarySrv;
-        return { ...structuredClone(n), data: { ...structuredClone(n.data), serverId: targetSrv } };
-      });
-      const nextWf: WorkflowGraph = {
-        ...(cur ?? {}),
-        id: cur?.id ?? 'wf-main',
-        name: cur?.name ?? tpl.name,
-        description: tpl.description,
-        nodes: remappedNodes,
-        edges: structuredClone(tpl.edges),
-        scope: cur?.scope.authorized ? cur.scope : structuredClone(tpl.scope),
-        updatedAt: new Date().toISOString(),
-      };
-      set({
-        workflow: nextWf,
-        selectedNodeId: null,
-        view: 'workflow',
-        workflowTab: 'graph',
-        past: [],
-        future: [],
-        hasUnsavedChanges: true,
-      });
-      updateUrlHash(`#workflow/${nextWf.id}`);
-      showToast('ok', `Loaded template "${tpl.name}" (unsaved)`);
-    },
-
-    importWorkflowJson: (jsonText) => {
-      try {
-        const parsed = JSON.parse(jsonText) as WorkflowGraph;
-        if (!Array.isArray(parsed.nodes) || !Array.isArray(parsed.edges)) {
-          throw new Error('JSON must contain nodes and edges arrays.');
-        }
-        const cur = get().workflow;
-        set({
-          workflow: {
-            ...parsed,
-            id: cur?.id ?? parsed.id ?? 'wf-main',
-            scope: parsed.scope ?? cur?.scope ?? {
-              inScope: ['*.example.com'],
-              outOfScope: [],
-              notes: '',
-              authorized: false,
-              authorizedAt: null,
-              authorizedBy: null,
-            },
-            updatedAt: new Date().toISOString(),
-          },
-          selectedNodeId: null,
-          hasUnsavedChanges: true,
-        });
-        showToast('ok', `Imported workflow "${parsed.name || 'Untitled'}" (unsaved)`);
-      } catch (err) {
-        showToast('err', err instanceof Error ? err.message : 'Invalid workflow JSON');
-      }
-    },
-
-    saveWorkflowNow: async (opts) => {
+    flushWorkflowAutosaveNow: async () => {
       const wf = get().workflow;
       if (!wf) return;
-      if (saveTimer) {
-        clearTimeout(saveTimer);
-        saveTimer = null;
+      if (workflowSaveTimer) {
+        clearTimeout(workflowSaveTimer);
+        workflowSaveTimer = null;
       }
-      try {
-        const res = await apiFetch<{ workflow: WorkflowGraph; summary: WorkflowSummary }>(
-          `/api/workflows/${encodeURIComponent(wf.id)}`,
-          {
-            method: 'PUT',
-            body: JSON.stringify(wf),
-          },
-          get().authToken,
-        );
-        set({
-          workflow: res.workflow,
-          lastSavedWorkflowSnapshot: structuredClone(res.workflow),
-          hasUnsavedChanges: false,
-          workflows: [res.workflow, ...get().workflows.filter((w) => w.id !== res.workflow.id)],
-          workflowSummaries: get().workflowSummaries.map((s) => (s.id === res.summary.id ? res.summary : s)),
-        });
-
-        let cloudSavedVersion: number | null = null;
-        if (!opts?.skipCloud && isCloudUserVerified()) {
-          try {
-            const ver = await saveWorkflowVersionToCloud(res.workflow, {
-              label: opts?.versionLabel ?? 'Manual save',
-              trigger: opts?.trigger ?? 'manual',
-            });
-            cloudSavedVersion = ver.versionNumber;
-          } catch (cloudErr) {
-            showToast(
-              'err',
-              cloudErr instanceof Error
-                ? `Saved locally, but cloud sync failed: ${cloudErr.message}`
-                : 'Saved locally, but Firebase cloud version sync failed',
-            );
-            return;
-          }
-        }
-
-        if (opts?.notify) {
-          showToast(
-            'ok',
-            cloudSavedVersion !== null
-              ? `Saved "${res.workflow.name}" (cloud v${cloudSavedVersion})`
-              : `Saved workflow "${res.workflow.name}"`,
-          );
-        }
-      } catch (err) {
-        if (opts?.notify) {
-          showToast('err', err instanceof Error ? err.message : 'Failed to save workflow');
-        }
-      }
+      localMutationSeq += 1;
+      await persistWorkflowToCloud(wf, localMutationSeq);
     },
 
     runWorkflow: async (opts) => {
@@ -1269,6 +1627,8 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
       }
 
       try {
+        const serverIds = wf.nodes.map((n) => n.data.serverId).filter((id): id is string => Boolean(id));
+        const ephemeralServerSecrets = await decryptEphemeralSecretsForServers(serverIds);
         const res = await apiFetch<{ run: RunRecord }>(
           '/api/runs',
           {
@@ -1278,9 +1638,10 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
               mode: opts?.mode ?? 'all',
               targetNodeId: opts?.targetNodeId,
               pinnedInput: opts?.pinnedInput,
+              ephemeralServerSecrets,
             }),
           },
-          get().authToken,
+          getAuth(),
         );
 
         set({
@@ -1336,56 +1697,152 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
     },
 
     addServer: async (payload) => {
+      const key = get().recoveryKey;
+      if (!key) throw new Error('Workspace recovery key missing.');
+      set({ syncStatus: 'saving' });
+
+      // Encrypt secrets strictly in the browser before upload (server never sees plaintext)
+      const clientEncryptedSecrets = await encryptSecretsForCloud(key, {
+        secret: payload.secret,
+        passphrase: payload.passphrase ?? '',
+        providerConfigYaml: payload.providerConfigYaml ?? '',
+      });
+      const credentialFingerprint = await computeClientFingerprint(payload.secret);
+
       const res = await apiFetch<{ server: ServerRecord }>(
         '/api/servers',
-        { method: 'POST', body: JSON.stringify(payload) },
-        get().authToken,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            name: payload.name,
+            host: payload.host,
+            port: payload.port,
+            username: payload.username,
+            authType: payload.authType,
+            jumpHost: payload.jumpHost ?? '',
+            tags: payload.tags ?? [],
+            maxConcurrency: payload.maxConcurrency ?? 3,
+            clientEncryptedSecrets,
+            credentialFingerprint,
+            hasProviderConfig: Boolean(payload.providerConfigYaml?.trim()),
+          }),
+        },
+        getAuth(),
       );
       set({
         servers: [...get().servers, res.server],
         selectedServerId: res.server.id,
+        syncStatus: 'saved',
+        lastSavedAt: new Date().toISOString(),
       });
       void get().refreshWorkspaceSummary();
-      showToast('ok', `Added server "${res.server.name}" (credentials encrypted at rest)`);
+      showToast('ok', `Added "${res.server.name}" (encrypted in browser before upload)`);
+      return res.server;
+    },
+
+    updateServer: async (serverId, payload) => {
+      const key = get().recoveryKey;
+      set({ syncStatus: 'saving' });
+      const body: Record<string, unknown> = {
+        name: payload.name,
+        host: payload.host,
+        port: payload.port,
+        username: payload.username,
+        authType: payload.authType,
+        jumpHost: payload.jumpHost,
+        tags: payload.tags,
+        maxConcurrency: payload.maxConcurrency,
+      };
+      if (payload.secret && payload.secret.trim()) {
+        if (!key) throw new Error('Workspace recovery key missing.');
+        body.clientEncryptedSecrets = await encryptSecretsForCloud(key, {
+          secret: payload.secret,
+          passphrase: payload.passphrase ?? '',
+          providerConfigYaml: payload.providerConfigYaml ?? '',
+        });
+        body.credentialFingerprint = await computeClientFingerprint(payload.secret);
+        body.hasProviderConfig = Boolean(payload.providerConfigYaml?.trim());
+      }
+      const res = await apiFetch<{ server: ServerRecord }>(
+        `/api/servers/${encodeURIComponent(serverId)}`,
+        { method: 'PUT', body: JSON.stringify(body) },
+        getAuth(),
+      );
+      set({
+        servers: get().servers.map((s) => (s.id === serverId ? res.server : s)),
+        syncStatus: 'saved',
+        lastSavedAt: new Date().toISOString(),
+      });
+      void get().refreshWorkspaceSummary();
+      showToast('ok', `Updated server "${res.server.name}"`);
       return res.server;
     },
 
     replaceServerSecret: async (serverId, payload) => {
+      const key = get().recoveryKey;
+      if (!key) throw new Error('Workspace recovery key missing.');
+      set({ syncStatus: 'saving' });
+      const clientEncryptedSecrets = await encryptSecretsForCloud(key, {
+        secret: payload.secret,
+        passphrase: payload.passphrase ?? '',
+        providerConfigYaml: payload.providerConfigYaml ?? '',
+      });
+      const credentialFingerprint = await computeClientFingerprint(payload.secret);
       const res = await apiFetch<{ server: ServerRecord }>(
         `/api/servers/${encodeURIComponent(serverId)}/secret`,
-        { method: 'PUT', body: JSON.stringify(payload) },
-        get().authToken,
+        {
+          method: 'PUT',
+          body: JSON.stringify({
+            authType: payload.authType,
+            clientEncryptedSecrets,
+            credentialFingerprint,
+            hasProviderConfig: Boolean(payload.providerConfigYaml?.trim()),
+          }),
+        },
+        getAuth(),
       );
       set({
         servers: get().servers.map((s) => (s.id === serverId ? res.server : s)),
+        syncStatus: 'saved',
+        lastSavedAt: new Date().toISOString(),
       });
       showToast('ok', `Rotated credential on ${res.server.name}`);
     },
 
     deleteServer: async (serverId) => {
-      await apiFetch(`/api/servers/${encodeURIComponent(serverId)}`, { method: 'DELETE' }, get().authToken);
+      set({ syncStatus: 'saving' });
+      await apiFetch(`/api/servers/${encodeURIComponent(serverId)}`, { method: 'DELETE' }, getAuth());
       const next = get().servers.filter((s) => s.id !== serverId);
       set({
         servers: next,
         selectedServerId: get().selectedServerId === serverId ? (next[0]?.id ?? null) : get().selectedServerId,
+        syncStatus: 'saved',
+        lastSavedAt: new Date().toISOString(),
       });
       void get().refreshWorkspaceSummary();
       showToast('info', 'Server removed');
     },
 
     startOnboarding: async (serverId, fromStepIndex = 0) => {
-      set({ onboardingModalServerId: serverId });
+      const ephMap = await decryptEphemeralSecretsForServers([serverId]);
       await apiFetch(
         `/api/servers/${encodeURIComponent(serverId)}/onboard`,
-        { method: 'POST', body: JSON.stringify({ acceptNewHostKey: true, fromStepIndex }) },
-        get().authToken,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            acceptNewHostKey: true,
+            fromStepIndex,
+            ephemeralSecrets: ephMap[serverId],
+          }),
+        },
+        getAuth(),
       );
 
       onboardStreamAbort?.abort();
       onboardStreamAbort = new AbortController();
       void consumeSseStream(
         `/api/servers/${encodeURIComponent(serverId)}/onboard/stream`,
-        get().authToken,
+        getAuth(),
         onboardStreamAbort.signal,
         (rawSession) => {
           const session = rawSession as OnboardingSession;
@@ -1393,7 +1850,7 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
             onboardingSessions: { ...get().onboardingSessions, [serverId]: session },
           });
           if (session.status === 'done' || session.status === 'failed') {
-            void apiFetch<{ servers: ServerRecord[] }>('/api/servers', {}, get().authToken)
+            void apiFetch<{ servers: ServerRecord[] }>('/api/servers', {}, getAuth())
               .then((s) => set({ servers: s.servers }))
               .catch(() => {});
             void get().refreshWorkspaceSummary();
@@ -1403,42 +1860,79 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
     },
 
     checkServerTools: async (serverId) => {
+      const ephMap = await decryptEphemeralSecretsForServers([serverId]);
       const res = await apiFetch<{ server: ServerRecord }>(
         `/api/servers/${encodeURIComponent(serverId)}/check-tools`,
-        { method: 'POST' },
-        get().authToken,
+        { method: 'POST', body: JSON.stringify({ ephemeralSecrets: ephMap[serverId] }) },
+        getAuth(),
       );
       set({ servers: get().servers.map((s) => (s.id === serverId ? res.server : s)) });
       showToast('ok', `Verified tool versions on ${res.server.name}`);
     },
 
     updateServerTool: async (serverId, binary) => {
+      const ephMap = await decryptEphemeralSecretsForServers([serverId]);
       const res = await apiFetch<{ server: ServerRecord }>(
         `/api/servers/${encodeURIComponent(serverId)}/update-tool`,
-        { method: 'POST', body: JSON.stringify({ binary }) },
-        get().authToken,
+        { method: 'POST', body: JSON.stringify({ binary, ephemeralSecrets: ephMap[serverId] }) },
+        getAuth(),
       );
       set({ servers: get().servers.map((s) => (s.id === serverId ? res.server : s)) });
-      showToast('ok', `Updated ${binary} on ${res.server.name}`);
+      showToast('ok', `Installed / updated ${binary} on ${res.server.name}`);
+    },
+
+    fetchToolHelp: async (serverId, binary) => {
+      const ephMap = await decryptEphemeralSecretsForServers([serverId]);
+      return apiFetch<{ binary: string; exitCode: number; output: string }>(
+        `/api/servers/${encodeURIComponent(serverId)}/tool-help`,
+        { method: 'POST', body: JSON.stringify({ binary, ephemeralSecrets: ephMap[serverId] }) },
+        getAuth(),
+      );
     },
 
     updateWorkspaceSettings: async (patch) => {
-      const res = await apiFetch<{ settings: { transportMode: 'mock' | 'ssh'; rateLimits: RateLimitDefaults } }>(
-        '/api/settings',
-        { method: 'PUT', body: JSON.stringify(patch) },
-        get().authToken,
-      );
-      set({
-        transportMode: res.settings.transportMode,
-        rateLimits: res.settings.rateLimits,
-      });
-      showToast('ok', 'Workspace settings saved');
-      void get().refreshAuditLogs();
+      set({ syncStatus: 'saving' });
+      const wsId = get().workspaceId;
+      try {
+        const res = await apiFetch<{ settings: { transportMode: 'mock' | 'ssh'; rateLimits: RateLimitDefaults } }>(
+          '/api/settings',
+          { method: 'PUT', body: JSON.stringify(patch) },
+          getAuth(),
+        );
+        await removeOfflineMutation('settings');
+        await refreshPendingOfflineCount();
+        set({
+          transportMode: res.settings.transportMode,
+          rateLimits: res.settings.rateLimits,
+          syncStatus: 'saved',
+          lastSavedAt: new Date().toISOString(),
+        });
+        void get().refreshAuditLogs();
+      } catch (err) {
+        if (wsId && (!(err instanceof ApiError) || err.status >= 500)) {
+          await enqueueOfflineMutation({
+            key: 'settings',
+            workspaceId: wsId,
+            method: 'PUT',
+            url: '/api/settings',
+            body: patch,
+            updatedAt: new Date().toISOString(),
+            attempts: 1,
+          });
+          await refreshPendingOfflineCount();
+          set({ syncStatus: 'offline' });
+          scheduleOfflineRetry();
+          return;
+        }
+        set({ syncStatus: 'idle' });
+        showToast('err', err instanceof Error ? err.message : 'Failed to update settings');
+      }
     },
 
     refreshAuditLogs: async () => {
+      if (!get().workspaceId || !get().authVerifier) return;
       try {
-        const res = await apiFetch<{ auditLogs: AuditEntry[] }>('/api/audit-logs', {}, get().authToken);
+        const res = await apiFetch<{ auditLogs: AuditEntry[] }>('/api/audit-logs', {}, getAuth());
         set({ auditLogs: res.auditLogs });
       } catch {
         // ignore

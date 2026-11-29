@@ -116,11 +116,11 @@ test('amass passive buildCommand and relationship graph parser', async () => {
       'amass',
     ),
   );
-  const edges = parsed.filter((i) => i.kind === 'graph_edge');
-  const ips = parsed.filter((i) => i.kind === 'ip');
-  assert.equal(edges.length, 2);
-  assert.equal(ips.length, 1);
-  assert.equal(ips[0]?.value, '93.184.216.34');
+  const subdomains = parsed.filter((i) => i.kind === 'subdomain');
+  assert.equal(subdomains.length, 2);
+  assert.equal(subdomains[0]?.value, 'api.example.com');
+  assert.equal(subdomains[0]?.meta?.ip, '93.184.216.34');
+  assert.equal(subdomains[1]?.value, 'docs.example.com');
 });
 
 test('dnsrecon JSON output parser extracts A, AAAA, MX, TXT records', async () => {

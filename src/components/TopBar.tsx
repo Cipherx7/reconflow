@@ -1,12 +1,16 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
+  Check,
+  Cloud,
+  CloudOff,
   Command,
   FileCode2,
   History,
   LayoutGrid,
+  Loader2,
   Menu,
   Play,
-  Plus,
   Server,
   Settings,
   Square,
@@ -28,6 +32,16 @@ const WORKFLOW_TABS: Array<{ id: WorkflowEditorTab; label: string }> = [
   { id: 'runs', label: 'Runs' },
 ];
 
+function formatRelativeSeconds(iso: string | null, nowMs: number): string {
+  if (!iso) return 'just now';
+  const diffSec = Math.max(0, Math.floor((nowMs - new Date(iso).getTime()) / 1000));
+  if (diffSec < 3) return 'just now';
+  if (diffSec < 60) return `${diffSec} s ago`;
+  const min = Math.floor(diffSec / 60);
+  if (min < 60) return `${min} m ago`;
+  return `${Math.floor(min / 60)} h ago`;
+}
+
 export function TopBar() {
   const view = useReconStore((s) => s.view);
   const setView = useReconStore((s) => s.setView);
@@ -38,10 +52,15 @@ export function TopBar() {
   const activeRun = useReconStore((s) => s.activeRun);
   const runWorkflow = useReconStore((s) => s.runWorkflow);
   const stopActiveRun = useReconStore((s) => s.stopActiveRun);
-  const setNewWorkflowModalOpen = useReconStore((s) => s.setNewWorkflowModalOpen);
   const setCommandPaletteOpen = useReconStore((s) => s.setCommandPaletteOpen);
 
+  const syncStatus = useReconStore((s) => s.syncStatus);
+  const lastSavedAt = useReconStore((s) => s.lastSavedAt);
+  const pendingOfflineCount = useReconStore((s) => s.pendingOfflineCount);
+  const flushOfflineQueue = useReconStore((s) => s.flushOfflineQueue);
+
   const [menuOpen, setMenuOpen] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const menuRef = useRef<HTMLDivElement>(null);
 
   const inWorkflow = view === 'workflow' && Boolean(workflow);
@@ -50,7 +69,12 @@ export function TopBar() {
     activeRun?.workflowId === workflow?.id &&
     (activeRun?.status === 'running' || activeRun?.status === 'paused');
 
-  // Close hamburger menu on route change, Escape, or outside click
+  // Tick relative "Saved to cloud · Xs ago" label softly every 5s
+  useEffect(() => {
+    const id = window.setInterval(() => setNowMs(Date.now()), 5000);
+    return () => window.clearInterval(id);
+  }, []);
+
   useEffect(() => {
     setMenuOpen(false);
   }, [view]);
@@ -75,7 +99,7 @@ export function TopBar() {
 
   return (
     <header
-      className="h-12 shrink-0 flex items-center justify-between gap-6 px-4 border-b border-[var(--rf-line)] bg-[var(--rf-panel)] relative z-40"
+      className="h-12 shrink-0 flex items-center justify-between gap-4 px-4 border-b border-[var(--rf-line)] bg-[var(--rf-panel)] relative z-40"
       role="banner"
     >
       {/* Zone 1: Hamburger (when workflow is open) + Brand Wordmark */}
@@ -107,7 +131,6 @@ export function TopBar() {
           ReconFlow
         </button>
 
-        {/* Global Navigation Popover Menu (shown from hamburger inside workflow) */}
         {inWorkflow && menuOpen && (
           <div
             role="menu"
@@ -127,7 +150,7 @@ export function TopBar() {
                   role="menuitem"
                   onClick={() => {
                     setMenuOpen(false);
-                    requestWorkflowExit(item.id, { alwaysPrompt: true });
+                    requestWorkflowExit(item.id);
                   }}
                   className="w-full px-3 py-2 flex items-center gap-2.5 text-left text-[13px] text-[var(--rf-fg)] hover:bg-[var(--rf-panel2)] transition-colors"
                 >
@@ -187,8 +210,53 @@ export function TopBar() {
         </nav>
       )}
 
-      {/* Zone 3: Single Contextual Action */}
-      <div className="flex items-center shrink-0">
+      {/* Zone 3: Cloud Autosave Indicator + Contextual Action (NO "New workflow" in TopBar) */}
+      <div className="flex items-center gap-2.5 shrink-0">
+        {/* Cloud autosave status indicator */}
+        <div
+          data-testid="cloud-sync-status"
+          aria-live="polite"
+          className="hidden sm:inline-flex items-center gap-1.5 px-2 py-1 rounded text-[11.5px] font-mono text-[var(--rf-mut)] whitespace-nowrap"
+        >
+          {syncStatus === 'saving' && (
+            <>
+              <Loader2 className="w-3 h-3 animate-spin text-[var(--rf-accent)]" aria-hidden="true" />
+              <span>Saving…</span>
+            </>
+          )}
+          {syncStatus === 'saved' && (
+            <>
+              <Cloud className="w-3.5 h-3.5 text-[var(--rf-ok)]" aria-hidden="true" />
+              <span>Saved to cloud · {formatRelativeSeconds(lastSavedAt, nowMs)}</span>
+            </>
+          )}
+          {syncStatus === 'offline' && (
+            <button
+              type="button"
+              onClick={() => void flushOfflineQueue()}
+              className="inline-flex items-center gap-1.5 text-[var(--rf-warn)] hover:underline"
+              title="Click to retry syncing queued offline changes"
+            >
+              <CloudOff className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>
+                Offline, will retry{pendingOfflineCount > 0 ? ` (${pendingOfflineCount})` : ''}
+              </span>
+            </button>
+          )}
+          {syncStatus === 'conflict' && (
+            <>
+              <AlertTriangle className="w-3.5 h-3.5 text-[var(--rf-warn)]" aria-hidden="true" />
+              <span className="text-[var(--rf-warn)]">Updated in another tab</span>
+            </>
+          )}
+          {syncStatus === 'idle' && (
+            <>
+              <Check className="w-3 h-3 text-[var(--rf-ok)]" aria-hidden="true" />
+              <span>Cloud sync ready</span>
+            </>
+          )}
+        </div>
+
         {inWorkflow ? (
           isWorkflowRunActive ? (
             <button
@@ -209,7 +277,7 @@ export function TopBar() {
               Run workflow
             </button>
           )
-        ) : view === 'workspace' ? (
+        ) : (
           <button
             type="button"
             onClick={() => setCommandPaletteOpen(true)}
@@ -218,18 +286,6 @@ export function TopBar() {
           >
             <Command className="w-3.5 h-3.5" aria-hidden="true" />
             <span>Ctrl+K</span>
-          </button>
-        ) : (
-          <button
-            type="button"
-            onClick={() => {
-              setView('workspace');
-              setNewWorkflowModalOpen(true);
-            }}
-            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-[13px] font-medium rounded-md bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] hover:brightness-105 transition-all whitespace-nowrap shrink-0"
-          >
-            <Plus className="w-3.5 h-3.5" aria-hidden="true" />
-            New workflow
           </button>
         )}
       </div>

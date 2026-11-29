@@ -2,18 +2,21 @@ import { useEffect, useMemo, useState } from 'react';
 import {
   Archive,
   Copy,
+  FileCode2,
   Pause,
   Play,
   Plus,
   RotateCcw,
   Search,
   Square,
+  Upload,
   X,
 } from 'lucide-react';
 import { formatDurationCompact, formatEtaCompact } from '../shared/progress';
 import { describeSchedule } from '../shared/cron';
 import type { WorkflowDisplayStatus, WorkflowSummary } from '../shared/types';
 import { useReconStore } from '../store/useReconStore';
+import { ImportWorkflowModal } from './ImportWorkflowModal';
 
 type FilterChip = 'all' | 'running' | 'scheduled' | 'failed' | 'idle' | 'completed';
 type SortMode = 'recent' | 'name' | 'progress';
@@ -326,6 +329,7 @@ export function WorkspaceDashboard() {
   const serversHealth = useReconStore((s) => s.serversHealth);
   const activities = useReconStore((s) => s.activities);
   const setNewWorkflowModalOpen = useReconStore((s) => s.setNewWorkflowModalOpen);
+  const setImportWorkflowModalOpen = useReconStore((s) => s.setImportWorkflowModalOpen);
   const openWorkflow = useReconStore((s) => s.openWorkflow);
   const runWorkflowById = useReconStore((s) => s.runWorkflowById);
   const pauseRunById = useReconStore((s) => s.pauseRunById);
@@ -414,14 +418,14 @@ export function WorkspaceDashboard() {
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
             <h1 className="text-[19px] font-semibold tracking-tight text-[var(--rf-fg)] truncate">
-              {workspace?.name ?? 'Bounty workspace'}
+              {workspace?.name ?? 'Recon workspace'}
             </h1>
             <span className="font-mono text-[11px] text-[var(--rf-mut)] border border-[var(--rf-line)] rounded px-2 py-0.5">
               {workflows.length} {workflows.length === 1 ? 'workflow' : 'workflows'}
             </span>
           </div>
 
-          <div className="flex items-center gap-2.5">
+          <div className="flex flex-wrap items-center gap-2">
             <div className="relative">
               <Search className="w-3.5 h-3.5 absolute left-3 top-2.5 text-[var(--rf-mut)]" aria-hidden="true" />
               <input
@@ -430,16 +434,35 @@ export function WorkspaceDashboard() {
                 onChange={(e) => setSearch(e.target.value)}
                 placeholder="Search workflows"
                 aria-label="Search workflows"
-                className="w-52 sm:w-64 pl-8 pr-3 py-1.5 rounded-md border border-[var(--rf-line)] bg-[var(--rf-panel)] text-[13px] text-[var(--rf-fg)] placeholder:text-[var(--rf-mut)] focus:border-[var(--rf-accent)] focus:outline-none"
+                className="w-48 sm:w-56 pl-8 pr-3 py-1.5 rounded-md border border-[var(--rf-line)] bg-[var(--rf-panel)] text-[13px] text-[var(--rf-fg)] placeholder:text-[var(--rf-mut)] focus:border-[var(--rf-accent)] focus:outline-none"
               />
             </div>
             <button
               type="button"
               onClick={() => setNewWorkflowModalOpen(true)}
+              data-testid="workspace-new-workflow-btn"
               className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] text-[13px] font-medium hover:brightness-105 transition-all whitespace-nowrap shrink-0"
             >
               <Plus className="w-3.5 h-3.5" aria-hidden="true" />
               New workflow
+            </button>
+            <button
+              type="button"
+              onClick={() => setView('templates')}
+              data-testid="workspace-from-template-btn"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-[var(--rf-line)] bg-[var(--rf-panel)] text-[13px] text-[var(--rf-fg)] hover:border-[var(--rf-accent)] transition-colors whitespace-nowrap shrink-0"
+            >
+              <FileCode2 className="w-3.5 h-3.5 text-[var(--rf-mut)]" aria-hidden="true" />
+              From template
+            </button>
+            <button
+              type="button"
+              onClick={() => setImportWorkflowModalOpen(true)}
+              data-testid="workspace-import-workflow-btn"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-[var(--rf-line)] bg-[var(--rf-panel)] text-[13px] text-[var(--rf-fg)] hover:border-[var(--rf-accent)] transition-colors whitespace-nowrap shrink-0"
+            >
+              <Upload className="w-3.5 h-3.5 text-[var(--rf-mut)]" aria-hidden="true" />
+              Import
             </button>
           </div>
         </div>
@@ -536,24 +559,44 @@ export function WorkspaceDashboard() {
           {/* Workflow List */}
           <div className="rounded-lg border border-[var(--rf-line)] bg-[var(--rf-panel)] overflow-hidden">
             {filteredWorkflows.length === 0 ? (
-              <div className="p-10 text-center space-y-2">
+              <div className="p-10 text-center space-y-3" data-testid="workspace-empty-state">
                 <div className="text-[14px] font-medium text-[var(--rf-fg)]">
-                  {workflows.length === 0 ? 'No workflows in this workspace yet' : 'No workflows match your filter'}
+                  {workflows.length === 0
+                    ? 'No workflows yet. Create one or import one.'
+                    : 'No workflows match your filter'}
                 </div>
                 <p className="text-[12.5px] text-[var(--rf-mut)]">
                   {workflows.length === 0
-                    ? 'Create a workflow from a recon template or blank canvas to get started.'
+                    ? 'Start with a blank recon pipeline, pick a ready-made template, or import a JSON export.'
                     : 'Try clearing the search query or switching to the All filter.'}
                 </p>
                 {workflows.length === 0 && (
-                  <button
-                    type="button"
-                    onClick={() => setNewWorkflowModalOpen(true)}
-                    className="mt-2 inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] text-[12.5px] font-medium"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    New workflow
-                  </button>
+                  <div className="pt-1 flex flex-wrap items-center justify-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setNewWorkflowModalOpen(true)}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] text-[12.5px] font-medium hover:brightness-105"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      New workflow
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setView('templates')}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] text-[12.5px] text-[var(--rf-fg)] hover:border-[var(--rf-accent)]"
+                    >
+                      <FileCode2 className="w-3.5 h-3.5 text-[var(--rf-mut)]" />
+                      From template
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setImportWorkflowModalOpen(true)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] text-[12.5px] text-[var(--rf-fg)] hover:border-[var(--rf-accent)]"
+                    >
+                      <Upload className="w-3.5 h-3.5 text-[var(--rf-mut)]" />
+                      Import
+                    </button>
+                  </div>
                 )}
               </div>
             ) : (
@@ -746,7 +789,7 @@ export function WorkspaceDashboard() {
                 </button>
               </div>
               {serversHealth.length === 0 ? (
-                <div className="text-[12px] text-[var(--rf-mut)]">No BYOS servers added yet.</div>
+                <div className="text-[12px] text-[var(--rf-mut)]">No servers yet.</div>
               ) : (
                 <div className="space-y-2.5">
                   {serversHealth.map((srv) => {
@@ -784,7 +827,7 @@ export function WorkspaceDashboard() {
                 <span className="font-mono text-[10.5px] text-[var(--rf-mut)]">live</span>
               </div>
               {activities.length === 0 ? (
-                <div className="text-[12px] text-[var(--rf-mut)]">No recent workspace activity.</div>
+                <div className="text-[12px] text-[var(--rf-mut)]">No activity yet.</div>
               ) : (
                 <div className="space-y-3 max-h-[420px] overflow-y-auto pr-1">
                   {activities.slice(0, 15).map((act) => (
@@ -820,6 +863,7 @@ export function WorkspaceDashboard() {
       </div>
 
       <NewWorkflowModal />
+      <ImportWorkflowModal />
     </div>
   );
 }

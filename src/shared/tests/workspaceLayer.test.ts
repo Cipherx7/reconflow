@@ -191,15 +191,44 @@ test('Workflow display status derivation covers running, failed, scheduled, comp
   assert.equal(deriveWorkflowStatus(baseWf, { status: 'done' } as RunRecord), 'completed');
 });
 
+function createTestWorkspaceWithServer(suffix: string): { workspaceId: string; serverId: string } {
+  const workspaceId = `ws-layer-${suffix}-${Date.now()}`;
+  const srv = db.createServer(workspaceId, {
+    name: `worker-${suffix}`,
+    host: '10.20.0.10',
+    port: 22,
+    username: 'reconflow',
+    authType: 'private_key',
+    secret: `test-key-${suffix}`,
+    tags: [],
+    maxConcurrency: 3,
+  });
+  db.updateServerRuntime(workspaceId, srv.id, { status: 'online', onboarded: true });
+  return { workspaceId, serverId: srv.id };
+}
+
+function bindToolNodes(wf: WorkflowGraph, serverId: string): WorkflowGraph {
+  return {
+    ...wf,
+    nodes: wf.nodes.map((n) =>
+      ['subfinder', 'amass', 'dnsrecon', 'theharvester', 'gau', 'httpx', 'nuclei'].includes(n.data.type)
+        ? { ...n, data: { ...n.data, serverId } }
+        : n,
+    ),
+  };
+}
+
 test('Detached SSH disconnect reconnects with backoff and finishes cleanly without losing items', async () => {
-  const tpl = buildTemplates('srv-recon-01', 'srv-lab-02')[2]!; // Quick passive sweep
-  const wf = db.createWorkflow(DEFAULT_WORKSPACE_ID, {
+  const { workspaceId, serverId } = createTestWorkspaceWithServer('reconnect');
+  const tpl = buildTemplates(serverId, serverId)[2]!; // Quick passive sweep
+  const wf = db.createWorkflow(workspaceId, {
     name: 'Reconnect resilience test',
     targetLabel: 'resilient.example',
     templateId: tpl.id,
   });
-  const authorizedWf = db.updateWorkflowSettings(DEFAULT_WORKSPACE_ID, wf.id, {
-    ...wf.settings!,
+  const boundWf = db.saveWorkflow(workspaceId, bindToolNodes(wf, serverId), { recordVersion: false });
+  const authorizedWf = db.updateWorkflowSettings(workspaceId, boundWf.id, {
+    ...boundWf.settings!,
     scopeIn: ['*.resilient.example', 'resilient.example', '93.184.216.0/24'],
     scopeOut: ['admin.resilient.example'],
     authorizedAckAt: new Date().toISOString(),
@@ -207,7 +236,7 @@ test('Detached SSH disconnect reconnects with backoff and finishes cleanly witho
   })!;
 
   const run = await startWorkflowRun({
-    workspaceId: DEFAULT_WORKSPACE_ID,
+    workspaceId,
     userId: DEFAULT_USER_ID,
     userEmail: DEFAULT_USER_EMAIL,
     graph: authorizedWf,
@@ -222,17 +251,19 @@ test('Detached SSH disconnect reconnects with backoff and finishes cleanly witho
   const allLogs = Object.values(run.nodeResults).flatMap((n) => n.logs.map((l) => l.message));
   assert.ok(allLogs.some((m) => m.includes('Reattached to PID')));
   // Cleanup
-  db.archiveWorkflow(DEFAULT_WORKSPACE_ID, wf.id, true);
+  db.archiveWorkflow(workspaceId, wf.id, true);
 });
 
 test('Startup recoverRunningRuns re-attaches to surviving detached PID and completes persisted run', async () => {
   clearMockDetachedJobs();
-  const wf = db.createWorkflow(DEFAULT_WORKSPACE_ID, {
+  const { workspaceId, serverId } = createTestWorkspaceWithServer('recover');
+  const wf = db.createWorkflow(workspaceId, {
     name: 'Restart recovery test',
     targetLabel: 'recover.example',
   });
-  const authorizedWf = db.updateWorkflowSettings(DEFAULT_WORKSPACE_ID, wf.id, {
-    ...wf.settings!,
+  const boundWf = db.saveWorkflow(workspaceId, bindToolNodes(wf, serverId), { recordVersion: false });
+  const authorizedWf = db.updateWorkflowSettings(workspaceId, boundWf.id, {
+    ...boundWf.settings!,
     scopeIn: ['*.recover.example', 'recover.example'],
     scopeOut: ['admin.recover.example'],
     authorizedAckAt: new Date().toISOString(),
@@ -240,8 +271,9 @@ test('Startup recoverRunningRuns re-attaches to surviving detached PID and compl
   })!;
 
   const detachedPid = 55901;
-  const logPath = '/home/reconflow/runs/run-recover-1/n2.log';
-  const donePath = '/home/reconflow/runs/run-recover-1/n2.done';
+  const runId = `run-recover-${Date.now()}`;
+  const logPath = `/home/reconflow/runs/${runId}/n2.log`;
+  const donePath = `/home/reconflow/runs/${runId}/n2.done`;
   registerMockDetachedJobForTest({
     pid: detachedPid,
     logPath,
@@ -254,8 +286,8 @@ test('Startup recoverRunningRuns re-attaches to surviving detached PID and compl
   });
 
   const interruptedRun: RunRecord = {
-    id: 'run-recover-1',
-    workspaceId: DEFAULT_WORKSPACE_ID,
+    id: runId,
+    workspaceId,
     workflowId: authorizedWf.id,
     workflowName: authorizedWf.name,
     status: 'running',
@@ -291,8 +323,8 @@ test('Startup recoverRunningRuns re-attaches to surviving detached PID and compl
         nodeId: 'n2',
         nodeType: 'subfinder',
         nodeLabel: 'subfinder',
-        serverId: 'srv-recon-01',
-        serverName: 'recon-vps-01',
+        serverId,
+        serverName: 'worker-recover',
         status: 'running',
         progress: 0.4,
         remotePid: detachedPid,
@@ -318,30 +350,32 @@ test('Startup recoverRunningRuns re-attaches to surviving detached PID and compl
   const recoveredCount = await recoverRunningRuns(new MockTransport({ fast: true }));
   assert.ok(recoveredCount >= 1);
 
-  const after = db.getRun(DEFAULT_WORKSPACE_ID, 'run-recover-1')!;
+  const after = db.getRun(workspaceId, runId)!;
   assert.equal(after.status, 'done');
   assert.equal(after.nodeResults.n2?.status, 'done');
   assert.ok(after.mergedItems.some((i) => i.value === 'api.recover.example'));
   assert.ok(!after.mergedItems.some((i) => i.value === 'admin.recover.example'));
   assert.equal(after.totalDroppedOutOfScope, 1);
 
-  db.archiveWorkflow(DEFAULT_WORKSPACE_ID, wf.id, true);
+  db.archiveWorkflow(workspaceId, wf.id, true);
 });
 
 test('3 concurrent workflows enforce distinct scopes, authorization guard blocks unauth, retry-from-failed recovers, and scheduler fires scheduled workflow', async () => {
+  const { workspaceId, serverId } = createTestWorkspaceWithServer('concurrent');
   const domains = ['alpha.test', 'beta.test', 'gamma.test'];
   const createdIds: string[] = [];
 
   // 1. Unauthorized workflow must be blocked
-  const unauth = db.createWorkflow(DEFAULT_WORKSPACE_ID, {
+  const unauthRaw = db.createWorkflow(workspaceId, {
     name: 'Unauth blocked test',
     targetLabel: 'blocked.test',
   });
+  const unauth = db.saveWorkflow(workspaceId, bindToolNodes(unauthRaw, serverId), { recordVersion: false });
   createdIds.push(unauth.id);
   await assert.rejects(
     () =>
       startWorkflowRun({
-        workspaceId: DEFAULT_WORKSPACE_ID,
+        workspaceId,
         userId: DEFAULT_USER_ID,
         userEmail: DEFAULT_USER_EMAIL,
         graph: unauth,
@@ -353,12 +387,13 @@ test('3 concurrent workflows enforce distinct scopes, authorization guard blocks
 
   // 2. Run 3 workflows concurrently with distinct scopes
   const workflows: WorkflowGraph[] = domains.map((dom) => {
-    const wf = db.createWorkflow(DEFAULT_WORKSPACE_ID, {
+    const wfRaw = db.createWorkflow(workspaceId, {
       name: `Concurrent ${dom}`,
       targetLabel: dom,
     });
+    const wf = db.saveWorkflow(workspaceId, bindToolNodes(wfRaw, serverId), { recordVersion: false });
     createdIds.push(wf.id);
-    return db.updateWorkflowSettings(DEFAULT_WORKSPACE_ID, wf.id, {
+    return db.updateWorkflowSettings(workspaceId, wf.id, {
       ...wf.settings!,
       scopeIn: [`*.${dom}`, dom],
       scopeOut: [`admin.${dom}`],
@@ -370,7 +405,7 @@ test('3 concurrent workflows enforce distinct scopes, authorization guard blocks
   const runs = await Promise.all(
     workflows.map((wf) =>
       startWorkflowRun({
-        workspaceId: DEFAULT_WORKSPACE_ID,
+        workspaceId,
         userId: DEFAULT_USER_ID,
         userEmail: DEFAULT_USER_EMAIL,
         graph: wf,
@@ -392,7 +427,7 @@ test('3 concurrent workflows enforce distinct scopes, authorization guard blocks
   // 3. Failed run + retry from failed node
   const failWf = workflows[0]!;
   const failedRun = await startWorkflowRun({
-    workspaceId: DEFAULT_WORKSPACE_ID,
+    workspaceId,
     userId: DEFAULT_USER_ID,
     userEmail: DEFAULT_USER_EMAIL,
     graph: failWf,
@@ -403,7 +438,7 @@ test('3 concurrent workflows enforce distinct scopes, authorization guard blocks
   assert.equal(failedRun.failedNodeLabel, 'subfinder');
 
   const retried = await retryFromFailedNode({
-    workspaceId: DEFAULT_WORKSPACE_ID,
+    workspaceId,
     runId: failedRun.id,
     userId: DEFAULT_USER_ID,
     userEmail: DEFAULT_USER_EMAIL,
@@ -413,7 +448,7 @@ test('3 concurrent workflows enforce distinct scopes, authorization guard blocks
   assert.equal(retried.status, 'done');
 
   // 4. Persistent cron scheduler fires due workflow with trigger='schedule' and does not double-fire same minute
-  const schedWf = db.updateWorkflowSettings(DEFAULT_WORKSPACE_ID, workflows[1]!.id, {
+  const schedWf = db.updateWorkflowSettings(workspaceId, workflows[1]!.id, {
     ...workflows[1]!.settings!,
     schedule: '15 3 * * *',
   })!;
@@ -423,7 +458,7 @@ test('3 concurrent workflows enforce distinct scopes, authorization guard blocks
     waitForCompletion: true,
   });
   assert.ok(firstFire.length >= 1);
-  const triggeredRun = db.getRun(DEFAULT_WORKSPACE_ID, firstFire[0]!);
+  const triggeredRun = db.getRun(workspaceId, firstFire[0]!);
   assert.equal(triggeredRun?.trigger, 'schedule');
   assert.equal(triggeredRun?.workflowId, schedWf.id);
 
@@ -435,12 +470,12 @@ test('3 concurrent workflows enforce distinct scopes, authorization guard blocks
   assert.equal(secondFire.length, 0);
 
   // Workspace snapshot aggregates cleanly
-  const snap = buildWorkspaceSnapshot(DEFAULT_WORKSPACE_ID);
+  const snap = buildWorkspaceSnapshot(workspaceId);
   assert.ok(snap.summary.completed24h >= 4);
   assert.ok(snap.workflows.length >= 3);
 
-  // Archive test workflows so seed DB stays clean
+  // Archive test workflows so test DB stays clean
   for (const id of createdIds) {
-    db.archiveWorkflow(DEFAULT_WORKSPACE_ID, id, true);
+    db.archiveWorkflow(workspaceId, id, true);
   }
 });

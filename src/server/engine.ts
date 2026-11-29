@@ -35,7 +35,7 @@ import type {
   WorkspaceRecord,
 } from '../shared/types';
 import { validateSafeWebhookUrl } from './crypto';
-import { db, DEFAULT_USER_EMAIL, DEFAULT_USER_ID, normalizeWorkflowGraph } from './db';
+import { db, DEFAULT_USER_EMAIL, DEFAULT_USER_ID, normalizeWorkflowGraph, type StoredServerSecrets } from './db';
 import { ensureToolInstalled } from './onboarding';
 import {
   createTransport,
@@ -71,6 +71,7 @@ interface ActiveRunControl {
   transport: ExecutionTransport;
   workspaceId: string;
   detachedHandles: Map<string, { serverId: string; handle: DetachedLaunchInfo }>;
+  ephemeralServerSecrets?: Record<string, StoredServerSecrets>;
 }
 
 const runBus = new EventEmitter();
@@ -436,7 +437,9 @@ export function stopRun(runId: string): boolean {
   // Terminate any detached remote process groups cleanly (SIGTERM -> SIGKILL)
   for (const { serverId, handle } of ctrl.detachedHandles.values()) {
     const server = db.getServer(ctrl.workspaceId, serverId);
-    const secrets = server ? db.getServerDecryptedSecrets(ctrl.workspaceId, serverId) : null;
+    const secrets =
+      ctrl.ephemeralServerSecrets?.[serverId] ??
+      (server ? db.getServerDecryptedSecrets(ctrl.workspaceId, serverId) : null);
     if (server && secrets) {
       void ctrl.transport.stopRemoteProcessGroup(server, secrets, handle.remotePid).catch(() => undefined);
     }
@@ -553,6 +556,7 @@ export interface StartRunOptions {
   trigger?: RunTrigger;
   waitForCompletion?: boolean;
   fastReconnectBackoff?: boolean;
+  ephemeralServerSecrets?: Record<string, StoredServerSecrets>;
 }
 
 export async function startWorkflowRun(options: StartRunOptions): Promise<RunRecord> {
@@ -566,6 +570,7 @@ export async function startWorkflowRun(options: StartRunOptions): Promise<RunRec
     carryOverNodeResults,
     trigger = 'manual',
     fastReconnectBackoff = false,
+    ephemeralServerSecrets,
   } = options;
 
   const graph = normalizeWorkflowGraph(options.graph, workspaceId);
@@ -630,6 +635,7 @@ export async function startWorkflowRun(options: StartRunOptions): Promise<RunRec
         durationMs: null,
         itemCount: 0,
         droppedOutOfScope: 0,
+        malformedLines: 0,
         error: null,
         fixHint: null,
         items: [],
@@ -679,6 +685,7 @@ export async function startWorkflowRun(options: StartRunOptions): Promise<RunRec
     transport,
     workspaceId,
     detachedHandles: new Map(),
+    ephemeralServerSecrets,
   };
   activeRuns.set(runId, ctrl);
 
@@ -761,6 +768,7 @@ export async function startWorkflowRun(options: StartRunOptions): Promise<RunRec
       durationMs: nr.durationMs,
       itemCount: nr.itemCount,
       droppedOutOfScope: nr.droppedOutOfScope,
+      malformedLines: nr.malformedLines ?? 0,
       error: nr.error,
       fixHint: nr.fixHint,
       runProgress: run.progress,
@@ -955,10 +963,11 @@ export async function startWorkflowRun(options: StartRunOptions): Promise<RunRec
                 if (!server) {
                   throw new Error(`Bound server not found for node "${node.data.label}".`);
                 }
-                const secrets = db.getServerDecryptedSecrets(workspaceId, server.id);
+                const secrets =
+                  ephemeralServerSecrets?.[server.id] ?? db.getServerDecryptedSecrets(workspaceId, server.id);
                 if (!secrets) {
                   throw new Error(
-                    `Failed to decrypt stored credentials for server "${server.name}". Verify RECONFLOW_MASTER_KEY or replace the credential in Servers.`,
+                    `Credentials for server "${server.name}" could not be unlocked. Ensure your workspace recovery key is loaded in this browser or update credentials in Servers.`,
                   );
                 }
 
@@ -1051,11 +1060,17 @@ export async function startWorkflowRun(options: StartRunOptions): Promise<RunRec
                       commandRedacted: cmdPreview,
                     });
 
-                    // Stream stdout lines into parser concurrently
+                    // Stream stdout lines into parser concurrently, counting malformed lines without throwing
                     const stream = new LineStream();
                     const parsedItems: ReconItem[] = [];
+                    let malformedLines = 0;
                     const parseTask = (async () => {
-                      for await (const item of plugin.parseOutput!(stream, node.data.label)) {
+                      for await (const item of plugin.parseOutput!(stream, node.data.label, {
+                        onMalformedLine: () => {
+                          malformedLines += 1;
+                          nr.malformedLines = malformedLines;
+                        },
+                      })) {
                         parsedItems.push(item);
                         nr.items = parsedItems;
                         nr.itemCount = parsedItems.length;
@@ -1200,10 +1215,18 @@ export async function startWorkflowRun(options: StartRunOptions): Promise<RunRec
                       });
                     }
 
+                    if (malformedLines > 0) {
+                      pushLog(
+                        nodeId,
+                        'stderr',
+                        `Warning: skipped ${malformedLines} malformed output line(s) from ${plugin.label} (strict JSON envelope validation).`,
+                      );
+                    }
+
                     pushLog(
                       nodeId,
                       'ok',
-                      `${plugin.label} completed in ${(execRes.durationMs / 1000).toFixed(2)}s — ${produced.length} in-scope item(s)${execRes.truncated ? ' (output capped)' : ''}.`,
+                      `${plugin.label} completed in ${(execRes.durationMs / 1000).toFixed(2)}s — ${produced.length} in-scope item(s)${malformedLines > 0 ? ` (${malformedLines} malformed line(s) skipped)` : ''}${execRes.truncated ? ' (output capped)' : ''}.`,
                     );
                   } finally {
                     release();
@@ -1372,6 +1395,7 @@ export async function retryFromFailedNode(opts: {
   userEmail: string;
   transport?: ExecutionTransport;
   waitForCompletion?: boolean;
+  ephemeralServerSecrets?: Record<string, StoredServerSecrets>;
 }): Promise<RunRecord> {
   const previous = db.getRun(opts.workspaceId, opts.runId);
   if (!previous) {
@@ -1408,6 +1432,7 @@ export async function retryFromFailedNode(opts: {
     carryOverNodeResults: previous.nodeResults,
     trigger: 'manual',
     waitForCompletion: opts.waitForCompletion,
+    ephemeralServerSecrets: opts.ephemeralServerSecrets,
   });
 }
 

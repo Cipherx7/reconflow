@@ -1,9 +1,33 @@
+import { useState } from 'react';
 import { ArrowRight } from 'lucide-react';
 import { useReconStore } from '../store/useReconStore';
 
 export function TemplatesView() {
   const templates = useReconStore((s) => s.templates);
-  const loadTemplate = useReconStore((s) => s.loadTemplate);
+  const createWorkflow = useReconStore((s) => s.createWorkflow);
+  const openWorkflow = useReconStore((s) => s.openWorkflow);
+  const setToast = useReconStore((s) => s.setToast);
+
+  const [creatingId, setCreatingId] = useState<string | null>(null);
+
+  const handleUseTemplate = async (tpl: (typeof templates)[number]) => {
+    setCreatingId(tpl.id);
+    try {
+      const wf = await createWorkflow({
+        name: tpl.name,
+        description: tpl.description,
+        templateId: tpl.id,
+      });
+      await openWorkflow(wf.id, 'graph');
+    } catch (err) {
+      setToast({
+        kind: 'err',
+        message: err instanceof Error ? err.message : 'Failed to create workflow from template.',
+      });
+    } finally {
+      setCreatingId(null);
+    }
+  };
 
   return (
     <div className="flex-1 min-h-0 overflow-y-auto p-6">
@@ -11,7 +35,7 @@ export function TemplatesView() {
         <div className="border-b border-[var(--rf-line)] pb-4">
           <h1 className="text-[18px] font-semibold text-[var(--rf-fg)]">Reconnaissance templates</h1>
           <p className="mt-1 text-[13px] text-[var(--rf-mut)]">
-            Pre-built, non-intrusive recon pipelines ready to bind to your servers and run. Loading a template replaces the current canvas graph.
+            Pre-built, non-intrusive recon pipelines. Choosing a template creates a new workflow with unbound servers ready for you to assign.
           </p>
         </div>
 
@@ -51,10 +75,11 @@ export function TemplatesView() {
               <div className="flex items-center justify-end">
                 <button
                   type="button"
-                  onClick={() => loadTemplate(tpl.id)}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] text-[12.5px] font-medium hover:brightness-105"
+                  disabled={creatingId !== null}
+                  onClick={() => void handleUseTemplate(tpl)}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] text-[12.5px] font-medium hover:brightness-105 disabled:opacity-50"
                 >
-                  Load into editor
+                  {creatingId === tpl.id ? 'Creating…' : 'Create from template'}
                   <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
                 </button>
               </div>

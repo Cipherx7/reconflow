@@ -69,9 +69,34 @@ test('Node JS sandbox runs transforms, blocks process/require, and enforces time
 });
 
 test('DAG execution engine runs Full Recon end-to-end with MockTransport, auto-install, and scope enforcement', async () => {
-  const tpl = buildTemplates('srv-recon-01', 'srv-lab-02')[0]!;
+  const { db } = await import('../../server/db');
+  const testWsId = `ws-dag-test-${Date.now()}`;
+  const s1 = db.createServer(testWsId, {
+    name: 'test-recon-01',
+    host: '10.10.0.11',
+    port: 22,
+    username: 'reconflow',
+    authType: 'private_key',
+    secret: 'test-private-key-1',
+    tags: [],
+    maxConcurrency: 3,
+  });
+  db.updateServerRuntime(testWsId, s1.id, { status: 'online', onboarded: true });
+  const s2 = db.createServer(testWsId, {
+    name: 'test-lab-02',
+    host: '10.10.0.12',
+    port: 22,
+    username: 'reconflow',
+    authType: 'private_key',
+    secret: 'test-private-key-2',
+    tags: [],
+    maxConcurrency: 3,
+  });
+  db.updateServerRuntime(testWsId, s2.id, { status: 'online', onboarded: true });
+
+  const tpl = buildTemplates(s1.id, s2.id)[0]!;
   const graph: WorkflowGraph = {
-    id: 'wf-integration-test',
+    id: `wf-integration-test-${Date.now()}`,
     name: 'Full recon integration',
     description: tpl.description,
     nodes: tpl.nodes,
@@ -88,7 +113,7 @@ test('DAG execution engine runs Full Recon end-to-end with MockTransport, auto-i
   };
 
   const run = await startWorkflowRun({
-    workspaceId: DEFAULT_WORKSPACE_ID,
+    workspaceId: testWsId,
     userId: DEFAULT_USER_ID,
     userEmail: DEFAULT_USER_EMAIL,
     graph,

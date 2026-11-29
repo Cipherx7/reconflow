@@ -13,16 +13,18 @@ interface PaletteAction {
 
 export function CommandPalette() {
   const open = useReconStore((s) => s.commandPaletteOpen);
+  const view = useReconStore((s) => s.view);
+  const workflow = useReconStore((s) => s.workflow);
   const servers = useReconStore((s) => s.servers);
   const templates = useReconStore((s) => s.templates);
   const workflowSummaries = useReconStore((s) => s.workflowSummaries);
   const setOpen = useReconStore((s) => s.setCommandPaletteOpen);
   const setNewWorkflowModalOpen = useReconStore((s) => s.setNewWorkflowModalOpen);
   const openWorkflow = useReconStore((s) => s.openWorkflow);
+  const createWorkflow = useReconStore((s) => s.createWorkflow);
   const addNode = useReconStore((s) => s.addNode);
   const setView = useReconStore((s) => s.setView);
   const setSelectedServerId = useReconStore((s) => s.setSelectedServerId);
-  const loadTemplate = useReconStore((s) => s.loadTemplate);
   const runWorkflow = useReconStore((s) => s.runWorkflow);
   const autoLayout = useReconStore((s) => s.autoLayout);
 
@@ -47,43 +49,49 @@ export function CommandPalette() {
         detail: 'View all workflows, live progress, and server load',
         run: () => setView('workspace'),
       },
-      {
+    ];
+
+    // Requirement 5: "New workflow" is only offered on the Workspace page.
+    if (view === 'workspace') {
+      list.push({
         id: 'act-new-wf',
         group: 'Workspace',
         label: 'New workflow',
         detail: 'Create a blank or template-based recon workflow',
-        run: () => {
-          setView('workspace');
-          setNewWorkflowModalOpen(true);
-        },
-      },
-    ];
+        run: () => setNewWorkflowModalOpen(true),
+      });
+    }
 
     for (const wf of workflowSummaries) {
       list.push({
         id: `wf-${wf.id}`,
         group: 'Workflows',
         label: `Open workflow: ${wf.name}`,
-        detail: `${wf.targetLabel} · ${wf.displayStatus}`,
+        detail: `${wf.targetLabel || 'no target'} · ${wf.displayStatus}`,
         run: () => void openWorkflow(wf.id, 'graph'),
       });
     }
 
+    if (workflow) {
+      list.push(
+        {
+          id: 'act-run',
+          group: 'Editor',
+          label: 'Run active workflow',
+          detail: 'Validate DAG and execute all nodes',
+          run: () => void runWorkflow({ mode: 'all' }),
+        },
+        {
+          id: 'act-layout',
+          group: 'Editor',
+          label: 'Auto-layout canvas',
+          detail: 'Arrange nodes left-to-right by DAG layer',
+          run: () => autoLayout(),
+        },
+      );
+    }
+
     list.push(
-      {
-        id: 'act-run',
-        group: 'Editor',
-        label: 'Run active workflow',
-        detail: 'Validate DAG and execute all nodes',
-        run: () => void runWorkflow({ mode: 'all' }),
-      },
-      {
-        id: 'act-layout',
-        group: 'Editor',
-        label: 'Auto-layout canvas',
-        detail: 'Arrange nodes left-to-right by DAG layer',
-        run: () => autoLayout(),
-      },
       {
         id: 'nav-servers',
         group: 'Navigate',
@@ -99,25 +107,34 @@ export function CommandPalette() {
         run: () => setView('runs'),
       },
       {
+        id: 'nav-templates',
+        group: 'Navigate',
+        label: 'Jump to Templates',
+        detail: 'Browse reconnaissance pipeline blueprints',
+        run: () => setView('templates'),
+      },
+      {
         id: 'nav-settings',
         group: 'Navigate',
         label: 'Jump to Workspace Settings',
-        detail: 'Transport mode, rate limits, connector lines, and audit log',
+        detail: 'Recovery key, rate limits, connector lines, and audit log',
         run: () => setView('settings'),
       },
     );
 
-    for (const p of ALL_NODE_PLUGINS) {
-      list.push({
-        id: `add-${p.type}`,
-        group: `Add ${p.category} node`,
-        label: `Add ${p.label}`,
-        detail: p.description,
-        run: () => {
-          setView('workflow');
-          addNode(p.type);
-        },
-      });
+    if (workflow) {
+      for (const p of ALL_NODE_PLUGINS) {
+        list.push({
+          id: `add-${p.type}`,
+          group: `Add ${p.category} node`,
+          label: `Add ${p.label}`,
+          detail: p.description,
+          run: () => {
+            setView('workflow');
+            addNode(p.type);
+          },
+        });
+      }
     }
 
     for (const s of servers) {
@@ -137,25 +154,33 @@ export function CommandPalette() {
       list.push({
         id: `tpl-${t.id}`,
         group: 'Templates',
-        label: `Load template: ${t.name}`,
+        label: `Create from template: ${t.name}`,
         detail: t.description,
-        run: () => loadTemplate(t.id),
+        run: () => {
+          void createWorkflow({
+            name: t.name,
+            description: t.description,
+            templateId: t.id,
+          }).then((wf) => openWorkflow(wf.id, 'graph'));
+        },
       });
     }
 
     return list;
   }, [
+    view,
+    workflow,
     workflowSummaries,
     servers,
     templates,
     openWorkflow,
+    createWorkflow,
     setNewWorkflowModalOpen,
     runWorkflow,
     autoLayout,
     setView,
     addNode,
     setSelectedServerId,
-    loadTemplate,
   ]);
 
   const filtered = useMemo(() => {

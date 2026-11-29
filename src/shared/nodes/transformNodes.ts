@@ -5,6 +5,7 @@ import {
   SortLimitConfigSchema,
   HttpxConfigSchema,
 } from '../schemas';
+import { HttpxEnvelopeSchema } from '../envelope';
 import { buildSafeCommand } from '../safeCommand';
 import { extractHostFromValue, extractRootDomain } from '../scope';
 import type { FindingSeverity, ReconItem, ReconNodePlugin } from '../types';
@@ -28,38 +29,39 @@ export const JS_SNIPPETS: Array<{ id: string; label: string; description: string
   {
     id: 'extract-params',
     label: 'Extract parameters from URLs',
-    description: 'Keep URLs containing query parameters and tag parameter names.',
-    code: `// items: ReconItem[] — return ReconItem[]
+    description: 'Keep URLs containing query parameters and attach parameter names in meta.',
+    code: `// Input items follow { type, value, source, firstSeen, meta }
+// Must return an array of valid item envelopes.
 return items
   .filter(item => item.value.includes("?"))
-  .map(item => {
-    const query = item.value.split("?")[1] || "";
-    const params = query.split("&").map(p => p.split("=")[0]).filter(Boolean);
-    return {
-      ...item,
-      metadata: { ...(item.metadata || {}), params, tags: ["has-params"] }
-    };
-  });`,
+  .map(item => ({
+    ...item,
+    meta: {
+      ...(item.meta || {}),
+      params: helpers.extractParams(item.value),
+      tags: ["has-params"],
+    },
+  }));`,
   },
   {
     id: 'group-root-domain',
     label: 'Group by root domain',
-    description: 'Attach rootDomain counts and sort assets by root domain.',
+    description: 'Attach root-domain asset counts in meta and sort by root domain.',
     code: `// Group and tag assets by root domain
-const counts = {};
-for (const item of items) {
-  const root = item.rootDomain || "unknown";
-  counts[root] = (counts[root] || 0) + 1;
-}
+const grouped = helpers.groupBy(items, item => helpers.getRootDomain(item.value));
 return items
-  .map(item => ({
-    ...item,
-    metadata: {
-      ...(item.metadata || {}),
-      rootAssetCount: counts[item.rootDomain || "unknown"] || 1
-    }
-  }))
-  .sort((a, b) => (a.rootDomain || "").localeCompare(b.rootDomain || ""));`,
+  .map(item => {
+    const root = helpers.getRootDomain(item.value);
+    return {
+      ...item,
+      meta: {
+        ...(item.meta || {}),
+        rootDomain: root,
+        rootAssetCount: (grouped[root] || []).length,
+      },
+    };
+  })
+  .sort((a, b) => String(a.meta.rootDomain).localeCompare(String(b.meta.rootDomain)));`,
   },
   {
     id: 'interesting-paths',
@@ -71,7 +73,7 @@ return items
   .filter(item => interesting.test(item.value))
   .map(item => ({
     ...item,
-    metadata: { ...(item.metadata || {}), tags: ["interesting-path"] }
+    meta: { ...(item.meta || {}), tags: ["interesting-path"] },
   }));`,
   },
   {
@@ -83,7 +85,7 @@ return items
   .filter(item => /\\.m?js(\\?|$)/i.test(item.value))
   .map(item => ({
     ...item,
-    metadata: { ...(item.metadata || {}), isJs: true, tags: ["js-asset"] }
+    meta: { ...(item.meta || {}), isJs: true, tags: ["js-asset"] },
   }));`,
   },
 ];
@@ -95,7 +97,7 @@ function evaluateCondition(item: ReconItem, field: string, operator: string, pat
       raw = item.value;
       break;
     case 'kind':
-      raw = item.kind;
+      raw = item.type ?? item.kind;
       break;
     case 'source':
       raw = item.sources.join(',');
@@ -104,13 +106,13 @@ function evaluateCondition(item: ReconItem, field: string, operator: string, pat
       raw = item.rootDomain ?? '';
       break;
     case 'severity':
-      raw = item.metadata?.severity ?? 'info';
+      raw = (item.meta?.severity as string | undefined) ?? item.metadata?.severity ?? 'info';
       break;
     case 'statusCode':
-      raw = item.metadata?.statusCode ?? 0;
+      raw = (item.meta?.statusCode as number | undefined) ?? item.metadata?.statusCode ?? 0;
       break;
     case 'title':
-      raw = item.metadata?.title ?? '';
+      raw = (item.meta?.title as string | undefined) ?? item.metadata?.title ?? '';
       break;
     default:
       raw = item.value;
@@ -138,16 +140,16 @@ function evaluateCondition(item: ReconItem, field: string, operator: string, pat
       }
     case 'gte': {
       if (field === 'severity') {
-        const a = SEVERITY_RANK[(strVal.toLowerCase() as FindingSeverity)] ?? 0;
-        const b = SEVERITY_RANK[(pattern.toLowerCase() as FindingSeverity)] ?? 0;
+        const a = SEVERITY_RANK[strVal.toLowerCase() as FindingSeverity] ?? 0;
+        const b = SEVERITY_RANK[pattern.toLowerCase() as FindingSeverity] ?? 0;
         return a >= b;
       }
       return Number(raw) >= Number(pattern);
     }
     case 'lte': {
       if (field === 'severity') {
-        const a = SEVERITY_RANK[(strVal.toLowerCase() as FindingSeverity)] ?? 0;
-        const b = SEVERITY_RANK[(pattern.toLowerCase() as FindingSeverity)] ?? 0;
+        const a = SEVERITY_RANK[strVal.toLowerCase() as FindingSeverity] ?? 0;
+        const b = SEVERITY_RANK[pattern.toLowerCase() as FindingSeverity] ?? 0;
         return a <= b;
       }
       return Number(raw) <= Number(pattern);
@@ -190,6 +192,7 @@ export function applyMergeAndDedupe(items: ReconItem[], cfg: MergeCfg): ReconIte
       map.set(dedupeKey, {
         ...existing,
         sources: mergedSources,
+        meta: { ...existing.meta, ...item.meta },
         metadata: { ...existing.metadata, ...item.metadata },
       });
     }
@@ -225,11 +228,21 @@ export const javascriptNode: ReconNodePlugin<JsCfg> = {
   category: 'Transform',
   label: 'JavaScript',
   description: 'Sandboxed code transform (no network, no filesystem, 5s timeout).',
+  docs: {
+    man: 'internal://javascript',
+    isExternal: false,
+    help: 'Executes custom JavaScript inside an isolated sandbox (Web Worker in browser tests, Node VM on workflow runs) with no network or filesystem access and a 5-second CPU limit. Available globals: items, $input, $node["NodeName"].items, $env, helpers, and console. Must return a JSON-serialisable array of valid item envelopes ({ type, value, source, firstSeen, meta }).',
+    example: 'return items.filter(i => i.type === "url" && i.value.includes("?"));',
+  },
   requiresServer: false,
   configSchema: JavaScriptConfigSchema,
   defaultConfig: {
     code: JS_SNIPPETS[0]!.code,
     timeoutMs: 5000,
+    validationState: 'not_run',
+    validatedCodeHash: '',
+    lastValidationErrors: [],
+    lastValidationSummary: '',
   },
   fields: [
     { key: 'code', label: 'Transform script', type: 'code' },
@@ -248,6 +261,12 @@ export const filterNode: ReconNodePlugin<FilterCfg> = {
   category: 'Transform',
   label: 'Filter',
   description: 'Keep or drop items using AND/OR field conditions and regex rules.',
+  docs: {
+    man: 'internal://filter',
+    isExternal: false,
+    help: 'Evaluates one or two field conditions combined with AND/OR logic to either keep or drop matching items. Supports contains, regex, equals, and numeric/severity comparisons (gte/lte) across value, kind, source, severity, statusCode, title, and rootDomain.',
+    example: 'action: keep · field: value · operator: not_regex · pattern: "\\.(png|jpg|css|svg)$"',
+  },
   requiresServer: false,
   configSchema: FilterConfigSchema,
   defaultConfig: {
@@ -282,6 +301,12 @@ export const mergeNode: ReconNodePlugin<MergeCfg> = {
   category: 'Transform',
   label: 'Dedupe / Merge',
   description: 'Merge multiple upstream branches, deduplicate by key, and track tool provenance.',
+  docs: {
+    man: 'internal://merge',
+    isExternal: false,
+    help: 'Combines items from multiple parallel upstream branches (e.g. subfinder + amass + dnsrecon), removes duplicates by key, value, or rootDomain, and merges metadata and contributing tool sources.',
+    example: 'dedupeBy: "key" · trackSources: true',
+  },
   requiresServer: false,
   configSchema: MergeConfigSchema,
   defaultConfig: {
@@ -304,6 +329,12 @@ export const sortLimitNode: ReconNodePlugin<SortLimitCfg> = {
   category: 'Transform',
   label: 'Sort / Limit',
   description: 'Sort items, cap volume, or split into manageable execution batches.',
+  docs: {
+    man: 'internal://sort_limit',
+    isExternal: false,
+    help: 'Deterministically orders items by value, kind, severity, firstSeen, or source count and optionally caps the total volume passed to downstream scanners.',
+    example: 'sortBy: "severity" · direction: "desc" · limit: 500',
+  },
   requiresServer: false,
   configSchema: SortLimitConfigSchema,
   defaultConfig: {
@@ -330,6 +361,10 @@ export const httpxNode: ReconNodePlugin<HttpxCfg> = {
   category: 'Transform',
   label: 'Resolve alive',
   description: 'Probe hosts via httpx to keep live HTTP services with status code, title, and tech stack.',
+  docs: {
+    man: 'https://docs.projectdiscovery.io/opensource/httpx/overview',
+    isExternal: true,
+  },
   requiresServer: true,
   tool: {
     binary: 'httpx',
@@ -411,7 +446,7 @@ export const httpxNode: ReconNodePlugin<HttpxCfg> = {
       timeoutSec: cfg.timeoutSec,
     });
   },
-  async *parseOutput(stdout, sourceNode) {
+  async *parseOutput(stdout, sourceNode, options) {
     const seen = new Set<string>();
     for await (const rawLine of stdout) {
       const line = rawLine.trim();
@@ -419,42 +454,105 @@ export const httpxNode: ReconNodePlugin<HttpxCfg> = {
       if (line.startsWith('{')) {
         try {
           const obj = JSON.parse(line) as Record<string, unknown>;
-          const url = String(obj.url ?? obj.input ?? '');
-          if (!url) continue;
+          const url = String(obj.url ?? obj.input ?? '').trim();
+          if (!url) {
+            options?.onMalformedLine?.(line, 'Missing url in httpx JSON');
+            continue;
+          }
           const key = `host:${url.toLowerCase()}`;
           if (seen.has(key)) continue;
           seen.add(key);
+
+          const statusCode =
+            typeof obj.status_code === 'number'
+              ? obj.status_code
+              : typeof obj.statusCode === 'number'
+                ? obj.statusCode
+                : undefined;
+          const title = typeof obj.title === 'string' ? obj.title : undefined;
+          const tech = Array.isArray(obj.tech) ? obj.tech.map(String) : [];
+          const ip =
+            typeof obj.host === 'string'
+              ? obj.host
+              : Array.isArray(obj.a) && typeof obj.a[0] === 'string'
+                ? obj.a[0]
+                : undefined;
+          const contentLength =
+            typeof obj.content_length === 'number'
+              ? obj.content_length
+              : typeof obj.contentLength === 'number'
+                ? obj.contentLength
+                : undefined;
+          const tls =
+            obj.tls && typeof obj.tls === 'object' && !Array.isArray(obj.tls)
+              ? (obj.tls as Record<string, unknown>)
+              : undefined;
+
+          const env = HttpxEnvelopeSchema.safeParse({
+            type: 'host',
+            value: url,
+            source: sourceNode,
+            firstSeen: new Date().toISOString(),
+            meta: {
+              ...(statusCode !== undefined ? { statusCode } : {}),
+              ...(title !== undefined ? { title } : {}),
+              tech,
+              ...(ip ? { ip } : {}),
+              ...(contentLength !== undefined ? { contentLength } : {}),
+              ...(tls ? { tls } : {}),
+            },
+          });
+          if (!env.success) {
+            options?.onMalformedLine?.(line, env.error.issues[0]?.message);
+            continue;
+          }
+
           yield {
             key,
             kind: 'host',
-            value: url,
+            type: 'host',
+            value: env.data.value,
             rootDomain: extractRootDomain(url),
-            source: sourceNode,
+            source: env.data.source,
             sources: [sourceNode],
-            firstSeen: new Date().toISOString(),
+            firstSeen: env.data.firstSeen,
+            meta: env.data.meta,
             metadata: {
-              statusCode: typeof obj.status_code === 'number' ? obj.status_code : undefined,
-              title: typeof obj.title === 'string' ? obj.title : undefined,
-              tech: Array.isArray(obj.tech) ? obj.tech.map(String) : undefined,
-              ip: typeof obj.host === 'string' ? obj.host : undefined,
+              statusCode,
+              title,
+              tech: tech.length > 0 ? tech : undefined,
+              ip,
             },
           };
         } catch {
-          continue;
+          options?.onMalformedLine?.(line, 'Malformed JSON line from httpx');
         }
       } else if (line.startsWith('http://') || line.startsWith('https://')) {
         const key = `host:${line.toLowerCase()}`;
         if (seen.has(key)) continue;
         seen.add(key);
-        yield {
-          key,
-          kind: 'host',
+        const env = HttpxEnvelopeSchema.safeParse({
+          type: 'host',
           value: line,
-          rootDomain: extractRootDomain(line),
           source: sourceNode,
-          sources: [sourceNode],
           firstSeen: new Date().toISOString(),
-        };
+          meta: { tech: [] },
+        });
+        if (env.success) {
+          yield {
+            key,
+            kind: 'host',
+            type: 'host',
+            value: env.data.value,
+            rootDomain: extractRootDomain(line),
+            source: env.data.source,
+            sources: [sourceNode],
+            firstSeen: env.data.firstSeen,
+            meta: env.data.meta,
+          };
+        }
+      } else {
+        options?.onMalformedLine?.(line, 'Unrecognized non-JSON line from httpx');
       }
     }
   },

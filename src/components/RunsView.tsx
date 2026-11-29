@@ -4,8 +4,10 @@ import { useReconStore } from '../store/useReconStore';
 
 export function RunsView() {
   const runs = useReconStore((s) => s.runs);
+  const workflow = useReconStore((s) => s.workflow);
   const selectRun = useReconStore((s) => s.selectRun);
   const runWorkflow = useReconStore((s) => s.runWorkflow);
+  const runWorkflowById = useReconStore((s) => s.runWorkflowById);
 
   const [expandedRunId, setExpandedRunId] = useState<string | null>(runs[0]?.id ?? null);
 
@@ -19,21 +21,23 @@ export function RunsView() {
               Every run captures a full graph snapshot, redacted SafeCommands, parsed items, scope drops, and diffs against prior baselines.
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => void runWorkflow({ mode: 'all' })}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] text-[12.5px] font-medium whitespace-nowrap"
-          >
-            <Play className="w-3.5 h-3.5 fill-current" aria-hidden="true" />
-            New run
-          </button>
+          {workflow && (
+            <button
+              type="button"
+              onClick={() => void runWorkflow({ mode: 'all' })}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] text-[12.5px] font-medium whitespace-nowrap"
+            >
+              <Play className="w-3.5 h-3.5 fill-current" aria-hidden="true" />
+              Run {workflow.name}
+            </button>
+          )}
         </div>
 
         {runs.length === 0 ? (
           <div className="rounded-lg border border-[var(--rf-line)] bg-[var(--rf-panel)] p-8 text-center">
             <h2 className="text-[14.5px] font-semibold text-[var(--rf-fg)]">No workflow runs recorded yet</h2>
             <p className="mt-1 text-[13px] text-[var(--rf-mut)]">
-              Run your active workflow from the editor to see live outputs, asset tables, and diff history here.
+              Create or open a workflow, bind its tool nodes to a server, and run it to see live outputs, asset tables, and diff history here.
             </p>
           </div>
         ) : (
@@ -100,7 +104,7 @@ export function RunsView() {
                       </button>
                       <button
                         type="button"
-                        onClick={() => void runWorkflow({ mode: 'all' })}
+                        onClick={() => void runWorkflowById(run.workflowId)}
                         className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-[var(--rf-line)] bg-[var(--rf-bg)] text-[12px] text-[var(--rf-fg)] hover:border-[var(--rf-accent)]"
                       >
                         <Play className="w-3 h-3" aria-hidden="true" />

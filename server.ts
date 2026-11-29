@@ -4,15 +4,18 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { createServer as createViteServer } from 'vite';
 import { z } from 'zod';
+import crypto from 'node:crypto';
 import {
   AuthLoginSchema,
   AuthRegisterSchema,
   CreateServerSchema,
   CreateWorkflowSchema,
   ReplaceServerSecretSchema,
+  UpdateServerSchema,
   WorkflowGraphSchema,
   WorkflowSettingsSchema,
 } from './src/shared/schemas';
+import { parseAndPreviewWorkflowImport } from './src/shared/envelope';
 import { CORE_TOOL_BINARIES, TOOL_SPECS } from './src/shared/nodes';
 import { buildTemplates } from './src/shared/templates';
 import { validateScheduleExpression } from './src/shared/cron';
@@ -25,7 +28,7 @@ import {
   verifyPassword,
   type AuthenticatedRequest,
 } from './src/server/auth';
-import { db } from './src/server/db';
+import { db, isMockTransportAllowed, RevisionConflictError, type StoredServerSecrets } from './src/server/db';
 import {
   buildWorkflowSummary,
   buildWorkspaceSnapshot,
@@ -69,14 +72,85 @@ async function bootstrap() {
     next();
   });
 
-  app.use(express.json({ limit: '2mb' }));
+  // Optional CORS allowlist for split frontend/backend deployments (e.g. Vercel frontend + VPS/Fly/Railway backend)
+  const allowedOrigins = (process.env.ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((o) => o.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+  if (allowedOrigins.length > 0) {
+    app.use((req, res, next) => {
+      const origin = typeof req.headers.origin === 'string' ? req.headers.origin.replace(/\/+$/, '') : '';
+      if (origin && (allowedOrigins.includes('*') || allowedOrigins.includes(origin))) {
+        res.setHeader('Access-Control-Allow-Origin', origin);
+        res.setHeader('Vary', 'Origin');
+        res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
+        res.setHeader(
+          'Access-Control-Allow-Headers',
+          'Content-Type,Authorization,X-Requested-With,X-ReconFlow-Workspace',
+        );
+        res.setHeader('Access-Control-Max-Age', '86400');
+      }
+      if (req.method === 'OPTIONS') {
+        res.status(204).end();
+        return;
+      }
+      next();
+    });
+  }
+
+  app.use(express.json({ limit: '1mb' }));
 
   const apiLimiter = createRateLimiter(360, 60_000);
   const authLimiter = createRateLimiter(30, 60_000);
 
+  const EphemeralSecretSchema = z.object({
+    secret: z.string().max(65536).default(''),
+    passphrase: z.string().max(4096).default(''),
+    providerConfigYaml: z.string().max(65536).default(''),
+  });
+  const EphemeralSecretMapSchema = z.record(z.string(), EphemeralSecretSchema);
+
   // ---- Health ----
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, service: 'reconflow', time: new Date().toISOString() });
+  });
+
+  // ---- Anonymous Workspace Creation (no sign-in / no sign-up) ----
+  app.post('/api/workspaces/anonymous', authLimiter, csrfProtection, (req, res) => {
+    const parsed = z
+      .object({
+        workspaceId: z.string().regex(/^ws-[a-zA-Z0-9_-]{8,64}$/, 'Invalid workspace ID format'),
+        authVerifier: z.string().min(32).max(256),
+        name: z.string().min(1).max(80).optional(),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid workspace creation payload' });
+      return;
+    }
+
+    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+    const createdLast24h = db.countWorkspaceCreationsByIpLast24h(clientIp);
+    if (createdLast24h >= 20) {
+      res.status(429).json({
+        error: 'Workspace creation limit reached (20 anonymous workspaces per IP per 24 hours). Open an existing workspace with its recovery link.',
+      });
+      return;
+    }
+
+    if (db.workspaceExists(parsed.data.workspaceId)) {
+      res.status(409).json({ error: 'Workspace ID already exists.' });
+      return;
+    }
+
+    const recoveryKeyHash = hashPassword(parsed.data.authVerifier);
+    const workspace = db.createAnonymousWorkspace({
+      workspaceId: parsed.data.workspaceId,
+      name: parsed.data.name,
+      recoveryKeyHash,
+      ip: clientIp,
+    });
+    res.status(201).json({ workspace });
   });
 
   // ---- Auth routes (email + password, Bearer token in memory) ----
@@ -166,9 +240,7 @@ async function bootstrap() {
     const settings = db.getSettings(ws);
     const auditLogs = db.listAuditLogs(ws, 100);
     const workspaceSnapshot = buildWorkspaceSnapshot(ws);
-    const primarySrv = servers[0]?.id ?? 'srv-recon-01';
-    const secondarySrv = servers[1]?.id ?? primarySrv;
-    const templates = buildTemplates(primarySrv, secondarySrv);
+    const templates = buildTemplates(null, null);
     res.json({
       user: req.user,
       workspace: workspaceSnapshot.workspace,
@@ -179,6 +251,7 @@ async function bootstrap() {
       settings,
       auditLogs,
       templates,
+      allowMockTransport: isMockTransportAllowed(),
     });
   });
 
@@ -196,6 +269,40 @@ async function bootstrap() {
     }
     const workspace = db.updateWorkspaceName(req.user!.workspaceId, parsed.data.name);
     res.json({ workspace });
+  });
+
+  app.post('/api/workspace/rotate-recovery-key', authLimiter, (req: AuthenticatedRequest, res) => {
+    const parsed = z
+      .object({
+        newAuthVerifier: z.string().min(32).max(256),
+        reEncryptedServers: z
+          .array(
+            z.object({
+              id: z.string().min(1),
+              clientEncryptedSecrets: z.string().min(16),
+            }),
+          )
+          .default([]),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid recovery key rotation payload' });
+      return;
+    }
+    const newHash = hashPassword(parsed.data.newAuthVerifier);
+    db.rotateWorkspaceRecoveryKey(req.user!.workspaceId, newHash, parsed.data.reEncryptedServers);
+    db.appendAuditLog({
+      workspaceId: req.user!.workspaceId,
+      userId: req.user!.id,
+      userEmail: req.user!.email,
+      runId: null,
+      nodeId: null,
+      serverId: null,
+      serverName: null,
+      action: 'workspace.recovery_key.rotate',
+      commandRedacted: `rotated recovery key and re-encrypted ${parsed.data.reEncryptedServers.length} server secret envelope(s)`,
+    });
+    res.json({ ok: true, servers: db.listServers(req.user!.workspaceId) });
   });
 
   app.get('/api/workspace/activities', (req: AuthenticatedRequest, res) => {
@@ -268,15 +375,97 @@ async function bootstrap() {
     });
   });
 
+  app.post('/api/workflows/import', (req: AuthenticatedRequest, res) => {
+    const rawStr = typeof req.body?.rawJson === 'string' ? req.body.rawJson : JSON.stringify(req.body ?? {});
+    const parsed = parseAndPreviewWorkflowImport(rawStr);
+    if (!parsed.valid || !parsed.sanitized || !parsed.preview) {
+      res.status(400).json({ error: parsed.error || 'Invalid workflow JSON' });
+      return;
+    }
+    const newId = `wf-${crypto.randomUUID().slice(0, 8)}`;
+    const now = new Date().toISOString();
+    const toCreate = {
+      ...parsed.sanitized,
+      id: newId,
+      workspaceId: req.user!.workspaceId,
+      createdAt: now,
+      updatedAt: now,
+      archivedAt: null,
+    };
+    const saved = db.saveWorkflow(req.user!.workspaceId, toCreate, {
+      recordVersion: true,
+      trigger: 'import',
+      versionLabel: 'Imported from JSON',
+    });
+    recordWorkspaceActivity({
+      workspaceId: req.user!.workspaceId,
+      workflowId: saved.id,
+      workflowName: saved.name,
+      runId: null,
+      type: 'workflow_created',
+      message: `Imported workflow "${saved.name}" (${saved.nodes.length} nodes)`,
+    });
+    emitWorkspaceWorkflowUpdate(req.user!.workspaceId, saved.id);
+    res.status(201).json({
+      workflow: saved,
+      summary: buildWorkflowSummary(req.user!.workspaceId, saved),
+      unknownNodeTypes: parsed.preview.unknownNodeTypes,
+    });
+  });
+
   app.put('/api/workflows/:id', (req: AuthenticatedRequest, res) => {
-    const parsed = WorkflowGraphSchema.safeParse({ ...req.body, id: req.params.id });
+    const { expectedRevision, recordVersion, versionLabel, ...graphBody } = (req.body ?? {}) as Record<string, unknown>;
+    const parsed = WorkflowGraphSchema.safeParse({ ...graphBody, id: req.params.id });
     if (!parsed.success) {
       res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid workflow graph' });
       return;
     }
-    const saved = db.saveWorkflow(req.user!.workspaceId, parsed.data);
-    emitWorkspaceWorkflowUpdate(req.user!.workspaceId, saved.id);
-    res.json({ workflow: saved, summary: buildWorkflowSummary(req.user!.workspaceId, saved) });
+    try {
+      const saved = db.saveWorkflow(req.user!.workspaceId, parsed.data, {
+        expectedRevision: typeof expectedRevision === 'number' ? expectedRevision : undefined,
+        recordVersion: recordVersion !== false,
+        trigger: 'autosave',
+        versionLabel: typeof versionLabel === 'string' && versionLabel.trim() ? versionLabel.trim() : 'Autosave',
+      });
+      emitWorkspaceWorkflowUpdate(req.user!.workspaceId, saved.id);
+      res.json({ workflow: saved, summary: buildWorkflowSummary(req.user!.workspaceId, saved) });
+    } catch (err) {
+      if (err instanceof RevisionConflictError) {
+        res.status(409).json({
+          error: err.message,
+          latestWorkflow: err.latestWorkflow,
+          previousVersionId: err.previousVersionId,
+        });
+        return;
+      }
+      throw err;
+    }
+  });
+
+  app.get('/api/workflows/:id/versions', (req: AuthenticatedRequest, res) => {
+    const wf = db.getWorkflow(req.user!.workspaceId, String(req.params.id));
+    if (!wf) {
+      res.status(404).json({ error: 'Workflow not found' });
+      return;
+    }
+    res.json({ versions: db.listWorkflowVersions(req.user!.workspaceId, wf.id, 20) });
+  });
+
+  app.post('/api/workflows/:id/versions/:versionId/restore', (req: AuthenticatedRequest, res) => {
+    const restored = db.restoreWorkflowVersion(
+      req.user!.workspaceId,
+      String(req.params.id),
+      String(req.params.versionId),
+    );
+    if (!restored) {
+      res.status(404).json({ error: 'Workflow version not found' });
+      return;
+    }
+    emitWorkspaceWorkflowUpdate(req.user!.workspaceId, restored.id);
+    res.json({
+      workflow: restored,
+      summary: buildWorkflowSummary(req.user!.workspaceId, restored),
+    });
   });
 
   app.put('/api/workflows/:id/settings', (req: AuthenticatedRequest, res) => {
@@ -352,6 +541,10 @@ async function bootstrap() {
       res.status(404).json({ error: 'Workflow not found' });
       return;
     }
+    const ephParsed = EphemeralSecretMapSchema.safeParse(req.body?.ephemeralServerSecrets);
+    const ephemeralServerSecrets: Record<string, StoredServerSecrets> | undefined = ephParsed.success
+      ? ephParsed.data
+      : undefined;
     try {
       const run = await startWorkflowRun({
         workspaceId: req.user!.workspaceId,
@@ -359,6 +552,7 @@ async function bootstrap() {
         userEmail: req.user!.email,
         graph: wf,
         trigger: 'manual',
+        ephemeralServerSecrets,
       });
       res.status(202).json({ run, summary: buildWorkflowSummary(req.user!.workspaceId, wf) });
     } catch (err) {
@@ -392,6 +586,31 @@ async function bootstrap() {
     res.status(201).json({ server });
   });
 
+  app.put('/api/servers/:id', (req: AuthenticatedRequest, res) => {
+    const parsed = UpdateServerSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid server update payload' });
+      return;
+    }
+    const server = db.updateServer(req.user!.workspaceId, String(req.params.id), parsed.data);
+    if (!server) {
+      res.status(404).json({ error: 'Server not found' });
+      return;
+    }
+    db.appendAuditLog({
+      workspaceId: req.user!.workspaceId,
+      userId: req.user!.id,
+      userEmail: req.user!.email,
+      runId: null,
+      nodeId: null,
+      serverId: server.id,
+      serverName: server.name,
+      action: 'server.update',
+      commandRedacted: `updated ${server.username}@${server.host}:${server.port} (${server.credentialFingerprint})`,
+    });
+    res.json({ server });
+  });
+
   app.put('/api/servers/:id/secret', (req: AuthenticatedRequest, res) => {
     const parsed = ReplaceServerSecretSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -402,8 +621,13 @@ async function bootstrap() {
       req.user!.workspaceId,
       String(req.params.id),
       parsed.data.authType,
-      parsed.data.secret,
-      parsed.data.passphrase,
+      {
+        clientEncryptedSecrets: parsed.data.clientEncryptedSecrets,
+        credentialFingerprint: parsed.data.credentialFingerprint,
+        hasProviderConfig: parsed.data.hasProviderConfig,
+        secret: parsed.data.secret,
+        passphrase: parsed.data.passphrase,
+      },
     );
     if (!server) {
       res.status(404).json({ error: 'Server not found' });
@@ -455,9 +679,10 @@ async function bootstrap() {
     const bodySchema = z.object({
       acceptNewHostKey: z.boolean().optional().default(true),
       fromStepIndex: z.number().int().min(0).max(7).optional().default(0),
+      ephemeralSecrets: EphemeralSecretSchema.optional(),
     });
     const parsed = bodySchema.safeParse(req.body ?? {});
-    const opts = parsed.success ? parsed.data : { acceptNewHostKey: true, fromStepIndex: 0 };
+    const opts = parsed.success ? parsed.data : { acceptNewHostKey: true, fromStepIndex: 0, ephemeralSecrets: undefined };
     const settings = db.getSettings(req.user!.workspaceId);
     const transport = createTransport(settings.transportMode);
 
@@ -469,6 +694,7 @@ async function bootstrap() {
       transport,
       acceptNewHostKey: opts.acceptNewHostKey,
       fromStepIndex: opts.fromStepIndex,
+      ephemeralSecrets: opts.ephemeralSecrets,
     });
 
     res.status(202).json({ ok: true, serverId });
@@ -497,12 +723,14 @@ async function bootstrap() {
   });
 
   app.post('/api/servers/:id/check-tools', async (req: AuthenticatedRequest, res) => {
+    const ephParsed = EphemeralSecretSchema.safeParse(req.body?.ephemeralSecrets);
     try {
       const settings = db.getSettings(req.user!.workspaceId);
       const server = await checkAllServerTools({
         workspaceId: req.user!.workspaceId,
         serverId: String(req.params.id),
         transport: createTransport(settings.transportMode),
+        ephemeralSecrets: ephParsed.success ? ephParsed.data : undefined,
       });
       res.json({ server });
     } catch (err) {
@@ -511,15 +739,20 @@ async function bootstrap() {
   });
 
   app.post('/api/servers/:id/update-tool', async (req: AuthenticatedRequest, res) => {
-    const parsed = z.object({ binary: z.string().min(1) }).safeParse(req.body);
+    const parsed = z
+      .object({
+        binary: z.string().min(1),
+        ephemeralSecrets: EphemeralSecretSchema.optional(),
+      })
+      .safeParse(req.body);
     if (!parsed.success || !TOOL_SPECS[parsed.data.binary]) {
       res.status(400).json({ error: `Unknown tool binary. Supported: ${CORE_TOOL_BINARIES.join(', ')}` });
       return;
     }
     const server = db.getServer(req.user!.workspaceId, String(req.params.id));
-    const secrets = db.getServerDecryptedSecrets(req.user!.workspaceId, String(req.params.id));
+    const secrets = parsed.data.ephemeralSecrets ?? db.getServerDecryptedSecrets(req.user!.workspaceId, String(req.params.id));
     if (!server || !secrets) {
-      res.status(404).json({ error: 'Server not found' });
+      res.status(404).json({ error: 'Server or credentials not available' });
       return;
     }
     const settings = db.getSettings(req.user!.workspaceId);
@@ -538,6 +771,45 @@ async function bootstrap() {
       res.json({ server: updated, tool: info, logs });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Tool update failed', logs });
+    }
+  });
+
+  app.post('/api/servers/:id/tool-help', async (req: AuthenticatedRequest, res) => {
+    const parsed = z
+      .object({
+        binary: z.string().min(1),
+        ephemeralSecrets: EphemeralSecretSchema.optional(),
+      })
+      .safeParse(req.body);
+    if (!parsed.success || !TOOL_SPECS[parsed.data.binary]) {
+      res.status(400).json({ error: `Unknown tool binary. Supported: ${CORE_TOOL_BINARIES.join(', ')}` });
+      return;
+    }
+    const server = db.getServer(req.user!.workspaceId, String(req.params.id));
+    const secrets = parsed.data.ephemeralSecrets ?? db.getServerDecryptedSecrets(req.user!.workspaceId, String(req.params.id));
+    if (!server || !secrets) {
+      res.status(404).json({ error: 'Server or credentials not available. Bind a server with valid credentials first.' });
+      return;
+    }
+    const settings = db.getSettings(req.user!.workspaceId);
+    const transport = createTransport(settings.transportMode);
+    const spec = TOOL_SPECS[parsed.data.binary]!;
+    try {
+      const stdoutLines: string[] = [];
+      const stderrLines: string[] = [];
+      const result = await transport.runCommand(
+        server,
+        secrets,
+        { binary: spec.binary, args: ['--help'], timeoutSec: 20, maxOutputBytes: 256 * 1024 },
+        {
+          onStdout: (line) => stdoutLines.push(line),
+          onStderr: (line) => stderrLines.push(line),
+        },
+      );
+      const output = [...stdoutLines, ...stderrLines].filter(Boolean).join('\n').trim();
+      res.json({ binary: spec.binary, exitCode: result.exitCode, output: output || '(no output returned)' });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to fetch --help output over SSH' });
     }
   });
 
@@ -574,6 +846,7 @@ async function bootstrap() {
       targetNodeId: z.string().optional(),
       pinnedInput: z.array(ReconItemPayloadSchema).optional(),
       trigger: z.enum(['manual', 'schedule', 'api']).optional().default('manual'),
+      ephemeralServerSecrets: EphemeralSecretMapSchema.optional(),
     });
     const parsed = bodySchema.safeParse(req.body);
     if (!parsed.success) {
@@ -581,7 +854,7 @@ async function bootstrap() {
       return;
     }
     try {
-      db.saveWorkflow(req.user!.workspaceId, parsed.data.graph);
+      db.saveWorkflow(req.user!.workspaceId, parsed.data.graph, { recordVersion: false });
       const run = await startWorkflowRun({
         workspaceId: req.user!.workspaceId,
         userId: req.user!.id,
@@ -591,6 +864,7 @@ async function bootstrap() {
         targetNodeId: parsed.data.targetNodeId,
         pinnedInput: parsed.data.pinnedInput,
         trigger: parsed.data.trigger,
+        ephemeralServerSecrets: parsed.data.ephemeralServerSecrets,
       });
       res.status(202).json({ run });
     } catch (err) {
@@ -599,12 +873,14 @@ async function bootstrap() {
   });
 
   app.post('/api/runs/:id/retry', async (req: AuthenticatedRequest, res) => {
+    const ephParsed = EphemeralSecretMapSchema.safeParse(req.body?.ephemeralServerSecrets);
     try {
       const run = await retryFromFailedNode({
         workspaceId: req.user!.workspaceId,
         runId: String(req.params.id),
         userId: req.user!.id,
         userEmail: req.user!.email,
+        ephemeralServerSecrets: ephParsed.success ? ephParsed.data : undefined,
       });
       res.status(202).json({ run });
     } catch (err) {
@@ -698,6 +974,12 @@ async function bootstrap() {
       .safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid settings' });
+      return;
+    }
+    if (parsed.data.transportMode === 'mock' && !isMockTransportAllowed()) {
+      res.status(403).json({
+        error: 'Mock transport is disabled in production. Set RECONFLOW_ALLOW_MOCK=true for automated tests.',
+      });
       return;
     }
     const updated = db.updateSettings(req.user!.workspaceId, parsed.data);

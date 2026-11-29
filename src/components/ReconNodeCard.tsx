@@ -1,5 +1,7 @@
 import { memo } from 'react';
 import { Handle, Position, type NodeProps } from '@xyflow/react';
+import { AlertTriangle } from 'lucide-react';
+import { isJsNodeValidated } from '../shared/dag';
 import { getNodePlugin } from '../shared/nodes';
 import type { WorkflowNodeData } from '../shared/types';
 import { useReconStore } from '../store/useReconStore';
@@ -23,6 +25,12 @@ function ReconNodeCardInner({ id, data, selected }: NodeProps) {
       summary = plugin.description;
     }
   }
+
+  const isJsNode = nodeData.type === 'javascript';
+  const jsValidation = isJsNode ? isJsNodeValidated(nodeData.config) : null;
+  const jsValid = !isJsNode || jsValidation?.status === 'valid';
+  const jsState = jsValidation ? jsValidation.status : 'valid';
+  const malformedCount = runNode?.malformedLines ?? 0;
 
   const statusDotClass =
     status === 'running' || status === 'installing'
@@ -55,7 +63,9 @@ function ReconNodeCardInner({ id, data, selected }: NodeProps) {
       className={`w-[214px] rounded-lg border bg-[var(--rf-panel)] transition-shadow select-none ${
         selected
           ? 'border-[var(--rf-accent)] ring-2 ring-[var(--rf-accent)]/30'
-          : 'border-[var(--rf-line)] hover:border-[var(--rf-mut)]'
+          : isJsNode && !jsValid
+            ? 'border-[var(--rf-bad)]/70'
+            : 'border-[var(--rf-line)] hover:border-[var(--rf-mut)]'
       }`}
     >
       {/* Input Ports */}
@@ -115,6 +125,32 @@ function ReconNodeCardInner({ id, data, selected }: NodeProps) {
         {summary}
       </div>
 
+      {/* JavaScript Validation Warning Badge */}
+      {isJsNode && !jsValid && (
+        <div className="px-2.5 pb-2">
+          <div
+            data-testid="js-node-invalid-badge"
+            className={`inline-flex items-center gap-1 max-w-full font-mono text-[10.5px] px-1.5 py-0.5 rounded border truncate ${
+              jsState === 'invalid'
+                ? 'border-[var(--rf-bad)]/70 text-[var(--rf-bad)] bg-[var(--rf-bad)]/10'
+                : 'border-[var(--rf-warn)]/70 text-[var(--rf-warn)] bg-[var(--rf-warn)]/10'
+            }`}
+          >
+            <AlertTriangle className="w-3 h-3 shrink-0" aria-hidden="true" />
+            <span>{jsState === 'invalid' ? 'invalid JSON output' : 'test required'}</span>
+          </div>
+        </div>
+      )}
+
+      {/* Malformed lines warning badge */}
+      {malformedCount > 0 && (
+        <div className="px-2.5 pb-2">
+          <div className="inline-flex items-center gap-1 font-mono text-[10.5px] px-1.5 py-0.5 rounded border border-[var(--rf-warn)]/60 text-[var(--rf-warn)] bg-[var(--rf-warn)]/10">
+            {malformedCount} malformed skipped
+          </div>
+        </div>
+      )}
+
       {/* Bound Server Row */}
       {plugin?.requiresServer && (
         <div className="px-2.5 pb-2">
@@ -125,7 +161,7 @@ function ReconNodeCardInner({ id, data, selected }: NodeProps) {
                 : 'border-[var(--rf-warn)] text-[var(--rf-warn)] bg-[var(--rf-warn)]/10'
             }`}
           >
-            {server ? server.name : 'no server bound'}
+            {server ? server.name : 'choose a server'}
           </div>
         </div>
       )}

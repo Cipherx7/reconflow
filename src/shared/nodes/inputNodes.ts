@@ -60,6 +60,12 @@ export const targetNode: ReconNodePlugin<TargetCfg> = {
   category: 'Input',
   label: 'Target',
   description: 'Root domain(s), wildcards, or list input. Validates and normalizes targets.',
+  docs: {
+    man: 'internal://target',
+    isExternal: false,
+    help: 'Entry point for every reconnaissance workflow. Accepts root domains, wildcards (*.example.com), or IPv4/IPv6 CIDR blocks separated by newlines or commas. Every emitted item is normalized, deduplicated, and checked against the workflow Scope before downstream nodes execute.',
+    example: 'example.com\n*.api.example.com\n93.184.216.0/24',
+  },
   requiresServer: false,
   configSchema: TargetConfigSchema,
   defaultConfig: {
@@ -104,11 +110,17 @@ export const scopeGuardNode: ReconNodePlugin<ScopeGuardCfg> = {
   category: 'Input',
   label: 'Scope guard',
   description: 'Drops any item outside the workflow Scope rules and logs every exclusion.',
+  docs: {
+    man: 'internal://scope_guard',
+    isExternal: false,
+    help: 'Enforces workflow in-scope and out-of-scope rules plus optional extra exclusions right inside the graph. Out-of-scope rules always take precedence over in-scope wildcards. Dropped hosts are counted and optionally logged to the run console.',
+    example: 'extraOutOfScope: "billing.example.com, *.internal.example.com"',
+  },
   requiresServer: false,
   configSchema: ScopeGuardConfigSchema,
   defaultConfig: {
     strict: true,
-    extraOutOfScope: 'admin.example.com',
+    extraOutOfScope: '',
     logDropped: true,
   },
   fields: [

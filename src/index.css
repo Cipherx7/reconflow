@@ -13,15 +13,17 @@
   --rf-ok: #1c8a4a;
   --rf-warn: #a86a00;
   --rf-bad: #c0392b;
-  --grid: #dde3e9;
-  --rf-grid: var(--grid);
+  --grid-dot: #b7c2cd;
+  --grid: var(--grid-dot);
+  --rf-grid: var(--grid-dot);
   --rf-code: #0f1820;
   --rf-code-fg: #cfe3f1;
   --rf-sans: 'IBM Plex Sans', system-ui, -apple-system, 'Segoe UI', sans-serif;
   --rf-mono: 'IBM Plex Mono', ui-monospace, Menlo, Consolas, monospace;
 }
 
-.dark {
+.dark,
+:root[data-theme="dark"] {
   --rf-bg: #0c1218;
   --rf-panel: #121b23;
   --rf-panel2: #18232d;
@@ -33,8 +35,9 @@
   --rf-ok: #4cc380;
   --rf-warn: #e0a53a;
   --rf-bad: #ef7a6d;
-  --grid: #17222c;
-  --rf-grid: var(--grid);
+  --grid-dot: #34475a;
+  --grid: var(--grid-dot);
+  --rf-grid: var(--grid-dot);
   --rf-code: #070c11;
   --rf-code-fg: #bcd3e3;
   color-scheme: dark;
@@ -59,9 +62,15 @@ html, body, #root {
 }
 
 /* React Flow theme integration */
+.canvas-bg {
+  background-color: var(--rf-bg);
+  background-image: radial-gradient(circle, var(--grid-dot) 1.25px, transparent 1.25px);
+  background-size: 20px 20px;
+}
+
 .react-flow {
   --xy-background-color: var(--rf-bg);
-  --xy-background-pattern-dots-color-default: var(--rf-grid);
+  --xy-background-pattern-dots-color-default: var(--grid-dot);
   --xy-minimap-background-color: var(--rf-panel);
   --xy-minimap-mask-background-color: rgba(12, 18, 24, 0.55);
   --xy-attribution-background-color: transparent;

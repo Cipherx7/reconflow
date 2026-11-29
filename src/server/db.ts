@@ -18,8 +18,24 @@ import type {
   ToolVersionInfo,
   WorkflowGraph,
   WorkflowSettings,
+  WorkflowVersionRecord,
   WorkspaceRecord,
 } from '../shared/types';
+
+export class RevisionConflictError extends Error {
+  readonly latestWorkflow: WorkflowGraph;
+  readonly previousVersionId: string | null;
+  constructor(latestWorkflow: WorkflowGraph, previousVersionId: string | null) {
+    super(`Workflow was modified in another session (latest revision ${latestWorkflow.revision ?? 1}).`);
+    this.name = 'RevisionConflictError';
+    this.latestWorkflow = latestWorkflow;
+    this.previousVersionId = previousVersionId;
+  }
+}
+
+export function isMockTransportAllowed(): boolean {
+  return process.env.RECONFLOW_ALLOW_MOCK === 'true' || process.env.NODE_ENV === 'test';
+}
 
 export interface StoredServerSecrets {
   secret: string;
@@ -165,7 +181,6 @@ export class ReconDatabase {
     this.db.pragma('journal_mode = WAL');
     this.db.pragma('foreign_keys = ON');
     this.migrate();
-    this.seedDefaults();
   }
 
   private hasColumn(table: string, column: string): boolean {
@@ -298,7 +313,7 @@ export class ReconDatabase {
 
       CREATE TABLE IF NOT EXISTS workspace_settings (
         workspace_id TEXT PRIMARY KEY,
-        transport_mode TEXT NOT NULL DEFAULT 'mock',
+        transport_mode TEXT NOT NULL DEFAULT 'ssh',
         rate_limits_json TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
@@ -308,13 +323,34 @@ export class ReconDatabase {
         last_triggered_minute TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS workflow_versions (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        workflow_id TEXT NOT NULL,
+        revision INTEGER NOT NULL,
+        label TEXT NOT NULL,
+        trigger TEXT NOT NULL DEFAULT 'autosave',
+        graph_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS workspace_creations (
+        id TEXT PRIMARY KEY,
+        ip TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
     `);
 
-    // Additive Phase 2 columns on existing tables (preserving all existing rows)
+    // Additive columns on existing tables (preserving existing user rows)
+    this.ensureColumn('workspaces', 'recovery_key_hash', 'TEXT');
+    this.ensureColumn('workspaces', 'created_by_ip', 'TEXT');
+    this.ensureColumn('servers', 'client_encrypted_secrets', 'TEXT');
     this.ensureColumn('workflows', 'target_label', "TEXT NOT NULL DEFAULT ''");
     this.ensureColumn('workflows', 'settings_json', 'TEXT');
     this.ensureColumn('workflows', 'created_at', 'TEXT');
     this.ensureColumn('workflows', 'archived_at', 'TEXT');
+    this.ensureColumn('workflows', 'revision', 'INTEGER NOT NULL DEFAULT 1');
 
     this.ensureColumn('runs', 'trigger', "TEXT NOT NULL DEFAULT 'manual'");
     this.ensureColumn('runs', 'progress', 'REAL NOT NULL DEFAULT 0');
@@ -324,582 +360,81 @@ export class ReconDatabase {
       CREATE INDEX IF NOT EXISTS idx_runs_workspace_wf ON runs (workspace_id, workflow_id, started_at DESC);
       CREATE INDEX IF NOT EXISTS idx_run_nodes_run ON run_nodes (run_id);
       CREATE INDEX IF NOT EXISTS idx_activities_ws ON activities (workspace_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_wf_versions_wf ON workflow_versions (workspace_id, workflow_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_ws_creations_ip ON workspace_creations (ip, created_at DESC);
     `);
   }
 
-  private seedDefaults(): void {
-    const now = new Date().toISOString();
-
-    const existingWs = this.db
-      .prepare('SELECT id FROM workspaces WHERE id = ?')
-      .get(DEFAULT_WORKSPACE_ID);
-    const isFreshWorkspaceMigration = !existingWs;
-
-    if (!existingWs) {
-      this.db
-        .prepare('INSERT INTO workspaces (id, name, owner_id, created_at) VALUES (?, ?, ?, ?)')
-        .run(DEFAULT_WORKSPACE_ID, DEFAULT_WORKSPACE_NAME, DEFAULT_USER_ID, now);
-    }
-
-    const existingSettings = this.db
-      .prepare('SELECT workspace_id FROM workspace_settings WHERE workspace_id = ?')
-      .get(DEFAULT_WORKSPACE_ID);
-
-    if (!existingSettings) {
-      this.db
-        .prepare(
-          'INSERT INTO workspace_settings (workspace_id, transport_mode, rate_limits_json, updated_at) VALUES (?, ?, ?, ?)',
-        )
-        .run(
-          DEFAULT_WORKSPACE_ID,
-          process.env.RECONFLOW_TRANSPORT === 'ssh' ? 'ssh' : 'mock',
-          JSON.stringify(DEFAULT_RATE_LIMITS),
-          now,
-        );
-    }
-
-    const serverCount = this.db
-      .prepare('SELECT COUNT(*) as c FROM servers WHERE workspace_id = ?')
-      .get(DEFAULT_WORKSPACE_ID) as { c: number };
-
-    if (serverCount.c === 0) {
-      const s1Tools: Record<string, ToolVersionInfo> = {
-        subfinder: { installed: true, version: 'v2.6.7', checkedAt: now, path: '/home/reconflow/go/bin/subfinder' },
-        gau: { installed: true, version: 'v2.2.3', checkedAt: now, path: '/home/reconflow/go/bin/gau' },
-        httpx: { installed: true, version: 'v1.6.9', checkedAt: now, path: '/home/reconflow/go/bin/httpx' },
-        nuclei: { installed: true, version: 'v3.3.7', checkedAt: now, path: '/home/reconflow/go/bin/nuclei' },
-      };
-      const s2Tools: Record<string, ToolVersionInfo> = {
-        amass: { installed: true, version: 'v4.2.0', checkedAt: now, path: '/home/reconflow/go/bin/amass' },
-        dnsrecon: { installed: true, version: 'v1.2.0', checkedAt: now, path: '/home/reconflow/.local/bin/dnsrecon' },
-      };
-      const s1Secrets = encryptSecretEnvelope(
-        JSON.stringify({ secret: 'preview-demo-key-placeholder-1', passphrase: '', providerConfigYaml: '' }),
-      );
-      const s2Secrets = encryptSecretEnvelope(
-        JSON.stringify({ secret: 'preview-demo-key-placeholder-2', passphrase: '', providerConfigYaml: '' }),
-      );
-
-      this.db
-        .prepare(
-          `INSERT INTO servers (
-            id, workspace_id, name, host, port, username, auth_type, encrypted_secrets,
-            credential_fingerprint, host_key_fingerprint, host_key_trusted, jump_host,
-            tags_json, status, os_info, arch, package_manager, has_sudo, latency_ms,
-            onboarded, max_concurrency, tools_json, has_provider_config, last_seen_at, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          'srv-recon-01',
-          DEFAULT_WORKSPACE_ID,
-          'recon-vps-01',
-          '203.0.113.10',
-          22,
-          'reconflow',
-          'private_key',
-          s1Secrets,
-          computeCredentialFingerprint('preview-demo-key-placeholder-1'),
-          'SHA256:9f2c88a1e7d4b41e',
-          1,
-          null,
-          JSON.stringify(['eu-west', 'primary']),
-          'online',
-          'Ubuntu 24.04 LTS',
-          'x86_64',
-          'apt',
-          1,
-          38,
-          1,
-          3,
-          JSON.stringify(s1Tools),
-          0,
-          now,
-          now,
-        );
-
-      this.db
-        .prepare(
-          `INSERT INTO servers (
-            id, workspace_id, name, host, port, username, auth_type, encrypted_secrets,
-            credential_fingerprint, host_key_fingerprint, host_key_trusted, jump_host,
-            tags_json, status, os_info, arch, package_manager, has_sudo, latency_ms,
-            onboarded, max_concurrency, tools_json, has_provider_config, last_seen_at, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          'srv-lab-02',
-          DEFAULT_WORKSPACE_ID,
-          'dns-worker-02',
-          '198.51.100.45',
-          22,
-          'reconflow',
-          'private_key',
-          s2Secrets,
-          computeCredentialFingerprint('preview-demo-key-placeholder-2'),
-          'SHA256:4a11e9d0cc7309b2',
-          1,
-          null,
-          JSON.stringify(['dns', 'staging']),
-          'online',
-          'Debian 12',
-          'x86_64',
-          'apt',
-          1,
-          54,
-          1,
-          2,
-          JSON.stringify(s2Tools),
-          0,
-          now,
-          now,
-        );
-    } else {
-      // Self-heal built-in RFC 5737 preview demo servers if an older DB was created before .master.key persisted.
-      // Never touches user-added servers.
-      const demoSeeds: Array<{ id: string; host: string; secret: string }> = [
-        { id: 'srv-recon-01', host: '203.0.113.10', secret: 'preview-demo-key-placeholder-1' },
-        { id: 'srv-lab-02', host: '198.51.100.45', secret: 'preview-demo-key-placeholder-2' },
-      ];
-      for (const demo of demoSeeds) {
-        const existing = this.db
-          .prepare('SELECT id, host FROM servers WHERE workspace_id = ? AND id = ? AND host = ?')
-          .get(DEFAULT_WORKSPACE_ID, demo.id, demo.host) as { id: string; host: string } | undefined;
-        if (existing && this.getServerDecryptedSecrets(DEFAULT_WORKSPACE_ID, demo.id) === null) {
-          const reEncrypted = encryptSecretEnvelope(
-            JSON.stringify({ secret: demo.secret, passphrase: '', providerConfigYaml: '' }),
-          );
-          this.db
-            .prepare('UPDATE servers SET encrypted_secrets = ?, credential_fingerprint = ? WHERE workspace_id = ? AND id = ?')
-            .run(reEncrypted, computeCredentialFingerprint(demo.secret), DEFAULT_WORKSPACE_ID, demo.id);
-        }
-      }
-    }
-
-    // Backfill newly added columns on any pre-existing workflows without overwriting user graphs
-    const existingWorkflows = this.db
-      .prepare('SELECT id, graph_json, settings_json, target_label, created_at FROM workflows WHERE workspace_id = ?')
-      .all(DEFAULT_WORKSPACE_ID) as Array<{
-      id: string;
-      graph_json: string;
-      settings_json: string | null;
-      target_label: string;
-      created_at: string | null;
-    }>;
-
-    for (const row of existingWorkflows) {
-      if (!row.settings_json || !row.target_label || !row.created_at) {
-        const parsed = JSON.parse(row.graph_json) as WorkflowGraph;
-        const normalized = normalizeWorkflowGraph(parsed, DEFAULT_WORKSPACE_ID, 'srv-recon-01');
-        this.db
-          .prepare(
-            'UPDATE workflows SET graph_json = ?, target_label = ?, settings_json = ?, created_at = ? WHERE id = ?',
-          )
-          .run(
-            JSON.stringify(normalized),
-            normalized.targetLabel ?? '',
-            JSON.stringify(normalized.settings),
-            normalized.createdAt ?? now,
-            row.id,
-          );
-      }
-    }
-
-    // Seed multi-workflow workspace starter data once on fresh DB or first Phase 2 workspace migration
-    if (isFreshWorkspaceMigration) {
-      this.seedWorkspaceStarterWorkflows(existingWorkflows.length === 0);
-    }
+  // ---- Anonymous Workspaces & Recovery Key Auth ----
+  countWorkspaceCreationsByIpLast24h(ip: string): number {
+    const cutoff = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+    const row = this.db
+      .prepare('SELECT COUNT(*) as c FROM workspace_creations WHERE ip = ? AND created_at >= ?')
+      .get(ip, cutoff) as { c: number };
+    return row.c;
   }
 
-  private seedWorkspaceStarterWorkflows(includePrimaryAcme: boolean): void {
-    const templates = buildTemplates('srv-recon-01', 'srv-lab-02');
-    const fullTpl = templates[0]!;
-    const urlTpl = templates[1] ?? fullTpl;
-    const passiveTpl = templates[2] ?? fullTpl;
-    const nowMs = Date.now();
-    const isoAgo = (minutesAgo: number) => new Date(nowMs - minutesAgo * 60_000).toISOString();
+  createAnonymousWorkspace(params: {
+    workspaceId: string;
+    name?: string;
+    recoveryKeyHash: string;
+    ip: string;
+  }): WorkspaceRecord {
+    const now = new Date().toISOString();
+    const wsName = params.name?.trim() || 'Recon workspace';
+    this.db
+      .prepare(
+        'INSERT INTO workspaces (id, name, owner_id, recovery_key_hash, created_by_ip, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+      )
+      .run(params.workspaceId, wsName, 'anon', params.recoveryKeyHash, params.ip, now);
 
-    const makeGraph = (
-      id: string,
-      name: string,
-      domain: string,
-      tpl: typeof fullTpl,
-      opts: {
-        authorized: boolean;
-        schedule?: string;
-        updatedMinutesAgo: number;
-      },
-    ): WorkflowGraph => {
-      const nodes = structuredClone(tpl.nodes).map((n) => {
-        if (n.data.type === 'target') {
-          return { ...n, data: { ...n.data, config: { ...n.data.config, targets: domain } } };
-        }
-        return n;
-      });
-      const updatedAt = isoAgo(opts.updatedMinutesAgo);
-      const authAt = opts.authorized ? isoAgo(opts.updatedMinutesAgo + 60) : null;
-      return normalizeWorkflowGraph(
-        {
-          id,
-          workspaceId: DEFAULT_WORKSPACE_ID,
-          name,
-          description: tpl.description,
-          targetLabel: domain,
-          nodes,
-          edges: structuredClone(tpl.edges),
-          scope: {
-            inScope: [`*.${domain}`, domain, '93.184.216.0/24'],
-            outOfScope: [`admin.${domain}`],
-            notes: `${name} engagement scope`,
-            authorized: opts.authorized,
-            authorizedAt: authAt,
-            authorizedBy: opts.authorized ? DEFAULT_USER_EMAIL : null,
-          },
-          settings: {
-            scopeIn: [`*.${domain}`, domain, '93.184.216.0/24'],
-            scopeOut: [`admin.${domain}`],
-            defaultRate: 50,
-            concurrencyPerServer: 3,
-            nodeTimeoutMin: 30,
-            runTimeoutMin: 240,
-            schedule: opts.schedule ?? 'manual',
-            notifyOnNew: true,
-            notifyChannels: [],
-            authorizedAckAt: authAt,
-            authorizedAckBy: opts.authorized ? DEFAULT_USER_EMAIL : null,
-            defaultServerId: 'srv-recon-01',
-          },
-          createdAt: isoAgo(opts.updatedMinutesAgo + 180),
-          updatedAt,
-          archivedAt: null,
-        },
-        DEFAULT_WORKSPACE_ID,
-        'srv-recon-01',
-      );
+    this.db
+      .prepare(
+        'INSERT OR IGNORE INTO workspace_settings (workspace_id, transport_mode, rate_limits_json, updated_at) VALUES (?, ?, ?, ?)',
+      )
+      .run(params.workspaceId, 'ssh', JSON.stringify(DEFAULT_RATE_LIMITS), now);
+
+    this.db
+      .prepare('INSERT INTO workspace_creations (id, ip, created_at) VALUES (?, ?, ?)')
+      .run(`wc-${crypto.randomUUID().slice(0, 10)}`, params.ip, now);
+
+    return {
+      id: params.workspaceId,
+      name: wsName,
+      ownerId: 'anon',
+      createdAt: now,
     };
+  }
 
-    const seedSpecs: Array<{
-      graph: WorkflowGraph;
-      sampleRun?: {
-        id: string;
-        status: 'done' | 'failed';
-        trigger: 'manual' | 'schedule';
-        startedMinutesAgo: number;
-        durationSec: number;
-        subdomains: number;
-        urls: number;
-        findings: number;
-        failedNodeType?: string;
-        failedReason?: string;
-        diffAddedSubs?: number;
-        diffAddedFindings?: number;
-      };
-    }> = [];
+  getWorkspaceRecoveryHash(workspaceId: string): string | null {
+    const row = this.db
+      .prepare('SELECT recovery_key_hash FROM workspaces WHERE id = ?')
+      .get(workspaceId) as { recovery_key_hash: string | null } | undefined;
+    return row?.recovery_key_hash ?? null;
+  }
 
-    if (includePrimaryAcme) {
-      seedSpecs.push({
-        graph: makeGraph('wf-acme', 'Acme full recon', 'acme.example', fullTpl, {
-          authorized: true,
-          updatedMinutesAgo: 12,
-        }),
-        sampleRun: {
-          id: 'run-seed-acme',
-          status: 'done',
-          trigger: 'manual',
-          startedMinutesAgo: 15,
-          durationSec: 184,
-          subdomains: 8,
-          urls: 14,
-          findings: 2,
-          diffAddedSubs: 3,
-          diffAddedFindings: 1,
-        },
-      });
-    }
+  workspaceExists(workspaceId: string): boolean {
+    const row = this.db.prepare('SELECT id FROM workspaces WHERE id = ?').get(workspaceId);
+    return Boolean(row);
+  }
 
-    seedSpecs.push(
-      {
-        graph: makeGraph('wf-initech', 'Initech URL hunt', 'initech.example', urlTpl, {
-          authorized: true,
-          updatedMinutesAgo: 45,
-        }),
-        sampleRun: {
-          id: 'run-seed-initech',
-          status: 'done',
-          trigger: 'manual',
-          startedMinutesAgo: 48,
-          durationSec: 412,
-          subdomains: 24,
-          urls: 186,
-          findings: 1,
-          diffAddedSubs: 6,
-          diffAddedFindings: 1,
-        },
-      },
-      {
-        graph: makeGraph('wf-globex', 'Globex passive sweep', 'globex.example', passiveTpl, {
-          authorized: true,
-          updatedMinutesAgo: 185,
-        }),
-        sampleRun: {
-          id: 'run-seed-globex',
-          status: 'done',
-          trigger: 'manual',
-          startedMinutesAgo: 210,
-          durationSec: 690,
-          subdomains: 42,
-          urls: 0,
-          findings: 0,
-          diffAddedSubs: 9,
-        },
-      },
-      {
-        graph: makeGraph('wf-hooli', 'Hooli subdomains', 'hooli.example', fullTpl, {
-          authorized: true,
-          updatedMinutesAgo: 35,
-        }),
-        sampleRun: {
-          id: 'run-seed-hooli',
-          status: 'failed',
-          trigger: 'manual',
-          startedMinutesAgo: 42,
-          durationSec: 340,
-          subdomains: 18,
-          urls: 0,
-          findings: 0,
-          failedNodeType: 'amass',
-          failedReason: 'SSH connection to dns-worker-02 dropped, remote process not found',
-        },
-      },
-      {
-        graph: makeGraph('wf-umbrella', 'Umbrella monitor', 'umbrella.example', fullTpl, {
-          authorized: true,
-          schedule: '0 2 * * *',
-          updatedMinutesAgo: 720,
-        }),
-        sampleRun: {
-          id: 'run-seed-umbrella',
-          status: 'done',
-          trigger: 'schedule',
-          startedMinutesAgo: 725,
-          durationSec: 520,
-          subdomains: 31,
-          urls: 88,
-          findings: 1,
-          diffAddedSubs: 2,
-        },
-      },
-      {
-        graph: makeGraph('wf-stark', 'Stark draft', 'stark.example', passiveTpl, {
-          authorized: false,
-          updatedMinutesAgo: 5,
-        }),
-      },
-    );
-
-    for (const spec of seedSpecs) {
-      const existing = this.db.prepare('SELECT id FROM workflows WHERE id = ?').get(spec.graph.id);
-      if (existing) continue;
-      this.saveWorkflow(DEFAULT_WORKSPACE_ID, spec.graph);
-
-      if (spec.sampleRun) {
-        const sr = spec.sampleRun;
-        const domain = spec.graph.targetLabel ?? 'example.com';
-        const startedAt = isoAgo(sr.startedMinutesAgo);
-        const finishedAt = new Date(new Date(startedAt).getTime() + sr.durationSec * 1000).toISOString();
-        const nodeResults: Record<string, NodeRunResult> = {};
-        let failedNodeId: string | null = null;
-        let failedNodeLabel: string | null = null;
-        let hitFailed = false;
-
-        for (const node of spec.graph.nodes) {
-          const isFailed = Boolean(sr.failedNodeType && node.data.type === sr.failedNodeType);
-          if (isFailed) {
-            hitFailed = true;
-            failedNodeId = node.id;
-            failedNodeLabel = node.data.label;
-          }
-          const status = isFailed ? 'failed' : hitFailed ? 'queued' : 'done';
-          nodeResults[node.id] = {
-            nodeId: node.id,
-            nodeType: node.data.type,
-            nodeLabel: node.data.label,
-            serverId: node.data.serverId,
-            serverName: node.data.serverId === 'srv-lab-02' ? 'dns-worker-02' : node.data.serverId ? 'recon-vps-01' : null,
-            status,
-            progress: status === 'done' ? 1 : status === 'failed' ? 0.35 : 0,
-            exitCode: status === 'done' ? 0 : status === 'failed' ? 255 : null,
-            commandPreview: null,
-            startedAt: status === 'queued' ? null : startedAt,
-            finishedAt: status === 'queued' ? null : finishedAt,
-            durationMs: status === 'queued' ? null : Math.round((sr.durationSec * 1000) / spec.graph.nodes.length),
-            itemCount: status === 'done' ? 4 : 0,
-            droppedOutOfScope: node.data.type === 'subfinder' ? 1 : 0,
-            error: isFailed ? (sr.failedReason ?? 'Execution failed') : null,
-            fixHint: isFailed ? 'Verify SSH reachability on dns-worker-02 and retry from amass.' : null,
-            items: [],
-            logs: [],
-          };
-        }
-
-        const mergedItems = [];
-        for (let i = 0; i < sr.subdomains; i++) {
-          mergedItems.push({
-            key: `subdomain:s${i + 1}.${domain}`,
-            kind: 'subdomain' as const,
-            value: `s${i + 1}.${domain}`,
-            rootDomain: domain,
-            source: 'subfinder',
-            sources: ['subfinder'],
-            firstSeen: startedAt,
-          });
-        }
-        for (let i = 0; i < sr.urls; i++) {
-          mergedItems.push({
-            key: `url:https://api.${domain}/v1/ep${i + 1}`,
-            kind: 'url' as const,
-            value: `https://api.${domain}/v1/ep${i + 1}`,
-            rootDomain: domain,
-            source: 'gau',
-            sources: ['gau'],
-            firstSeen: startedAt,
-          });
-        }
-        for (let i = 0; i < sr.findings; i++) {
-          mergedItems.push({
-            key: `finding:exposure-${i + 1}:https://api.${domain}/v1/swagger.json`,
-            kind: 'finding' as const,
-            value: `[medium] exposure-${i + 1} — https://api.${domain}/v1/swagger.json`,
-            rootDomain: domain,
-            source: 'nuclei',
-            sources: ['nuclei'],
-            firstSeen: startedAt,
-            metadata: {
-              severity: (i === 0 ? 'medium' : 'low') as 'medium' | 'low',
-              templateId: `exposure-${i + 1}`,
-              matchedAt: `https://api.${domain}/v1/swagger.json`,
-            },
-          });
-        }
-
-        const counts = computeItemCounts(mergedItems);
-        const prog = computeWeightedRunProgress(nodeResults);
-        const run: RunRecord = {
-          id: sr.id,
-          workspaceId: DEFAULT_WORKSPACE_ID,
-          workflowId: spec.graph.id,
-          workflowName: spec.graph.name,
-          status: sr.status,
-          trigger: sr.trigger,
-          transportMode: 'mock',
-          startedAt,
-          finishedAt,
-          durationMs: sr.durationSec * 1000,
-          graphSnapshot: spec.graph,
-          settingsSnapshot: spec.graph.settings,
-          progress: sr.status === 'done' ? 100 : prog.progress,
-          hasIndeterminateActiveNode: false,
-          etaSec: null,
-          nodesDone: prog.nodesDone,
-          nodesTotal: prog.nodesTotal,
-          currentNodeLabel: null,
-          failedNodeId,
-          failedNodeLabel,
-          failedReason: sr.failedReason ?? null,
-          counts,
-          diffCounts:
-            sr.diffAddedSubs || sr.diffAddedFindings
-              ? {
-                  subdomains: sr.diffAddedSubs ?? 0,
-                  urls: 0,
-                  findings: sr.diffAddedFindings ?? 0,
-                  emails: 0,
-                  totalAdded: (sr.diffAddedSubs ?? 0) + (sr.diffAddedFindings ?? 0),
-                  totalRemoved: 0,
-                }
-              : null,
-          nodeResults,
-          mergedItems,
-          diff: null,
-          totalDroppedOutOfScope: 1,
-        };
-        this.saveRun(run);
+  rotateWorkspaceRecoveryKey(
+    workspaceId: string,
+    newRecoveryKeyHash: string,
+    reEncryptedServers: Array<{ id: string; clientEncryptedSecrets: string }>,
+  ): void {
+    const tx = this.db.transaction(() => {
+      this.db
+        .prepare('UPDATE workspaces SET recovery_key_hash = ? WHERE id = ?')
+        .run(newRecoveryKeyHash, workspaceId);
+      const updateSrv = this.db.prepare(
+        'UPDATE servers SET client_encrypted_secrets = ?, encrypted_secrets = ? WHERE workspace_id = ? AND id = ?',
+      );
+      for (const item of reEncryptedServers) {
+        updateSrv.run(item.clientEncryptedSecrets, '', workspaceId, item.id);
       }
-    }
-
-    // Seed workspace activity entries
-    const actCount = this.db
-      .prepare('SELECT COUNT(*) as c FROM activities WHERE workspace_id = ?')
-      .get(DEFAULT_WORKSPACE_ID) as { c: number };
-    if (actCount.c === 0) {
-      const seedActivities: Array<{
-        workflowId: string | null;
-        workflowName: string | null;
-        runId: string | null;
-        type: ActivityType;
-        message: string;
-        minutesAgo: number;
-      }> = [
-        {
-          workflowId: includePrimaryAcme ? 'wf-acme' : 'wf-initech',
-          workflowName: includePrimaryAcme ? 'Acme full recon' : 'Initech URL hunt',
-          runId: includePrimaryAcme ? 'run-seed-acme' : 'run-seed-initech',
-          type: 'finding_discovered',
-          message: includePrimaryAcme
-            ? 'nuclei found a medium finding on acme.example'
-            : 'nuclei found a medium finding on initech.example',
-          minutesAgo: 12,
-        },
-        {
-          workflowId: 'wf-hooli',
-          workflowName: 'Hooli subdomains',
-          runId: 'run-seed-hooli',
-          type: 'run_failed',
-          message: 'amass failed: SSH dropped on dns-worker-02',
-          minutesAgo: 35,
-        },
-        {
-          workflowId: 'wf-initech',
-          workflowName: 'Initech URL hunt',
-          runId: 'run-seed-initech',
-          type: 'run_completed',
-          message: 'Run finished, +6 subdomains and +1 finding since last run',
-          minutesAgo: 42,
-        },
-        {
-          workflowId: 'wf-globex',
-          workflowName: 'Globex passive sweep',
-          runId: 'run-seed-globex',
-          type: 'tool_installed',
-          message: 'subfinder verified v2.6.7 on recon-vps-01',
-          minutesAgo: 190,
-        },
-        {
-          workflowId: 'wf-umbrella',
-          workflowName: 'Umbrella monitor',
-          runId: 'run-seed-umbrella',
-          type: 'schedule_triggered',
-          message: 'Scheduled daily run finished (+2 subdomains)',
-          minutesAgo: 716,
-        },
-      ];
-      for (const act of seedActivities) {
-        this.db
-          .prepare(
-            `INSERT INTO activities (id, workspace_id, workflow_id, workflow_name, run_id, type, message, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-          )
-          .run(
-            `act-${crypto.randomUUID().slice(0, 10)}`,
-            DEFAULT_WORKSPACE_ID,
-            act.workflowId,
-            act.workflowName,
-            act.runId,
-            act.type,
-            act.message,
-            isoAgo(act.minutesAgo),
-          );
-      }
-    }
+    });
+    tx();
   }
 
   // ---- Workspaces ----
@@ -1047,6 +582,7 @@ export class ReconDatabase {
       username: String(row.username),
       authType: row.auth_type === 'password' ? 'password' : 'private_key',
       credentialFingerprint: String(row.credential_fingerprint),
+      clientEncryptedSecrets: row.client_encrypted_secrets ? String(row.client_encrypted_secrets) : null,
       hostKeyFingerprint: row.host_key_fingerprint ? String(row.host_key_fingerprint) : null,
       hostKeyTrusted: Boolean(row.host_key_trusted),
       jumpHost: row.jump_host ? String(row.jump_host) : null,
@@ -1084,7 +620,7 @@ export class ReconDatabase {
     const row = this.db
       .prepare('SELECT encrypted_secrets FROM servers WHERE workspace_id = ? AND id = ?')
       .get(workspaceId, serverId) as { encrypted_secrets: string } | undefined;
-    if (!row) return null;
+    if (!row || !row.encrypted_secrets) return null;
     try {
       return JSON.parse(decryptSecretEnvelope(row.encrypted_secrets)) as StoredServerSecrets;
     } catch {
@@ -1100,32 +636,48 @@ export class ReconDatabase {
       port: number;
       username: string;
       authType: 'private_key' | 'password';
-      secret: string;
-      passphrase: string;
+      clientEncryptedSecrets?: string;
+      credentialFingerprint?: string;
+      hasProviderConfig?: boolean;
+      secret?: string;
+      passphrase?: string;
       jumpHost?: string | null;
       tags: string[];
       maxConcurrency: number;
-      providerConfigYaml: string;
+      providerConfigYaml?: string;
     },
   ): ServerRecord {
     const id = `srv-${crypto.randomUUID().slice(0, 8)}`;
     const now = new Date().toISOString();
-    const fingerprint = computeCredentialFingerprint(input.secret);
-    const encrypted = encryptSecretEnvelope(
-      JSON.stringify({
-        secret: input.secret,
-        passphrase: input.passphrase,
-        providerConfigYaml: input.providerConfigYaml,
-      }),
-    );
+
+    let serverEncrypted = '';
+    let clientEncrypted: string | null = null;
+    let fingerprint = input.credentialFingerprint ?? 'sha256:client-encrypted';
+    let hasProvider = Boolean(input.hasProviderConfig);
+
+    if (input.clientEncryptedSecrets) {
+      // Zero-knowledge path: server stores ONLY browser-encrypted ciphertext
+      clientEncrypted = input.clientEncryptedSecrets;
+      serverEncrypted = '';
+    } else if (input.secret) {
+      fingerprint = computeCredentialFingerprint(input.secret);
+      serverEncrypted = encryptSecretEnvelope(
+        JSON.stringify({
+          secret: input.secret,
+          passphrase: input.passphrase ?? '',
+          providerConfigYaml: input.providerConfigYaml ?? '',
+        }),
+      );
+      hasProvider = Boolean(input.providerConfigYaml && input.providerConfigYaml.trim().length > 0);
+    }
 
     this.db
       .prepare(
         `INSERT INTO servers (
-          id, workspace_id, name, host, port, username, auth_type, encrypted_secrets,
+          id, workspace_id, name, host, port, username, auth_type, encrypted_secrets, client_encrypted_secrets,
           credential_fingerprint, host_key_fingerprint, host_key_trusted, jump_host,
           tags_json, status, onboarded, max_concurrency, tools_json, has_provider_config, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -1135,7 +687,8 @@ export class ReconDatabase {
         input.port,
         input.username,
         input.authType,
-        encrypted,
+        serverEncrypted,
+        clientEncrypted,
         fingerprint,
         null,
         0,
@@ -1145,22 +698,92 @@ export class ReconDatabase {
         0,
         input.maxConcurrency,
         JSON.stringify({}),
-        input.providerConfigYaml.trim().length > 0 ? 1 : 0,
+        hasProvider ? 1 : 0,
         now,
       );
 
     return this.getServer(workspaceId, id)!;
   }
 
+  updateServer(
+    workspaceId: string,
+    serverId: string,
+    patch: {
+      name?: string;
+      host?: string;
+      port?: number;
+      username?: string;
+      authType?: 'private_key' | 'password';
+      jumpHost?: string | null;
+      tags?: string[];
+      maxConcurrency?: number;
+      clientEncryptedSecrets?: string;
+      credentialFingerprint?: string;
+      hasProviderConfig?: boolean;
+    },
+  ): ServerRecord | null {
+    const current = this.getServer(workspaceId, serverId);
+    if (!current) return null;
+    this.db
+      .prepare(
+        `UPDATE servers SET
+          name = ?, host = ?, port = ?, username = ?, auth_type = ?,
+          jump_host = ?, tags_json = ?, max_concurrency = ?,
+          client_encrypted_secrets = ?, credential_fingerprint = ?, has_provider_config = ?
+         WHERE workspace_id = ? AND id = ?`,
+      )
+      .run(
+        patch.name ?? current.name,
+        patch.host ?? current.host,
+        patch.port ?? current.port,
+        patch.username ?? current.username,
+        patch.authType ?? current.authType,
+        patch.jumpHost !== undefined ? patch.jumpHost : current.jumpHost,
+        JSON.stringify(patch.tags ?? current.tags),
+        patch.maxConcurrency ?? current.maxConcurrency,
+        patch.clientEncryptedSecrets !== undefined ? patch.clientEncryptedSecrets : (current.clientEncryptedSecrets ?? null),
+        patch.credentialFingerprint ?? current.credentialFingerprint,
+        patch.hasProviderConfig !== undefined ? (patch.hasProviderConfig ? 1 : 0) : (current.hasProviderConfig ? 1 : 0),
+        workspaceId,
+        serverId,
+      );
+    return this.getServer(workspaceId, serverId);
+  }
+
   replaceServerSecret(
     workspaceId: string,
     serverId: string,
     authType: 'private_key' | 'password',
-    secret: string,
-    passphrase: string,
+    payload: {
+      clientEncryptedSecrets?: string;
+      credentialFingerprint?: string;
+      hasProviderConfig?: boolean;
+      secret?: string;
+      passphrase?: string;
+    },
   ): ServerRecord | null {
+    const current = this.getServer(workspaceId, serverId);
+    if (!current) return null;
+    if (payload.clientEncryptedSecrets) {
+      this.db
+        .prepare(
+          'UPDATE servers SET auth_type = ?, encrypted_secrets = ?, client_encrypted_secrets = ?, credential_fingerprint = ?, has_provider_config = ? WHERE workspace_id = ? AND id = ?',
+        )
+        .run(
+          authType,
+          '',
+          payload.clientEncryptedSecrets,
+          payload.credentialFingerprint ?? current.credentialFingerprint,
+          payload.hasProviderConfig !== undefined ? (payload.hasProviderConfig ? 1 : 0) : (current.hasProviderConfig ? 1 : 0),
+          workspaceId,
+          serverId,
+        );
+      return this.getServer(workspaceId, serverId);
+    }
     const existing = this.getServerDecryptedSecrets(workspaceId, serverId);
     const providerConfigYaml = existing?.providerConfigYaml ?? '';
+    const secret = payload.secret ?? '';
+    const passphrase = payload.passphrase ?? '';
     const fingerprint = computeCredentialFingerprint(secret);
     const encrypted = encryptSecretEnvelope(JSON.stringify({ secret, passphrase, providerConfigYaml }));
     this.db
@@ -1226,14 +849,15 @@ export class ReconDatabase {
   // ---- Workflows ----
   listWorkflows(workspaceId: string, options?: { includeArchived?: boolean }): WorkflowGraph[] {
     const sql = options?.includeArchived
-      ? 'SELECT graph_json, settings_json, target_label, created_at, archived_at FROM workflows WHERE workspace_id = ? ORDER BY updated_at DESC'
-      : 'SELECT graph_json, settings_json, target_label, created_at, archived_at FROM workflows WHERE workspace_id = ? AND archived_at IS NULL ORDER BY updated_at DESC';
+      ? 'SELECT graph_json, settings_json, target_label, created_at, archived_at, revision FROM workflows WHERE workspace_id = ? ORDER BY updated_at DESC'
+      : 'SELECT graph_json, settings_json, target_label, created_at, archived_at, revision FROM workflows WHERE workspace_id = ? AND archived_at IS NULL ORDER BY updated_at DESC';
     const rows = this.db.prepare(sql).all(workspaceId) as Array<{
       graph_json: string;
       settings_json: string | null;
       target_label: string;
       created_at: string | null;
       archived_at: string | null;
+      revision: number | null;
     }>;
     return rows.map((r) => {
       const parsed = JSON.parse(r.graph_json) as WorkflowGraph;
@@ -1241,6 +865,7 @@ export class ReconDatabase {
       return normalizeWorkflowGraph(
         {
           ...parsed,
+          revision: r.revision ?? parsed.revision ?? 1,
           settings,
           targetLabel: r.target_label || parsed.targetLabel,
           createdAt: r.created_at ?? parsed.createdAt,
@@ -1253,7 +878,7 @@ export class ReconDatabase {
 
   listAllScheduledWorkflows(): WorkflowGraph[] {
     const rows = this.db
-      .prepare('SELECT workspace_id, graph_json, settings_json, target_label, created_at, archived_at FROM workflows WHERE archived_at IS NULL')
+      .prepare('SELECT workspace_id, graph_json, settings_json, target_label, created_at, archived_at, revision FROM workflows WHERE archived_at IS NULL')
       .all() as Array<{
       workspace_id: string;
       graph_json: string;
@@ -1261,6 +886,7 @@ export class ReconDatabase {
       target_label: string;
       created_at: string | null;
       archived_at: string | null;
+      revision: number | null;
     }>;
     const out: WorkflowGraph[] = [];
     for (const r of rows) {
@@ -1269,6 +895,7 @@ export class ReconDatabase {
       const normalized = normalizeWorkflowGraph(
         {
           ...parsed,
+          revision: r.revision ?? parsed.revision ?? 1,
           settings,
           targetLabel: r.target_label || parsed.targetLabel,
           createdAt: r.created_at ?? parsed.createdAt,
@@ -1286,7 +913,7 @@ export class ReconDatabase {
   getWorkflow(workspaceId: string, workflowId: string): WorkflowGraph | null {
     const row = this.db
       .prepare(
-        'SELECT graph_json, settings_json, target_label, created_at, archived_at FROM workflows WHERE workspace_id = ? AND id = ?',
+        'SELECT graph_json, settings_json, target_label, created_at, archived_at, revision FROM workflows WHERE workspace_id = ? AND id = ?',
       )
       .get(workspaceId, workflowId) as
       | {
@@ -1295,6 +922,7 @@ export class ReconDatabase {
           target_label: string;
           created_at: string | null;
           archived_at: string | null;
+          revision: number | null;
         }
       | undefined;
     if (!row) return null;
@@ -1303,6 +931,7 @@ export class ReconDatabase {
     return normalizeWorkflowGraph(
       {
         ...parsed,
+        revision: row.revision ?? parsed.revision ?? 1,
         settings,
         targetLabel: row.target_label || parsed.targetLabel,
         createdAt: row.created_at ?? parsed.createdAt,
@@ -1312,14 +941,133 @@ export class ReconDatabase {
     );
   }
 
-  saveWorkflow(workspaceId: string, workflow: WorkflowGraph): WorkflowGraph {
+  private recordWorkflowVersion(
+    workspaceId: string,
+    workflow: WorkflowGraph,
+    trigger: WorkflowVersionRecord['trigger'],
+    label?: string,
+  ): string {
+    const versionId = `ver-${crypto.randomUUID().slice(0, 10)}`;
+    const now = new Date().toISOString();
+    const rev = workflow.revision ?? 1;
+    this.db
+      .prepare(
+        `INSERT INTO workflow_versions (id, workspace_id, workflow_id, revision, label, trigger, graph_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        versionId,
+        workspaceId,
+        workflow.id,
+        rev,
+        label ?? `Rev ${rev} (${trigger})`,
+        trigger,
+        JSON.stringify(workflow),
+        now,
+      );
+
+    // Keep last 20 versions per workflow
+    this.db
+      .prepare(
+        `DELETE FROM workflow_versions
+         WHERE workspace_id = ? AND workflow_id = ?
+           AND id NOT IN (
+             SELECT id FROM workflow_versions
+             WHERE workspace_id = ? AND workflow_id = ?
+             ORDER BY created_at DESC, revision DESC
+             LIMIT 20
+           )`,
+      )
+      .run(workspaceId, workflow.id, workspaceId, workflow.id);
+
+    return versionId;
+  }
+
+  listWorkflowVersions(workspaceId: string, workflowId: string, limit = 20): WorkflowVersionRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT id, workspace_id, workflow_id, revision, label, trigger, graph_json, created_at
+         FROM workflow_versions
+         WHERE workspace_id = ? AND workflow_id = ?
+         ORDER BY created_at DESC, revision DESC
+         LIMIT ?`,
+      )
+      .all(workspaceId, workflowId, Math.min(limit, 20)) as Array<{
+      id: string;
+      workspace_id: string;
+      workflow_id: string;
+      revision: number;
+      label: string;
+      trigger: WorkflowVersionRecord['trigger'];
+      graph_json: string;
+      created_at: string;
+    }>;
+
+    return rows.map((r) => {
+      const parsed = JSON.parse(r.graph_json) as WorkflowGraph;
+      return {
+        id: r.id,
+        workspaceId: r.workspace_id,
+        workflowId: r.workflow_id,
+        revision: r.revision,
+        label: r.label,
+        trigger: r.trigger,
+        nodeCount: parsed.nodes.length,
+        edgeCount: parsed.edges.length,
+        createdAt: r.created_at,
+      };
+    });
+  }
+
+  restoreWorkflowVersion(workspaceId: string, workflowId: string, versionId: string): WorkflowGraph | null {
+    const row = this.db
+      .prepare(
+        'SELECT graph_json, revision FROM workflow_versions WHERE workspace_id = ? AND workflow_id = ? AND id = ?',
+      )
+      .get(workspaceId, workflowId, versionId) as { graph_json: string; revision: number } | undefined;
+    if (!row) return null;
+    const snapshot = JSON.parse(row.graph_json) as WorkflowGraph;
+    return this.saveWorkflow(workspaceId, snapshot, {
+      trigger: 'restore',
+      versionLabel: `Restored from Rev ${row.revision}`,
+      recordVersion: true,
+    });
+  }
+
+  saveWorkflow(
+    workspaceId: string,
+    workflow: WorkflowGraph,
+    options?: {
+      expectedRevision?: number;
+      recordVersion?: boolean;
+      trigger?: WorkflowVersionRecord['trigger'];
+      versionLabel?: string;
+    },
+  ): WorkflowGraph {
     const existing = this.getWorkflow(workspaceId, workflow.id);
+    if (
+      existing &&
+      typeof options?.expectedRevision === 'number' &&
+      (existing.revision ?? 1) !== options.expectedRevision
+    ) {
+      // Save incoming stale payload as a backup version so user can restore if desired, then report conflict keeping newest
+      const backupId = this.recordWorkflowVersion(
+        workspaceId,
+        { ...workflow, revision: existing.revision ?? 1 },
+        'conflict-backup',
+        `Overwritten tab draft (base Rev ${options.expectedRevision})`,
+      );
+      throw new RevisionConflictError(existing, backupId);
+    }
+
     const now = new Date().toISOString();
     const servers = this.listServers(workspaceId);
     const defaultSrv = servers[0]?.id ?? null;
+    const nextRevision = existing ? (existing.revision ?? 1) + 1 : 1;
     const normalized = normalizeWorkflowGraph(
       {
         ...workflow,
+        revision: nextRevision,
         createdAt: existing?.createdAt ?? workflow.createdAt ?? now,
         updatedAt: now,
         archivedAt: workflow.archivedAt !== undefined ? workflow.archivedAt : existing?.archivedAt ?? null,
@@ -1330,14 +1078,15 @@ export class ReconDatabase {
 
     this.db
       .prepare(
-        `INSERT INTO workflows (id, workspace_id, name, description, target_label, settings_json, graph_json, created_at, updated_at, archived_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO workflows (id, workspace_id, name, description, target_label, settings_json, graph_json, revision, created_at, updated_at, archived_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            name = excluded.name,
            description = excluded.description,
            target_label = excluded.target_label,
            settings_json = excluded.settings_json,
            graph_json = excluded.graph_json,
+           revision = excluded.revision,
            updated_at = excluded.updated_at,
            archived_at = excluded.archived_at`,
       )
@@ -1349,10 +1098,16 @@ export class ReconDatabase {
         normalized.targetLabel ?? '',
         JSON.stringify(normalized.settings),
         JSON.stringify(normalized),
+        nextRevision,
         normalized.createdAt ?? now,
         normalized.updatedAt,
         normalized.archivedAt ?? null,
       );
+
+    if (options?.recordVersion !== false) {
+      this.recordWorkflowVersion(workspaceId, normalized, options?.trigger ?? 'autosave', options?.versionLabel);
+    }
+
     return normalized;
   }
 
@@ -1363,22 +1118,32 @@ export class ReconDatabase {
       description?: string;
       targetLabel?: string;
       templateId?: string;
+      nodes?: WorkflowGraph['nodes'];
+      edges?: WorkflowGraph['edges'];
+      scope?: WorkflowGraph['scope'];
+      trigger?: WorkflowVersionRecord['trigger'];
     },
   ): WorkflowGraph {
     const servers = this.listServers(workspaceId);
     const primarySrv = servers[0]?.id ?? null;
-    const secondarySrv = servers[1]?.id ?? primarySrv;
-    const templates = buildTemplates(primarySrv ?? 'srv-recon-01', secondarySrv ?? 'srv-recon-01');
+    const templates = buildTemplates(null, null);
     const tpl = input.templateId ? templates.find((t) => t.id === input.templateId) : undefined;
     const id = `wf-${crypto.randomUUID().slice(0, 8)}`;
     const now = new Date().toISOString();
     const domain = (input.targetLabel ?? '').trim();
 
-    let nodes = tpl ? structuredClone(tpl.nodes) : [];
-    let edges = tpl ? structuredClone(tpl.edges) : [];
+    let nodes = input.nodes
+      ? structuredClone(input.nodes)
+      : tpl
+        ? structuredClone(tpl.nodes)
+        : [];
+    let edges = input.edges
+      ? structuredClone(input.edges)
+      : tpl
+        ? structuredClone(tpl.edges)
+        : [];
 
-    if (!tpl) {
-      // Clean minimal starter graph with Target + subfinder
+    if (!input.nodes && !tpl) {
       nodes = [
         {
           id: 'n1',
@@ -1388,7 +1153,7 @@ export class ReconDatabase {
             type: 'target',
             label: 'Target',
             serverId: null,
-            config: { targets: domain || 'example.com', deduplicate: true },
+            config: { targets: domain || 'example.com', expandWildcards: true, deduplicate: true },
           },
         },
         {
@@ -1399,32 +1164,43 @@ export class ReconDatabase {
             type: 'subfinder',
             label: 'subfinder',
             serverId: primarySrv,
-            config: { sources: 'all', recursive: false, rateLimit: 50, timeoutSec: 180, providerConfigPath: '' },
+            config: { sources: '', recursive: false, allSources: false, rateLimit: 50, timeoutSec: 120, providerConfigPath: '' },
           },
         },
       ];
       edges = [{ id: 'e1-2', source: 'n1', sourceHandle: 'out', target: 'n2', targetHandle: 'in' }];
-    } else if (domain) {
+    } else if (tpl && domain) {
       nodes = nodes.map((n) =>
         n.data.type === 'target' ? { ...n, data: { ...n.data, config: { ...n.data.config, targets: domain } } } : n,
       );
     }
 
-    const inScope = domain ? [`*.${domain.replace(/^\*\./, '')}`, domain.replace(/^\*\./, '')] : tpl?.scope.inScope ?? ['example.com'];
-    const outOfScope = domain ? [`admin.${domain.replace(/^\*\./, '')}`] : tpl?.scope.outOfScope ?? [];
+    const inScope =
+      input.scope?.inScope && input.scope.inScope.length > 0
+        ? input.scope.inScope
+        : domain
+          ? [`*.${domain.replace(/^\*\./, '')}`, domain.replace(/^\*\./, '')]
+          : tpl?.scope.inScope ?? ['example.com'];
+    const outOfScope =
+      input.scope?.outOfScope
+        ? input.scope.outOfScope
+        : domain
+          ? [`admin.${domain.replace(/^\*\./, '')}`]
+          : tpl?.scope.outOfScope ?? [];
 
     const graph: WorkflowGraph = {
       id,
       workspaceId,
       name: input.name.trim(),
       description: input.description ?? tpl?.description ?? '',
-      targetLabel: domain || inScope[0]?.replace(/^\*\./, '') || 'target.example',
+      targetLabel: domain || inScope[0]?.replace(/^\*\./, '') || 'unassigned target',
+      revision: 1,
       nodes,
       edges,
       scope: {
         inScope,
         outOfScope,
-        notes: '',
+        notes: input.scope?.notes ?? '',
         authorized: false,
         authorizedAt: null,
         authorizedBy: null,
@@ -1448,7 +1224,11 @@ export class ReconDatabase {
       archivedAt: null,
     };
 
-    return this.saveWorkflow(workspaceId, graph);
+    return this.saveWorkflow(workspaceId, graph, {
+      recordVersion: true,
+      trigger: input.trigger ?? 'autosave',
+      versionLabel: input.trigger === 'import' ? 'Imported workflow' : 'Initial version',
+    });
   }
 
   updateWorkflowSettings(
@@ -1777,11 +1557,13 @@ export class ReconDatabase {
     const row = this.db
       .prepare('SELECT transport_mode, rate_limits_json FROM workspace_settings WHERE workspace_id = ?')
       .get(workspaceId) as { transport_mode: string; rate_limits_json: string } | undefined;
+    const allowMock = isMockTransportAllowed();
     if (!row) {
-      return { transportMode: 'mock', rateLimits: DEFAULT_RATE_LIMITS };
+      return { transportMode: 'ssh', rateLimits: DEFAULT_RATE_LIMITS };
     }
+    const mode = row.transport_mode === 'mock' && allowMock ? 'mock' : 'ssh';
     return {
-      transportMode: row.transport_mode === 'ssh' ? 'ssh' : 'mock',
+      transportMode: mode,
       rateLimits: { ...DEFAULT_RATE_LIMITS, ...(JSON.parse(row.rate_limits_json) as Partial<RateLimitDefaults>) },
     };
   }
@@ -1791,7 +1573,9 @@ export class ReconDatabase {
     patch: Partial<{ transportMode: 'mock' | 'ssh'; rateLimits: RateLimitDefaults }>,
   ): { transportMode: 'mock' | 'ssh'; rateLimits: RateLimitDefaults } {
     const cur = this.getSettings(workspaceId);
-    const nextTransport = patch.transportMode ?? cur.transportMode;
+    const requestedTransport = patch.transportMode ?? cur.transportMode;
+    const nextTransport: 'mock' | 'ssh' =
+      requestedTransport === 'mock' && isMockTransportAllowed() ? 'mock' : 'ssh';
     const nextRates = patch.rateLimits ?? cur.rateLimits;
     this.db
       .prepare(

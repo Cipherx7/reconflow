@@ -1,59 +1,120 @@
-import { useMemo, useState } from 'react';
-import { CheckCircle2, Moon, Sun, ShieldCheck, Lock, LogOut } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  CheckCircle2,
+  Copy,
+  Eye,
+  EyeOff,
+  KeyRound,
+  Link2,
+  Moon,
+  RefreshCw,
+  ShieldCheck,
+  Sun,
+} from 'lucide-react';
 import { checkTargetInScope } from '../shared/scope';
+import type { RateLimitDefaults } from '../shared/types';
 import { useReconStore } from '../store/useReconStore';
 
 export function SettingsView() {
   const workflow = useReconStore((s) => s.workflow);
   const theme = useReconStore((s) => s.theme);
   const edgeStyle = useReconStore((s) => s.edgeStyle);
-  const transportMode = useReconStore((s) => s.transportMode);
   const rateLimits = useReconStore((s) => s.rateLimits);
   const auditLogs = useReconStore((s) => s.auditLogs);
-  const user = useReconStore((s) => s.user);
-  const previewMode = useReconStore((s) => s.previewMode);
+  const workspaceId = useReconStore((s) => s.workspaceId);
+  const recoveryKey = useReconStore((s) => s.recoveryKey);
 
   const setTheme = useReconStore((s) => s.setTheme);
   const setEdgeStyle = useReconStore((s) => s.setEdgeStyle);
   const updateScope = useReconStore((s) => s.updateScope);
   const acknowledgeAuthorization = useReconStore((s) => s.acknowledgeAuthorization);
   const updateWorkspaceSettings = useReconStore((s) => s.updateWorkspaceSettings);
-  const register = useReconStore((s) => s.register);
-  const login = useReconStore((s) => s.login);
-  const logout = useReconStore((s) => s.logout);
+  const getRecoveryLink = useReconStore((s) => s.getRecoveryLink);
+  const rotateRecoveryKey = useReconStore((s) => s.rotateRecoveryKey);
   const setToast = useReconStore((s) => s.setToast);
 
-  const [testTarget, setTestTarget] = useState('api.example.com');
-  const [localRates, setLocalRates] = useState(rateLimits);
-  const [authEmail, setAuthEmail] = useState('');
-  const [authPass, setAuthPass] = useState('');
-  const [authTab, setAuthTab] = useState<'register' | 'login'>('register');
+  const [testTarget, setTestTarget] = useState('');
+  const [localRates, setLocalRates] = useState<RateLimitDefaults>(rateLimits);
+  const [showKey, setShowKey] = useState(false);
+  const [confirmRotate, setConfirmRotate] = useState(false);
+  const [rotating, setRotating] = useState(false);
+
+  const rateSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    setLocalRates(rateLimits);
+  }, [rateLimits]);
+
+  useEffect(() => {
+    return () => {
+      if (rateSaveTimerRef.current) clearTimeout(rateSaveTimerRef.current);
+    };
+  }, []);
+
+  const handleRateChange = (key: keyof RateLimitDefaults, value: number) => {
+    const safeVal = Number.isFinite(value) && value > 0 ? Math.floor(value) : 1;
+    const next: RateLimitDefaults = { ...localRates, [key]: safeVal };
+    setLocalRates(next);
+    if (rateSaveTimerRef.current) clearTimeout(rateSaveTimerRef.current);
+    rateSaveTimerRef.current = setTimeout(() => {
+      void updateWorkspaceSettings({ rateLimits: next });
+    }, 800);
+  };
 
   const scopeVerdict = useMemo(() => {
     if (!workflow || !testTarget.trim()) return null;
     return checkTargetInScope(testTarget, workflow.scope);
   }, [workflow, testTarget]);
 
-  const handleAuthSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleCopyKey = async () => {
+    if (!recoveryKey) return;
     try {
-      if (authTab === 'register') await register(authEmail.trim(), authPass);
-      else await login(authEmail.trim(), authPass);
-      setAuthEmail('');
-      setAuthPass('');
-    } catch (err) {
-      setToast({ kind: 'err', message: err instanceof Error ? err.message : 'Authentication failed' });
+      await navigator.clipboard.writeText(recoveryKey);
+      setToast({ kind: 'ok', message: 'Recovery key copied to clipboard.' });
+    } catch {
+      setToast({ kind: 'err', message: 'Clipboard copy failed. Reveal and copy the key manually.' });
     }
   };
+
+  const handleCopyLink = async () => {
+    const link = getRecoveryLink();
+    if (!link) return;
+    try {
+      await navigator.clipboard.writeText(link);
+      setToast({ kind: 'ok', message: 'Recovery link copied to clipboard.' });
+    } catch {
+      setToast({ kind: 'err', message: 'Clipboard copy failed.' });
+    }
+  };
+
+  const handleRotateKey = async () => {
+    setRotating(true);
+    try {
+      await rotateRecoveryKey();
+      setConfirmRotate(false);
+      setShowKey(true);
+    } catch (err) {
+      setToast({
+        kind: 'err',
+        message: err instanceof Error ? err.message : 'Failed to rotate recovery key.',
+      });
+    } finally {
+      setRotating(false);
+    }
+  };
+
+  const maskedKey = recoveryKey
+    ? `${recoveryKey.slice(0, 8)}••••••••••••••••••••••••••••${recoveryKey.slice(-6)}`
+    : 'Not initialized';
 
   return (
     <div className="flex-1 min-h-0 overflow-y-auto p-6">
       <div className="max-w-5xl mx-auto space-y-6">
         <div className="border-b border-[var(--rf-line)] pb-4 flex flex-wrap items-baseline justify-between gap-4">
           <div>
-            <h1 className="text-[18px] font-semibold text-[var(--rf-fg)]">Scope, ethics &amp; workspace settings</h1>
+            <h1 className="text-[18px] font-semibold text-[var(--rf-fg)]">Workspace settings, scope &amp; recovery</h1>
             <p className="mt-1 text-[13px] text-[var(--rf-mut)]">
-              Every target passes strict scope enforcement before any node touches it. All executions are written to an append-only audit log.
+              Changes save automatically to the cloud. Every target passes strict scope enforcement and executions are recorded in an append-only audit log.
             </p>
           </div>
           <div className="flex items-center gap-1 p-1 rounded-md border border-[var(--rf-line)] bg-[var(--rf-panel)]">
@@ -80,7 +141,103 @@ export function SettingsView() {
           </div>
         </div>
 
-        {/* Canvas Appearance: Connector Line Style */}
+        {/* Section 1: Recovery Key & Zero-Knowledge Vault */}
+        <section className="rounded-lg border border-[var(--rf-line)] bg-[var(--rf-panel)] p-5 space-y-4">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h2 className="text-[15px] font-semibold text-[var(--rf-fg)] flex items-center gap-2">
+                <KeyRound className="w-4 h-4 text-[var(--rf-accent)]" aria-hidden="true" />
+                Workspace recovery key
+              </h2>
+              <p className="text-[12.5px] text-[var(--rf-mut)] mt-1 max-w-2xl">
+                No sign-in or account is required. This recovery key is the only credential for your workspace and derives the browser-side encryption key (PBKDF2-SHA256 + AES-256-GCM) for all stored SSH keys, passwords, and API keys.
+              </p>
+            </div>
+            {workspaceId && (
+              <span className="font-mono text-[11px] text-[var(--rf-mut)] bg-[var(--rf-bg)] border border-[var(--rf-line)] rounded px-2 py-1">
+                workspace: {workspaceId}
+              </span>
+            )}
+          </div>
+
+          <div className="rounded-md border border-[var(--rf-warn)]/40 bg-[var(--rf-warn)]/10 px-3.5 py-2.5 text-[12px] text-[var(--rf-fg)]">
+            <strong className="text-[var(--rf-warn)] font-semibold">Zero-knowledge warning:</strong>{' '}
+            The server stores only a salted hash of this key and ciphertext of your server secrets. Anyone with this key can open your workspace, and losing this key means losing access to this workspace and any saved server secrets permanently.
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex-1 min-w-[260px] flex items-center justify-between gap-2 rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-3 py-2 font-mono text-[12px] text-[var(--rf-fg)]">
+              <span className="truncate select-all" data-testid="settings-recovery-key">
+                {showKey ? (recoveryKey ?? 'Not initialized') : maskedKey}
+              </span>
+              <button
+                type="button"
+                onClick={() => setShowKey((v) => !v)}
+                aria-label={showKey ? 'Hide recovery key' : 'Reveal recovery key'}
+                className="p-1 text-[var(--rf-mut)] hover:text-[var(--rf-fg)] shrink-0"
+              >
+                {showKey ? <EyeOff className="w-3.5 h-3.5" aria-hidden="true" /> : <Eye className="w-3.5 h-3.5" aria-hidden="true" />}
+              </button>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => void handleCopyKey()}
+              disabled={!recoveryKey}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] text-[12.5px] font-medium text-[var(--rf-fg)] hover:border-[var(--rf-accent)] disabled:opacity-40"
+            >
+              <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+              Copy recovery key
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void handleCopyLink()}
+              disabled={!recoveryKey}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] text-[12.5px] font-medium text-[var(--rf-fg)] hover:border-[var(--rf-accent)] disabled:opacity-40"
+            >
+              <Link2 className="w-3.5 h-3.5" aria-hidden="true" />
+              Copy recovery link
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setConfirmRotate((v) => !v)}
+              disabled={!recoveryKey || rotating}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] text-[12.5px] font-medium text-[var(--rf-warn)] hover:border-[var(--rf-warn)] disabled:opacity-40"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${rotating ? 'animate-spin' : ''}`} aria-hidden="true" />
+              Rotate recovery key
+            </button>
+          </div>
+
+          {confirmRotate && (
+            <div className="rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] p-3.5 flex flex-wrap items-center justify-between gap-3">
+              <div className="text-[12px] text-[var(--rf-mut)] max-w-xl">
+                Rotating generates a new 256-bit recovery key, re-encrypts every stored server secret in your browser, and invalidates all previous recovery links immediately.
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setConfirmRotate(false)}
+                  className="px-2.5 py-1.5 rounded border border-[var(--rf-line)] text-[12px] text-[var(--rf-mut)] hover:text-[var(--rf-fg)]"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleRotateKey()}
+                  disabled={rotating}
+                  className="px-3 py-1.5 rounded bg-[var(--rf-warn)] text-[#0a0f14] text-[12px] font-semibold disabled:opacity-50"
+                >
+                  {rotating ? 'Rotating…' : 'Confirm rotate key'}
+                </button>
+              </div>
+            </div>
+          )}
+        </section>
+
+        {/* Section 2: Canvas Appearance: Connector Line Style */}
         <section className="rounded-lg border border-[var(--rf-line)] bg-[var(--rf-panel)] p-5 flex flex-wrap items-center justify-between gap-4">
           <div>
             <h2 className="text-[15px] font-semibold text-[var(--rf-fg)]">Canvas connector lines</h2>
@@ -135,12 +292,14 @@ export function SettingsView() {
           </div>
         </section>
 
-        {/* Section 1: Mandatory Scope & Live Tester */}
+        {/* Section 3: Active Workflow Scope Guardrails */}
         {workflow && (
           <section className="rounded-lg border border-[var(--rf-line)] bg-[var(--rf-panel)] p-5 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
-                <h2 className="text-[15px] font-semibold text-[var(--rf-fg)]">Workflow scope guardrails</h2>
+                <h2 className="text-[15px] font-semibold text-[var(--rf-fg)]">
+                  Active workflow scope — <span className="font-mono">{workflow.name}</span>
+                </h2>
                 <p className="text-[12.5px] text-[var(--rf-mut)] mt-0.5">
                   Out-of-scope rules always take precedence over in-scope wildcards. Unmatched hosts are dropped by default.
                 </p>
@@ -178,7 +337,7 @@ export function SettingsView() {
                         .filter(Boolean),
                     })
                   }
-                  placeholder={'*.example.com\nexample.com'}
+                  placeholder={'*.target.tld\ntarget.tld'}
                   className="mt-1 block w-full rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-2.5 py-2 font-mono text-[12px] text-[var(--rf-fg)]"
                 />
               </label>
@@ -195,7 +354,7 @@ export function SettingsView() {
                         .filter(Boolean),
                     })
                   }
-                  placeholder={'admin.example.com\nbilling.example.com'}
+                  placeholder={'admin.target.tld\nbilling.target.tld'}
                   className="mt-1 block w-full rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-2.5 py-2 font-mono text-[12px] text-[var(--rf-fg)]"
                 />
               </label>
@@ -209,7 +368,7 @@ export function SettingsView() {
                   type="text"
                   value={testTarget}
                   onChange={(e) => setTestTarget(e.target.value)}
-                  placeholder="https://admin.example.com/login"
+                  placeholder="https://sub.target.tld/path"
                   className="flex-1 rounded border border-[var(--rf-line)] bg-[var(--rf-bg)] px-2.5 py-1 font-mono text-[12px] text-[var(--rf-fg)]"
                 />
               </label>
@@ -226,42 +385,19 @@ export function SettingsView() {
           </section>
         )}
 
-        {/* Section 2: Execution Transport & Rate-Limit Defaults */}
+        {/* Section 4: Default Rate Limits (Autosaved) */}
         <section className="rounded-lg border border-[var(--rf-line)] bg-[var(--rf-panel)] p-5 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
-              <h2 className="text-[15px] font-semibold text-[var(--rf-fg)]">Execution transport &amp; rate limits</h2>
+              <h2 className="text-[15px] font-semibold text-[var(--rf-fg)]">BYOS execution &amp; rate-limit defaults</h2>
               <p className="text-[12.5px] text-[var(--rf-mut)] mt-0.5">
-                Use MockTransport for zero-network preview and testing, or switch to SshTransport to execute SafeCommands on your own Linux servers over ssh2.
+                Every tool command executes over SSH on servers you own (SshTransport). Edits below autosave to your workspace.
               </p>
             </div>
-            <div className="flex items-center gap-1 p-1 rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)]">
-              <button
-                type="button"
-                onClick={() => void updateWorkspaceSettings({ transportMode: 'mock' })}
-                className={`px-3 py-1 rounded text-[12px] font-mono ${
-                  transportMode === 'mock'
-                    ? 'bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] font-medium'
-                    : 'text-[var(--rf-mut)]'
-                }`}
-              >
-                MockTransport
-              </button>
-              <button
-                type="button"
-                onClick={() => void updateWorkspaceSettings({ transportMode: 'ssh' })}
-                className={`px-3 py-1 rounded text-[12px] font-mono ${
-                  transportMode === 'ssh'
-                    ? 'bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] font-medium'
-                    : 'text-[var(--rf-mut)]'
-                }`}
-              >
-                SshTransport (BYOS)
-              </button>
-            </div>
+            <span className="font-mono text-[11px] text-[var(--rf-mut)]">Autosaves on change</span>
           </div>
 
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-1">
             {(
               [
                 ['subfinderRate', 'subfinder req/s'],
@@ -278,86 +414,17 @@ export function SettingsView() {
                 {label}
                 <input
                   type="number"
+                  min={1}
                   value={localRates[k]}
-                  onChange={(e) => setLocalRates({ ...localRates, [k]: Number(e.target.value) })}
+                  onChange={(e) => handleRateChange(k, Number(e.target.value))}
                   className="mt-1 block w-full rounded border border-[var(--rf-line)] bg-[var(--rf-bg)] px-2.5 py-1.5 font-mono text-[12.5px] text-[var(--rf-fg)] tabular-nums"
                 />
               </label>
             ))}
           </div>
-
-          <div className="flex justify-end">
-            <button
-              type="button"
-              onClick={() => void updateWorkspaceSettings({ rateLimits: localRates })}
-              className="px-3.5 py-1.5 rounded-md bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] text-[12.5px] font-medium"
-            >
-              Save rate-limit defaults
-            </button>
-          </div>
         </section>
 
-        {/* Section 3: Workspace Authentication */}
-        <section className="rounded-lg border border-[var(--rf-line)] bg-[var(--rf-panel)] p-5 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h2 className="text-[15px] font-semibold text-[var(--rf-fg)] flex items-center gap-2">
-                <Lock className="w-4 h-4 text-[var(--rf-mut)]" aria-hidden="true" />
-                Workspace authentication
-              </h2>
-              <p className="text-[12.5px] text-[var(--rf-mut)] mt-0.5">
-                {previewMode
-                  ? 'Running in local preview workspace. Claim an owner account with email and password before sharing or deploying.'
-                  : `Signed in as ${user?.email} (workspace ${user?.workspaceId}). Bearer token is kept strictly in memory.`}
-              </p>
-            </div>
-            {!previewMode && (
-              <button
-                type="button"
-                onClick={() => void logout()}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-[var(--rf-line)] text-[12.5px] text-[var(--rf-fg)] hover:border-[var(--rf-bad)]"
-              >
-                <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
-                Sign out
-              </button>
-            )}
-          </div>
-
-          {previewMode && (
-            <form onSubmit={(e) => void handleAuthSubmit(e)} className="grid grid-cols-1 sm:grid-cols-[1fr_1fr_auto] gap-2.5 pt-2">
-              <input
-                type="email"
-                required
-                value={authEmail}
-                onChange={(e) => setAuthEmail(e.target.value)}
-                placeholder="researcher@team.com"
-                aria-label="Account email"
-                className="rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-2.5 py-1.5 text-[12.5px] text-[var(--rf-fg)]"
-              />
-              <input
-                type="password"
-                required
-                minLength={8}
-                value={authPass}
-                onChange={(e) => setAuthPass(e.target.value)}
-                placeholder="Password (min 8 chars)"
-                aria-label="Account password"
-                className="rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-2.5 py-1.5 text-[12.5px] text-[var(--rf-fg)]"
-              />
-              <div className="flex gap-1.5">
-                <button
-                  type="submit"
-                  onClick={() => setAuthTab('register')}
-                  className="px-3.5 py-1.5 rounded-md bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] text-[12.5px] font-medium whitespace-nowrap"
-                >
-                  Claim workspace
-                </button>
-              </div>
-            </form>
-          )}
-        </section>
-
-        {/* Section 4: Append-Only Audit Log */}
+        {/* Section 5: Append-Only Audit Log */}
         <section className="rounded-lg border border-[var(--rf-line)] bg-[var(--rf-panel)] p-5 space-y-3">
           <div className="flex items-baseline justify-between gap-2">
             <h2 className="text-[15px] font-semibold text-[var(--rf-fg)]">Append-only audit log</h2>
@@ -365,7 +432,7 @@ export function SettingsView() {
           </div>
           {auditLogs.length === 0 ? (
             <div className="text-[12.5px] text-[var(--rf-mut)] py-4">
-              No commands executed yet. Every remote command, onboarding run, and credential rotation is logged here with secrets redacted.
+              No commands executed yet. Every remote command, onboarding run, and recovery-key rotation is logged here with secrets redacted.
             </div>
           ) : (
             <div className="overflow-x-auto max-h-72 overflow-y-auto border border-[var(--rf-line)] rounded-md">

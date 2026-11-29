@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Bell, CalendarClock, CheckCircle2, Plus, ShieldAlert, ShieldCheck, Trash2 } from 'lucide-react';
 import { ScopeEngine } from '../shared/scope';
 import {
@@ -34,10 +34,14 @@ export function WorkflowSettingsPanel() {
   const [authorizedAckAt, setAuthorizedAckAt] = useState<string | null>(null);
   const [authorizedAckBy, setAuthorizedAckBy] = useState<string | null>(null);
   const [testTarget, setTestTarget] = useState('');
-  const [saving, setSaving] = useState(false);
+  const hydratedWorkflowIdRef = useRef<string | null>(null);
+  const dirtyRef = useRef(false);
 
   useEffect(() => {
     if (!workflow) return;
+    if (hydratedWorkflowIdRef.current === workflow.id && dirtyRef.current) return;
+    hydratedWorkflowIdRef.current = workflow.id;
+    dirtyRef.current = false;
     const s = workflow.settings;
     setName(workflow.name);
     setTargetLabel(workflow.targetLabel ?? '');
@@ -86,27 +90,10 @@ export function WorkflowSettingsPanel() {
     [schedule, scheduleValidation.valid],
   );
 
-  if (!workflow) return null;
-
-  const handleToggleAuthorized = (checked: boolean) => {
-    setAuthorized(checked);
-    if (checked) {
-      setAuthorizedAckAt(new Date().toISOString());
-      setAuthorizedAckBy(user?.email ?? 'researcher@reconflow.local');
-    } else {
-      setAuthorizedAckAt(null);
-      setAuthorizedAckBy(null);
-    }
-  };
-
-  const handleSave = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!scheduleValidation.valid) {
-      setToast({ kind: 'err', message: scheduleValidation.error ?? 'Invalid schedule expression' });
-      return;
-    }
-    setSaving(true);
-    try {
+  // Automatic debounced cloud save (800ms) — zero Save buttons anywhere
+  useEffect(() => {
+    if (!workflow || !dirtyRef.current || !scheduleValidation.valid) return;
+    const timer = window.setTimeout(() => {
       const settings: WorkflowSettings = {
         scopeIn: parsedIn,
         scopeOut: parsedOut,
@@ -118,43 +105,89 @@ export function WorkflowSettingsPanel() {
         notifyOnNew,
         notifyChannels,
         authorizedAckAt: authorized ? (authorizedAckAt ?? new Date().toISOString()) : null,
-        authorizedAckBy: authorized ? (authorizedAckBy ?? user?.email ?? 'researcher@reconflow.local') : null,
+        authorizedAckBy: authorized ? (authorizedAckBy ?? user?.email ?? 'workspace-owner') : null,
         defaultServerId: defaultServerId || null,
       };
-      await saveWorkflowSettings(workflow.id, {
-        name: name.trim() || workflow.name,
-        targetLabel: targetLabel.trim(),
-        description,
-        settings,
-      });
-    } catch (err) {
-      setToast({ kind: 'err', message: err instanceof Error ? err.message : 'Failed to save workflow settings' });
-    } finally {
-      setSaving(false);
+      void saveWorkflowSettings(
+        workflow.id,
+        {
+          name: name.trim() || workflow.name,
+          targetLabel: targetLabel.trim(),
+          description,
+          settings,
+        },
+        { silent: true },
+      )
+        .then(() => {
+          dirtyRef.current = false;
+        })
+        .catch((err) => {
+          setToast({ kind: 'err', message: err instanceof Error ? err.message : 'Failed to autosave workflow settings' });
+        });
+    }, 800);
+    return () => window.clearTimeout(timer);
+  }, [
+    workflow,
+    name,
+    targetLabel,
+    description,
+    parsedIn,
+    parsedOut,
+    defaultRate,
+    concurrencyPerServer,
+    nodeTimeoutMin,
+    runTimeoutMin,
+    schedule,
+    scheduleValidation.valid,
+    notifyOnNew,
+    notifyChannels,
+    authorized,
+    authorizedAckAt,
+    authorizedAckBy,
+    defaultServerId,
+    user?.email,
+    saveWorkflowSettings,
+    setToast,
+  ]);
+
+  if (!workflow) return null;
+
+  const markDirty = () => {
+    dirtyRef.current = true;
+  };
+
+  const handleToggleAuthorized = (checked: boolean) => {
+    markDirty();
+    setAuthorized(checked);
+    if (checked) {
+      setAuthorizedAckAt(new Date().toISOString());
+      setAuthorizedAckBy(user?.email ?? 'workspace-owner');
+    } else {
+      setAuthorizedAckAt(null);
+      setAuthorizedAckBy(null);
     }
   };
 
   const addChannel = () => {
+    markDirty();
     setNotifyChannels([...notifyChannels, { type: 'slack', enabled: true, endpointUrl: '' }]);
   };
 
   return (
     <div className="flex-1 min-h-0 overflow-y-auto bg-[var(--rf-bg)] p-6" data-testid="workflow-settings-panel">
-      <form onSubmit={(e) => void handleSave(e)} className="max-w-4xl mx-auto space-y-6 pb-10">
+      <div
+        onInput={markDirty}
+        onChange={markDirty}
+        className="max-w-4xl mx-auto space-y-6 pb-10"
+      >
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--rf-line)] pb-4">
           <div>
             <h2 className="text-[16px] font-semibold text-[var(--rf-fg)]">Workflow settings</h2>
             <p className="mt-0.5 text-[12.5px] text-[var(--rf-mut)]">
-              Settings are snapshotted into every run so in-flight jobs remain isolated if you edit this workflow later.
+              Changes save automatically to cloud and are snapshotted into every run so in-flight jobs stay isolated.
             </p>
           </div>
-          <button
-            type="submit"
-            disabled={saving || !scheduleValidation.valid}
-            className="px-4 py-1.5 rounded-md bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] text-[13px] font-medium hover:brightness-105 disabled:opacity-50"
-          >
-            {saving ? 'Saving...' : 'Save workflow settings'}
-          </button>
+          <span className="font-mono text-[11px] text-[var(--rf-mut)]">Autosaves on change</span>
         </div>
 
         {/* Authorization Guardrail */}
@@ -374,7 +407,10 @@ export function WorkflowSettingsPanel() {
               <button
                 key={preset.id}
                 type="button"
-                onClick={() => setSchedule(preset.cron)}
+                onClick={() => {
+                  markDirty();
+                  setSchedule(preset.cron);
+                }}
                 className={`px-3 py-1 rounded-md border text-[12px] transition-colors ${
                   schedule === preset.cron
                     ? 'border-[var(--rf-accent)] bg-[var(--rf-panel2)] text-[var(--rf-fg)]'
@@ -472,7 +508,10 @@ export function WorkflowSettingsPanel() {
                   />
                   <button
                     type="button"
-                    onClick={() => setNotifyChannels(notifyChannels.filter((_, i) => i !== idx))}
+                    onClick={() => {
+                      markDirty();
+                      setNotifyChannels(notifyChannels.filter((_, i) => i !== idx));
+                    }}
                     aria-label="Remove notification channel"
                     className="p-1.5 rounded text-[var(--rf-mut)] hover:text-[var(--rf-bad)]"
                   >
@@ -483,7 +522,7 @@ export function WorkflowSettingsPanel() {
             </div>
           )}
         </section>
-      </form>
+      </div>
     </div>
   );
 }

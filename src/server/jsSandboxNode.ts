@@ -1,21 +1,49 @@
 import vm from 'node:vm';
-import { validateReturnedItems, type SandboxContext, type SandboxResult } from '../shared/jsSandbox';
+import {
+  fromItemEnvelope,
+  toItemEnvelope,
+  validateJsOutput,
+  type ItemEnvelope,
+} from '../shared/envelope';
+import type { SandboxContext, SandboxLogLine, SandboxResult } from '../shared/jsSandbox';
 import type { ReconItem } from '../shared/types';
+
+function toEnvelopes(list: ReconItem[] | ItemEnvelope[]): ItemEnvelope[] {
+  return list.map((entry) => ('key' in entry && 'kind' in entry ? toItemEnvelope(entry as ReconItem) : (entry as ItemEnvelope)));
+}
 
 /**
  * Server-side Node VM sandbox (no filesystem, no network, no process/require, 5s hard timeout).
+ * Uses the exact same canonical item envelope and 5-step validator as the browser Web Worker sandbox.
  */
 export async function runJsInNodeSandbox(code: string, ctx: SandboxContext): Promise<SandboxResult> {
   const started = Date.now();
   const timeoutMs = Math.min(Math.max(ctx.timeoutMs ?? 5000, 100), 5000);
-  const logs: string[] = [];
+  const structuredLogs: SandboxLogLine[] = [];
+  const pushLog = (level: 'log' | 'warn' | 'error', args: unknown[]) => {
+    const text = args
+      .map((a) => {
+        if (typeof a === 'string') return a;
+        try {
+          return JSON.stringify(a);
+        } catch {
+          return String(a);
+        }
+      })
+      .join(' ');
+    structuredLogs.push({ ts: new Date().toISOString(), level, text });
+  };
 
-  const clonedItems = JSON.parse(JSON.stringify(ctx.items)) as ReconItem[];
-  const clonedOutputs = JSON.parse(JSON.stringify(ctx.nodeOutputs ?? {})) as Record<string, ReconItem[]>;
+  const clonedItems = JSON.parse(JSON.stringify(toEnvelopes(ctx.items))) as ItemEnvelope[];
+  const clonedOutputs: Record<string, { items: ItemEnvelope[] }> = {};
+  for (const [k, v] of Object.entries(ctx.nodeOutputs ?? {})) {
+    clonedOutputs[k] = { items: JSON.parse(JSON.stringify(toEnvelopes(v))) as ItemEnvelope[] };
+  }
 
   const sandbox = Object.create(null) as Record<string, unknown>;
   sandbox.items = clonedItems;
   sandbox.$input = Object.freeze({
+    items: clonedItems,
     all: () => clonedItems,
     first: () => clonedItems[0] ?? null,
     count: () => clonedItems.length,
@@ -46,11 +74,29 @@ export async function runJsInNodeSandbox(code: string, ctx: SandboxContext): Pro
         return val;
       }
     },
+    getRootDomain: (val: string) => {
+      try {
+        const host = new URL(val.includes('://') ? val : `https://${val}`).hostname.toLowerCase();
+        const parts = host.split('.');
+        return parts.length >= 2 ? parts.slice(-2).join('.') : host;
+      } catch {
+        return val;
+      }
+    },
+    groupBy: <T>(arr: T[], fn: (x: T) => string) => {
+      const out: Record<string, T[]> = {};
+      for (const x of arr) {
+        const k = String(fn(x));
+        if (!out[k]) out[k] = [];
+        out[k].push(x);
+      }
+      return out;
+    },
   });
   sandbox.console = Object.freeze({
-    log: (...args: unknown[]) => logs.push(args.map((a) => (typeof a === 'object' ? JSON.stringify(a) : String(a))).join(' ')),
-    warn: (...args: unknown[]) => logs.push(`[warn] ${args.map(String).join(' ')}`),
-    error: (...args: unknown[]) => logs.push(`[err] ${args.map(String).join(' ')}`),
+    log: (...args: unknown[]) => pushLog('log', args),
+    warn: (...args: unknown[]) => pushLog('warn', args),
+    error: (...args: unknown[]) => pushLog('error', args),
   });
   sandbox.URL = URL;
 
@@ -61,11 +107,21 @@ export async function runJsInNodeSandbox(code: string, ctx: SandboxContext): Pro
   const wrapped = `(function() { "use strict";\n${code}\n})()`;
   const script = new vm.Script(wrapped, { filename: 'reconflow-sandbox.js' });
   const result = script.runInContext(context, { timeout: timeoutMs });
-  const items = validateReturnedItems(result);
+  const validation = validateJsOutput(result, {
+    defaultSource: ctx.sourceName ?? 'javascript',
+  });
+  if (!validation.valid) {
+    throw new Error(validation.errors[0]?.message ?? 'JavaScript node returned invalid JSON output.');
+  }
 
+  const items = validation.envelopes.map((env) => fromItemEnvelope(env, ctx.sourceName ?? 'javascript'));
   return {
     items,
-    logs,
+    envelopes: validation.envelopes,
+    logs: structuredLogs.map((l) => (l.level === 'log' ? l.text : `[${l.level}] ${l.text}`)),
+    structuredLogs,
     durationMs: Date.now() - started,
+    sizeBytes: validation.sizeBytes,
+    validation,
   };
 }

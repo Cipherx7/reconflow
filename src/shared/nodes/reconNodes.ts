@@ -6,6 +6,13 @@ import {
   GauConfigSchema,
 } from '../schemas';
 import {
+  AmassEnvelopeSchema,
+  DnsreconEnvelopeSchema,
+  GauEnvelopeSchema,
+  SubfinderEnvelopeSchema,
+  TheHarvesterEnvelopeSchema,
+} from '../envelope';
+import {
   buildSafeCommand,
   isValidAsn,
   isValidDomain,
@@ -42,6 +49,10 @@ export const subfinderNode: ReconNodePlugin<SubfinderCfg> = {
   category: 'Recon',
   label: 'subfinder',
   description: 'Passive subdomain discovery across public certificate and OSINT sources.',
+  docs: {
+    man: 'https://docs.projectdiscovery.io/opensource/subfinder/overview',
+    isExternal: true,
+  },
   requiresServer: true,
   tool: {
     binary: 'subfinder',
@@ -115,36 +126,80 @@ export const subfinderNode: ReconNodePlugin<SubfinderCfg> = {
       timeoutSec: cfg.timeoutSec,
     });
   },
-  async *parseOutput(stdout, sourceNode) {
+  async *parseOutput(stdout, sourceNode, options) {
     const seen = new Set<string>();
     for await (const rawLine of stdout) {
       const line = rawLine.trim();
       if (!line) continue;
       let host = '';
-      let subSource = sourceNode;
+      let providerSources: string[] = [];
+      let ip: string | undefined;
+
       if (line.startsWith('{')) {
         try {
-          const parsed = JSON.parse(line) as { host?: unknown; source?: unknown };
+          const parsed = JSON.parse(line) as {
+            host?: unknown;
+            source?: unknown;
+            sources?: unknown;
+            ip?: unknown;
+          };
           if (typeof parsed.host === 'string') host = parsed.host.trim().toLowerCase();
-          if (typeof parsed.source === 'string') subSource = `${sourceNode}:${parsed.source}`;
+          if (Array.isArray(parsed.sources)) {
+            providerSources = parsed.sources.map(String).filter(Boolean);
+          } else if (typeof parsed.source === 'string' && parsed.source.trim()) {
+            providerSources = [parsed.source.trim()];
+          }
+          if (typeof parsed.ip === 'string' && parsed.ip.trim()) {
+            ip = parsed.ip.trim();
+          }
         } catch {
+          options?.onMalformedLine?.(line, 'Invalid JSON line from subfinder');
           continue;
         }
-      } else {
+      } else if (isValidDomain(line.toLowerCase())) {
         host = line.toLowerCase();
+      } else {
+        options?.onMalformedLine?.(line, 'Unrecognized non-JSON line from subfinder');
+        continue;
       }
-      if (!host || !isValidDomain(host)) continue;
+
+      if (!host || !isValidDomain(host)) {
+        options?.onMalformedLine?.(line, 'Invalid hostname in subfinder output');
+        continue;
+      }
+
       const key = `subdomain:${host}`;
       if (seen.has(key)) continue;
       seen.add(key);
+
+      const firstSeen = new Date().toISOString();
+      const meta = {
+        sources: providerSources.length > 0 ? providerSources : [sourceNode],
+        ...(ip ? { ip } : {}),
+      };
+      const envelope = SubfinderEnvelopeSchema.safeParse({
+        type: 'subdomain',
+        value: host,
+        source: sourceNode,
+        firstSeen,
+        meta,
+      });
+      if (!envelope.success) {
+        options?.onMalformedLine?.(line, envelope.error.issues[0]?.message);
+        continue;
+      }
+
       yield {
         key,
         kind: 'subdomain',
-        value: host,
-        rootDomain: extractRootDomain(host),
-        source: subSource,
-        sources: [sourceNode],
-        firstSeen: new Date().toISOString(),
+        type: 'subdomain',
+        value: envelope.data.value,
+        rootDomain: extractRootDomain(envelope.data.value),
+        source: envelope.data.source,
+        sources: [sourceNode, ...providerSources.map((p) => `${sourceNode}:${p}`)],
+        firstSeen: envelope.data.firstSeen,
+        meta: envelope.data.meta,
+        metadata: ip ? { ip } : undefined,
       };
     }
   },
@@ -155,6 +210,10 @@ export const amassNode: ReconNodePlugin<AmassCfg> = {
   category: 'Recon',
   label: 'amass',
   description: 'Subdomain discovery and asset relationship mapping (passive by default, brute off).',
+  docs: {
+    man: 'https://github.com/owasp-amass/amass',
+    isExternal: true,
+  },
   requiresServer: true,
   tool: {
     binary: 'amass',
@@ -235,12 +294,62 @@ export const amassNode: ReconNodePlugin<AmassCfg> = {
       timeoutSec: cfg.timeoutMin * 60 + 30,
     });
   },
-  async *parseOutput(stdout, sourceNode) {
+  async *parseOutput(stdout, sourceNode, options) {
     const seen = new Set<string>();
     const edgeRe = /^([^\s]+)\s+\(([^)]+)\)\s+-->\s+([a-z0-9_]+)\s+-->\s+([^\s]+)\s+\(([^)]+)\)$/i;
+
     for await (const rawLine of stdout) {
       const line = rawLine.trim();
-      if (!line || line.startsWith('The enumeration')) continue;
+      if (!line || line.startsWith('The enumeration') || line.startsWith('OWASP Amass')) continue;
+
+      if (line.startsWith('{')) {
+        try {
+          const parsed = JSON.parse(line) as {
+            name?: unknown;
+            sources?: unknown;
+            addresses?: Array<{ ip?: unknown }>;
+          };
+          const host = typeof parsed.name === 'string' ? parsed.name.trim().toLowerCase() : '';
+          if (!host || !isValidDomain(host)) {
+            options?.onMalformedLine?.(line, 'Missing valid hostname in amass JSON');
+            continue;
+          }
+          const key = `subdomain:${host}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          const sources = Array.isArray(parsed.sources) ? parsed.sources.map(String).filter(Boolean) : [sourceNode];
+          const ip =
+            Array.isArray(parsed.addresses) && typeof parsed.addresses[0]?.ip === 'string'
+              ? parsed.addresses[0].ip
+              : undefined;
+          const env = AmassEnvelopeSchema.safeParse({
+            type: 'subdomain',
+            value: host,
+            source: sourceNode,
+            firstSeen: new Date().toISOString(),
+            meta: { sources, ...(ip ? { ip } : {}) },
+          });
+          if (!env.success) {
+            options?.onMalformedLine?.(line, env.error.issues[0]?.message);
+            continue;
+          }
+          yield {
+            key,
+            kind: 'subdomain',
+            type: 'subdomain',
+            value: env.data.value,
+            rootDomain: extractRootDomain(env.data.value),
+            source: env.data.source,
+            sources: [sourceNode, ...sources],
+            firstSeen: env.data.firstSeen,
+            meta: env.data.meta,
+            metadata: ip ? { ip } : undefined,
+          };
+        } catch {
+          options?.onMalformedLine?.(line, 'Invalid JSON line from amass');
+        }
+        continue;
+      }
 
       const edgeMatch = edgeRe.exec(line);
       if (edgeMatch) {
@@ -248,59 +357,67 @@ export const amassNode: ReconNodePlugin<AmassCfg> = {
         if (!srcVal || !dstVal || !relation) continue;
         const srcClean = srcVal.toLowerCase();
         const dstClean = dstVal.toLowerCase();
-        const edgeKey = `graph:${srcClean}:${relation}:${dstClean}`;
-        if (!seen.has(edgeKey)) {
-          seen.add(edgeKey);
-          yield {
-            key: edgeKey,
-            kind: 'graph_edge',
-            value: srcClean,
-            rootDomain: extractRootDomain(srcClean),
-            source: sourceNode,
-            sources: [sourceNode],
-            firstSeen: new Date().toISOString(),
-            metadata: { relation, targetNode: dstClean, recordType: dstType },
-          };
-        }
+        const ip = isValidIpOrCidr(dstClean) ? dstClean : undefined;
+
         if (isValidDomain(srcClean) && !seen.has(`subdomain:${srcClean}`)) {
           seen.add(`subdomain:${srcClean}`);
-          yield {
-            key: `subdomain:${srcClean}`,
-            kind: 'subdomain',
+          const env = AmassEnvelopeSchema.safeParse({
+            type: 'subdomain',
             value: srcClean,
-            rootDomain: extractRootDomain(srcClean),
             source: sourceNode,
-            sources: [sourceNode],
             firstSeen: new Date().toISOString(),
-          };
-        }
-        if (isValidIpOrCidr(dstClean) && !seen.has(`ip:${dstClean}`)) {
-          seen.add(`ip:${dstClean}`);
-          yield {
-            key: `ip:${dstClean}`,
-            kind: 'ip',
-            value: dstClean,
-            rootDomain: extractRootDomain(srcClean),
-            source: sourceNode,
-            sources: [sourceNode],
-            firstSeen: new Date().toISOString(),
-          };
+            meta: {
+              sources: [sourceNode],
+              ...(ip ? { ip } : {}),
+              relation,
+              targetNode: dstClean,
+              recordType: dstType,
+            },
+          });
+          if (env.success) {
+            yield {
+              key: `subdomain:${srcClean}`,
+              kind: 'subdomain',
+              type: 'subdomain',
+              value: env.data.value,
+              rootDomain: extractRootDomain(srcClean),
+              source: env.data.source,
+              sources: [sourceNode],
+              firstSeen: env.data.firstSeen,
+              meta: env.data.meta,
+              metadata: { relation, targetNode: dstClean, recordType: dstType, ...(ip ? { ip } : {}) },
+            };
+          }
         }
         continue;
       }
 
       const host = line.toLowerCase();
-      if (isValidDomain(host) && !seen.has(`subdomain:${host}`)) {
+      if (isValidDomain(host)) {
+        if (seen.has(`subdomain:${host}`)) continue;
         seen.add(`subdomain:${host}`);
-        yield {
-          key: `subdomain:${host}`,
-          kind: 'subdomain',
+        const env = AmassEnvelopeSchema.safeParse({
+          type: 'subdomain',
           value: host,
-          rootDomain: extractRootDomain(host),
           source: sourceNode,
-          sources: [sourceNode],
           firstSeen: new Date().toISOString(),
-        };
+          meta: { sources: [sourceNode] },
+        });
+        if (env.success) {
+          yield {
+            key: `subdomain:${host}`,
+            kind: 'subdomain',
+            type: 'subdomain',
+            value: env.data.value,
+            rootDomain: extractRootDomain(host),
+            source: env.data.source,
+            sources: [sourceNode],
+            firstSeen: env.data.firstSeen,
+            meta: env.data.meta,
+          };
+        }
+      } else {
+        options?.onMalformedLine?.(line, 'Unrecognized line from amass');
       }
     }
   },
@@ -311,6 +428,10 @@ export const dnsreconNode: ReconNodePlugin<DnsreconCfg> = {
   category: 'Recon',
   label: 'dnsrecon',
   description: 'DNS enumeration (A, AAAA, MX, NS, TXT, SOA, SRV, CNAME) and zone-transfer checks.',
+  docs: {
+    man: 'https://github.com/darkoperator/dnsrecon',
+    isExternal: true,
+  },
   requiresServer: true,
   tool: {
     binary: 'dnsrecon',
@@ -364,16 +485,86 @@ export const dnsreconNode: ReconNodePlugin<DnsreconCfg> = {
       timeoutSec: cfg.timeoutSec,
     });
   },
-  async *parseOutput(stdout, sourceNode) {
+  async *parseOutput(stdout, sourceNode, options) {
     const seen = new Set<string>();
     const recRe = /\[\*\]\s+(A|AAAA|MX|NS|TXT|SOA|SRV|CNAME)\s+([^\s]+)\s+(.+)$/i;
     const jsonBuffer: string[] = [];
+    const allowedRecordTypes = new Set(['A', 'AAAA', 'MX', 'NS', 'TXT', 'SOA', 'SRV', 'CNAME']);
+
+    const emitRecord = (
+      recordType: string,
+      host: string,
+      target: string,
+      ttl?: number,
+    ): ReconItem | null => {
+      const key = `dns:${recordType}:${host}:${target}`;
+      if (seen.has(key)) return null;
+      seen.add(key);
+      const env = DnsreconEnvelopeSchema.safeParse({
+        type: 'dns_record',
+        value: host,
+        source: sourceNode,
+        firstSeen: new Date().toISOString(),
+        meta: {
+          recordType,
+          target,
+          ...(typeof ttl === 'number' && Number.isFinite(ttl) ? { ttl } : {}),
+        },
+      });
+      if (!env.success) {
+        options?.onMalformedLine?.(`${recordType} ${host} ${target}`, env.error.issues[0]?.message);
+        return null;
+      }
+      return {
+        key,
+        kind: 'dns_record',
+        type: 'dns_record',
+        value: env.data.value,
+        rootDomain: extractRootDomain(host),
+        source: env.data.source,
+        sources: [sourceNode],
+        firstSeen: env.data.firstSeen,
+        meta: env.data.meta,
+        metadata: {
+          recordType,
+          recordValue: target,
+          ip: recordType === 'A' || recordType === 'AAAA' ? target : undefined,
+        },
+      };
+    };
 
     for await (const rawLine of stdout) {
       const line = rawLine.trim();
       if (!line) continue;
-      if (line.startsWith('[') || line.startsWith('{') || jsonBuffer.length > 0) {
+      if (line.startsWith('[') && !line.startsWith('[*]') && !line.startsWith('[-]')) {
         jsonBuffer.push(line);
+        continue;
+      }
+      if (jsonBuffer.length > 0) {
+        jsonBuffer.push(line);
+        continue;
+      }
+      if (line.startsWith('{')) {
+        try {
+          const rec = JSON.parse(line) as Record<string, unknown>;
+          const recordType = String(rec.type ?? '').toUpperCase();
+          if (recordType === 'SCANINFO') continue;
+          if (!allowedRecordTypes.has(recordType)) {
+            options?.onMalformedLine?.(line, 'Unsupported DNS record type');
+            continue;
+          }
+          const host = String(rec.name ?? rec.domain ?? '').toLowerCase().replace(/\.$/, '');
+          const val = String(rec.address ?? rec.exchange ?? rec.target ?? rec.strings ?? rec.mname ?? '').trim();
+          const ttl = typeof rec.ttl === 'number' ? rec.ttl : undefined;
+          if (!host || !val) {
+            options?.onMalformedLine?.(line, 'Missing name or target in dnsrecon JSON');
+            continue;
+          }
+          const item = emitRecord(recordType, host, val, ttl);
+          if (item) yield item;
+        } catch {
+          options?.onMalformedLine?.(line, 'Invalid JSON line from dnsrecon');
+        }
         continue;
       }
       const m = recRe.exec(line);
@@ -381,49 +572,39 @@ export const dnsreconNode: ReconNodePlugin<DnsreconCfg> = {
         const recordType = m[1].toUpperCase();
         const host = m[2].toLowerCase().replace(/\.$/, '');
         const val = m[3].trim();
-        const key = `dns:${recordType}:${host}:${val}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        yield {
-          key,
-          kind: 'dns_record',
-          value: host,
-          rootDomain: extractRootDomain(host),
-          source: sourceNode,
-          sources: [sourceNode],
-          firstSeen: new Date().toISOString(),
-          metadata: { recordType, recordValue: val, ip: recordType === 'A' || recordType === 'AAAA' ? val : undefined },
-        };
+        const item = emitRecord(recordType, host, val);
+        if (item) yield item;
+      } else if (!line.startsWith('[*]') && !line.startsWith('[-]')) {
+        options?.onMalformedLine?.(line, 'Unrecognized line from dnsrecon');
       }
     }
 
     if (jsonBuffer.length > 0) {
       try {
         const parsed = JSON.parse(jsonBuffer.join('\n')) as Array<Record<string, unknown>>;
-        if (Array.isArray(parsed)) {
+        if (!Array.isArray(parsed)) {
+          options?.onMalformedLine?.(jsonBuffer[0] ?? '', 'Expected JSON array from dnsrecon');
+        } else {
           for (const rec of parsed) {
             const recordType = String(rec.type ?? '').toUpperCase();
-            if (!['A', 'AAAA', 'MX', 'NS', 'TXT', 'SOA', 'SRV', 'CNAME'].includes(recordType)) continue;
+            if (recordType === 'SCANINFO') continue;
+            if (!allowedRecordTypes.has(recordType)) {
+              options?.onMalformedLine?.(JSON.stringify(rec), 'Unsupported or missing DNS record type');
+              continue;
+            }
             const host = String(rec.name ?? rec.domain ?? '').toLowerCase().replace(/\.$/, '');
             const val = String(rec.address ?? rec.exchange ?? rec.target ?? rec.strings ?? rec.mname ?? '').trim();
-            if (!host || !val) continue;
-            const key = `dns:${recordType}:${host}:${val}`;
-            if (seen.has(key)) continue;
-            seen.add(key);
-            yield {
-              key,
-              kind: 'dns_record',
-              value: host,
-              rootDomain: extractRootDomain(host),
-              source: sourceNode,
-              sources: [sourceNode],
-              firstSeen: new Date().toISOString(),
-              metadata: { recordType, recordValue: val, ip: recordType === 'A' || recordType === 'AAAA' ? val : undefined },
-            };
+            const ttl = typeof rec.ttl === 'number' ? rec.ttl : undefined;
+            if (!host || !val) {
+              options?.onMalformedLine?.(JSON.stringify(rec), 'Missing name or target in dnsrecon JSON');
+              continue;
+            }
+            const item = emitRecord(recordType, host, val, ttl);
+            if (item) yield item;
           }
         }
       } catch {
-        // Ignore malformed trailing JSON fragments
+        options?.onMalformedLine?.(jsonBuffer[0] ?? '', 'Malformed JSON array from dnsrecon');
       }
     }
   },
@@ -434,6 +615,10 @@ export const theHarvesterNode: ReconNodePlugin<TheHarvesterCfg> = {
   category: 'Recon',
   label: 'theHarvester',
   description: 'Gather emails, subdomains, and IPs from public OSINT engines.',
+  docs: {
+    man: 'https://github.com/laramies/theHarvester',
+    isExternal: true,
+  },
   requiresServer: true,
   tool: {
     binary: 'theHarvester',
@@ -492,14 +677,22 @@ export const theHarvesterNode: ReconNodePlugin<TheHarvesterCfg> = {
       timeoutSec: cfg.timeoutSec,
     });
   },
-  async *parseOutput(stdout, sourceNode) {
+  async *parseOutput(stdout, sourceNode, options) {
     const seen = new Set<string>();
     const emailRe = /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/;
     let section: 'none' | 'emails' | 'hosts' | 'ips' = 'none';
+    let currentEngine = 'osint';
 
     for await (const rawLine of stdout) {
       const line = rawLine.trim();
       if (!line || line.startsWith('---') || line.startsWith('*')) continue;
+
+      const engineMatch = /\[\*\]\s+Searching\s+([a-zA-Z0-9._-]+)/i.exec(line);
+      if (engineMatch?.[1]) {
+        currentEngine = engineMatch[1].toLowerCase();
+        continue;
+      }
+
       if (line.includes('Emails found:')) {
         section = 'emails';
         continue;
@@ -512,59 +705,165 @@ export const theHarvesterNode: ReconNodePlugin<TheHarvesterCfg> = {
         section = 'ips';
         continue;
       }
+      if (line.startsWith('[*]') || line.startsWith('[')) continue;
+
+      if (line.startsWith('{')) {
+        try {
+          const obj = JSON.parse(line) as {
+            emails?: unknown[];
+            hosts?: unknown[];
+            ips?: unknown[];
+            source?: unknown;
+          };
+          const engine = typeof obj.source === 'string' && obj.source ? obj.source : currentEngine;
+          for (const e of Array.isArray(obj.emails) ? obj.emails : []) {
+            const val = String(e).trim().toLowerCase();
+            if (!emailRe.test(val) || seen.has(`email:${val}`)) continue;
+            seen.add(`email:${val}`);
+            const env = TheHarvesterEnvelopeSchema.safeParse({
+              type: 'email',
+              value: val,
+              source: sourceNode,
+              firstSeen: new Date().toISOString(),
+              meta: { sourceEngine: engine },
+            });
+            if (env.success) {
+              yield {
+                key: `email:${val}`,
+                kind: 'email',
+                type: 'email',
+                value: env.data.value,
+                rootDomain: extractRootDomain(val),
+                source: env.data.source,
+                sources: [sourceNode],
+                firstSeen: env.data.firstSeen,
+                meta: env.data.meta,
+              };
+            }
+          }
+          for (const h of Array.isArray(obj.hosts) ? obj.hosts : []) {
+            const [hostPart, ipPart] = String(h).split(':');
+            const host = (hostPart ?? '').trim().toLowerCase();
+            if (!isValidDomain(host) || seen.has(`subdomain:${host}`)) continue;
+            seen.add(`subdomain:${host}`);
+            const env = TheHarvesterEnvelopeSchema.safeParse({
+              type: 'subdomain',
+              value: host,
+              source: sourceNode,
+              firstSeen: new Date().toISOString(),
+              meta: { sourceEngine: engine, ...(ipPart && isValidIpOrCidr(ipPart) ? { ip: ipPart } : {}) },
+            });
+            if (env.success) {
+              yield {
+                key: `subdomain:${host}`,
+                kind: 'subdomain',
+                type: 'subdomain',
+                value: env.data.value,
+                rootDomain: extractRootDomain(host),
+                source: env.data.source,
+                sources: [sourceNode],
+                firstSeen: env.data.firstSeen,
+                meta: env.data.meta,
+                metadata: ipPart && isValidIpOrCidr(ipPart) ? { ip: ipPart } : undefined,
+              };
+            }
+          }
+        } catch {
+          options?.onMalformedLine?.(line, 'Invalid JSON line from theHarvester');
+        }
+        continue;
+      }
 
       if (emailRe.test(line)) {
         const val = line.toLowerCase();
         const key = `email:${val}`;
         if (!seen.has(key)) {
           seen.add(key);
-          yield {
-            key,
-            kind: 'email',
+          const env = TheHarvesterEnvelopeSchema.safeParse({
+            type: 'email',
             value: val,
-            rootDomain: extractRootDomain(val),
             source: sourceNode,
-            sources: [sourceNode],
             firstSeen: new Date().toISOString(),
-          };
+            meta: { sourceEngine: currentEngine },
+          });
+          if (env.success) {
+            yield {
+              key,
+              kind: 'email',
+              type: 'email',
+              value: env.data.value,
+              rootDomain: extractRootDomain(val),
+              source: env.data.source,
+              sources: [sourceNode],
+              firstSeen: env.data.firstSeen,
+              meta: env.data.meta,
+            };
+          }
         }
         continue;
       }
 
       if (section === 'ips' && isValidIpOrCidr(line)) {
-        const key = `ip:${line}`;
+        const key = `host:${line}`;
         if (!seen.has(key)) {
           seen.add(key);
-          yield {
-            key,
-            kind: 'ip',
+          const env = TheHarvesterEnvelopeSchema.safeParse({
+            type: 'host',
             value: line,
             source: sourceNode,
-            sources: [sourceNode],
             firstSeen: new Date().toISOString(),
-          };
+            meta: { sourceEngine: currentEngine, ip: line },
+          });
+          if (env.success) {
+            yield {
+              key: `ip:${line}`,
+              kind: 'ip',
+              type: 'host',
+              value: env.data.value,
+              source: env.data.source,
+              sources: [sourceNode],
+              firstSeen: env.data.firstSeen,
+              meta: env.data.meta,
+              metadata: { ip: line },
+            };
+          }
         }
         continue;
       }
 
-      // theHarvester host lines can be `sub.example.com:93.184.216.34`
       const [hostPart, ipPart] = line.split(':');
       const host = (hostPart ?? '').trim().toLowerCase();
       if (section === 'hosts' && isValidDomain(host)) {
         const key = `subdomain:${host}`;
         if (!seen.has(key)) {
           seen.add(key);
-          yield {
-            key,
-            kind: 'subdomain',
+          const env = TheHarvesterEnvelopeSchema.safeParse({
+            type: 'subdomain',
             value: host,
-            rootDomain: extractRootDomain(host),
             source: sourceNode,
-            sources: [sourceNode],
             firstSeen: new Date().toISOString(),
-            metadata: ipPart && isValidIpOrCidr(ipPart) ? { ip: ipPart } : undefined,
-          };
+            meta: {
+              sourceEngine: currentEngine,
+              ...(ipPart && isValidIpOrCidr(ipPart) ? { ip: ipPart } : {}),
+            },
+          });
+          if (env.success) {
+            yield {
+              key,
+              kind: 'subdomain',
+              type: 'subdomain',
+              value: env.data.value,
+              rootDomain: extractRootDomain(host),
+              source: env.data.source,
+              sources: [sourceNode],
+              firstSeen: env.data.firstSeen,
+              meta: env.data.meta,
+              metadata: ipPart && isValidIpOrCidr(ipPart) ? { ip: ipPart } : undefined,
+            };
+          }
         }
+      } else if (section !== 'none') {
+        options?.onMalformedLine?.(line, `Unrecognized line in theHarvester ${section} section`);
       }
     }
   },
@@ -575,6 +874,10 @@ export const gauNode: ReconNodePlugin<GauCfg> = {
   category: 'Recon',
   label: 'gau',
   description: 'Fetch historical URLs from Wayback Machine, Common Crawl, OTX, and URLScan.',
+  docs: {
+    man: 'https://github.com/lc/gau',
+    isExternal: true,
+  },
   requiresServer: true,
   tool: {
     binary: 'gau',
@@ -646,31 +949,78 @@ export const gauNode: ReconNodePlugin<GauCfg> = {
       maxOutputBytes: Math.min(cfg.maxUrls * 256, 80 * 1024 * 1024),
     });
   },
-  async *parseOutput(stdout, sourceNode) {
+  async *parseOutput(stdout, sourceNode, options) {
     const seen = new Set<string>();
     for await (const rawLine of stdout) {
       const line = rawLine.trim();
-      if (!line || (!line.startsWith('http://') && !line.startsWith('https://'))) continue;
-      let parsed: URL;
-      try {
-        parsed = new URL(line);
-      } catch {
+      if (!line) continue;
+
+      let candidateUrl = line;
+      let provider: string | undefined;
+      if (line.startsWith('{')) {
+        try {
+          const obj = JSON.parse(line) as { url?: unknown; provider?: unknown };
+          candidateUrl = typeof obj.url === 'string' ? obj.url.trim() : '';
+          if (typeof obj.provider === 'string' && obj.provider.trim()) {
+            provider = obj.provider.trim();
+          }
+        } catch {
+          options?.onMalformedLine?.(line, 'Invalid JSON line from gau');
+          continue;
+        }
+      }
+
+      if (!candidateUrl.startsWith('http://') && !candidateUrl.startsWith('https://')) {
+        options?.onMalformedLine?.(line, 'Non-URL line from gau');
         continue;
       }
+
+      let parsed: URL;
+      try {
+        parsed = new URL(candidateUrl);
+      } catch {
+        options?.onMalformedLine?.(line, 'Malformed URL from gau');
+        continue;
+      }
+
       const normalized = parsed.toString();
       const key = `url:${normalized}`;
       if (seen.has(key)) continue;
       seen.add(key);
+
       const params = Array.from(parsed.searchParams.keys());
-      const isJs = /\.m?js(\?|$)/i.test(parsed.pathname);
+      const extMatch = /\.([a-z0-9]{1,10})$/i.exec(parsed.pathname);
+      const ext = extMatch?.[1]?.toLowerCase() ?? '';
+      const isJs = ext === 'js' || ext === 'mjs';
+
+      const env = GauEnvelopeSchema.safeParse({
+        type: 'url',
+        value: normalized,
+        source: sourceNode,
+        firstSeen: new Date().toISOString(),
+        meta: {
+          host: parsed.hostname.toLowerCase(),
+          path: parsed.pathname || '/',
+          params,
+          ext,
+          ...(provider ? { provider } : {}),
+        },
+      });
+      if (!env.success) {
+        options?.onMalformedLine?.(line, env.error.issues[0]?.message);
+        continue;
+      }
+
       yield {
         key,
         kind: 'url',
-        value: normalized,
+        type: 'url',
+        value: env.data.value,
         rootDomain: extractRootDomain(parsed.hostname),
-        source: sourceNode,
+        source: env.data.source,
         sources: [sourceNode],
-        firstSeen: new Date().toISOString(),
+        firstSeen: env.data.firstSeen,
+        meta: env.data.meta,
         metadata: {
           params: params.length > 0 ? params : undefined,
           isJs: isJs || undefined,

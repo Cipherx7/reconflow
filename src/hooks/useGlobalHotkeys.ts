@@ -14,7 +14,7 @@ function isEditableTarget(target: EventTarget | null): boolean {
 
 /**
  * Global keyboard event listener hook for ReconFlow workspace hotkeys:
- * - Ctrl/Cmd+S       : Save active workflow immediately
+ * - Ctrl/Cmd+S       : Prevents browser Save dialog (autosave is automatic)
  * - Ctrl/Cmd+Enter   : Run active workflow
  * - Ctrl/Cmd+K       : Toggle Command Palette
  * - Delete/Backspace : Remove selected node (when not editing text)
@@ -26,54 +26,56 @@ export function useGlobalHotkeys(): void {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const state = useReconStore.getState();
-      if (state.loading || (state.hasRegisteredUsers && !state.user)) return;
+      if (state.loading) return;
 
       const mod = e.metaKey || e.ctrlKey;
       const key = e.key.toLowerCase();
 
-      // Ctrl/Cmd+K — Toggle Command Palette (works anywhere)
+      // Ctrl/Cmd+K — Toggle Command Palette
       if (mod && key === 'k') {
         e.preventDefault();
         state.setCommandPaletteOpen(!state.commandPaletteOpen);
         return;
       }
 
-      // Ctrl/Cmd+S — Save workflow immediately (works anywhere, prevents browser Save dialog)
+      // Ctrl/Cmd+S — Prevent browser Save dialog (changes autosave continuously to cloud)
       if (mod && key === 's') {
         e.preventDefault();
         if (state.workflow) {
-          void state.saveWorkflowNow({ notify: true });
+          void state.flushWorkflowAutosaveNow();
         }
         return;
       }
 
-      // Ctrl/Cmd+Enter — Trigger workflow run (works anywhere unless a blocking modal is open)
+      // Ctrl/Cmd+Enter — Trigger workflow run unless a modal or Monaco editor is focused
       if (mod && e.key === 'Enter') {
         if (
           state.authModalOpen ||
           state.commandPaletteOpen ||
           state.onboardingModalServerId ||
-          state.pendingNavigationTarget ||
-          state.cloudHistoryOpen
+          state.cloudHistoryOpen ||
+          state.importWorkflowModalOpen ||
+          state.newWorkflowModalOpen ||
+          isEditableTarget(e.target)
         ) {
           return;
         }
         e.preventDefault();
         const isRunning = state.activeRun?.status === 'running' || state.activeRun?.status === 'paused';
-        if (!isRunning && state.workflow) {
+        if (!isRunning && state.workflow && state.view === 'workflow') {
           void state.runWorkflow({ mode: 'all' });
         }
         return;
       }
 
-      // Remaining hotkeys apply only when not typing in an editable control or modal
       if (
         isEditableTarget(e.target) ||
         state.commandPaletteOpen ||
         state.authModalOpen ||
         state.onboardingModalServerId ||
-        state.pendingNavigationTarget ||
-        state.cloudHistoryOpen
+        state.cloudHistoryOpen ||
+        state.importWorkflowModalOpen ||
+        state.newWorkflowModalOpen
       ) {
         return;
       }

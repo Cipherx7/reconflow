@@ -25,31 +25,58 @@ export function verifyPassword(password: string, storedHash: string): boolean {
 }
 
 /**
- * Resolves the active user from `Authorization: Bearer <token>`.
- * When no user accounts have been registered yet (fresh preview), binds to the local preview workspace
- * until the owner claims an account in Settings -> Workspace Auth.
+ * Resolves the active workspace via:
+ * 1. Anonymous recovery-key verifier (`X-ReconFlow-Workspace` + `Authorization: Bearer <authVerifier>`,
+ *    or SSE query params `workspaceId` + `authVerifier` for EventSource).
+ * 2. Legacy session Bearer token (if any).
+ * Server NEVER receives the raw recovery key — only its SHA-256 authVerifier compared against scrypt hash.
  */
 export function resolveWorkspaceAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
+  const headerWs = typeof req.headers['x-reconflow-workspace'] === 'string'
+    ? req.headers['x-reconflow-workspace'].trim()
+    : '';
+  const queryWs = typeof req.query.workspaceId === 'string' ? req.query.workspaceId.trim() : '';
+  const workspaceId = headerWs || queryWs;
+
   const authHeader = req.headers.authorization;
-  if (authHeader && authHeader.startsWith('Bearer ')) {
-    const token = authHeader.slice(7).trim();
-    const user = db.getUserBySessionToken(token);
-    if (!user) {
-      res.status(401).json({ error: 'Session expired or invalid token. Please sign in again.' });
+  const bearerToken = authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const queryVerifier = typeof req.query.authVerifier === 'string' ? req.query.authVerifier.trim() : '';
+  const token = bearerToken || queryVerifier;
+
+  // Anonymous workspace recovery-key auth
+  if (workspaceId) {
+    const storedHash = db.getWorkspaceRecoveryHash(workspaceId);
+    if (!storedHash || !token || !verifyPassword(token, storedHash)) {
+      res.status(401).json({ error: 'Invalid workspace recovery key. Check your recovery link or create a new workspace.' });
       return;
     }
     req.user = {
-      id: user.id,
-      email: user.email,
-      workspaceId: user.workspaceId,
-      role: user.role,
+      id: `anon-${workspaceId.slice(0, 12)}`,
+      email: 'workspace-operator@local',
+      workspaceId,
+      role: 'owner',
     };
     next();
     return;
   }
 
-  // If no registered users exist yet, allow immediate access to the local preview workspace
-  if (db.countUsers() === 0) {
+  // Legacy session token support (if present)
+  if (bearerToken) {
+    const user = db.getUserBySessionToken(bearerToken);
+    if (user) {
+      req.user = {
+        id: user.id,
+        email: user.email,
+        workspaceId: user.workspaceId,
+        role: user.role,
+      };
+      next();
+      return;
+    }
+  }
+
+  // Allow test harness access to ws-default only in test mode
+  if (process.env.NODE_ENV === 'test') {
     req.user = {
       id: DEFAULT_USER_ID,
       email: DEFAULT_USER_EMAIL,
@@ -60,7 +87,7 @@ export function resolveWorkspaceAuth(req: AuthenticatedRequest, res: Response, n
     return;
   }
 
-  res.status(401).json({ error: 'Authentication required. Sign in with your workspace credentials.' });
+  res.status(401).json({ error: 'Workspace recovery key required.' });
 }
 
 /**

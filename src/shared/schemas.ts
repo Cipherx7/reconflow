@@ -77,6 +77,12 @@ export const NucleiConfigSchema = z.object({
 export const JavaScriptConfigSchema = z.object({
   code: z.string().min(1).max(50000),
   timeoutMs: z.coerce.number().int().min(100).max(5000).default(5000),
+  validationState: z.enum(['valid', 'invalid', 'not_run']).optional().default('not_run'),
+  validatedCodeHash: z.string().optional().default(''),
+  lastValidationErrors: z.array(z.string()).max(30).optional().default([]),
+  lastValidationSummary: z.string().max(400).optional().default(''),
+  pinnedInput: z.array(z.record(z.string(), z.unknown())).optional(),
+  pinnedOutput: z.array(z.record(z.string(), z.unknown())).optional(),
 });
 
 export const FilterRuleSchema = z.object({
@@ -147,25 +153,57 @@ export const ScopeConfigSchema = z.object({
   authorizedBy: z.string().nullable(),
 });
 
-export const CreateServerSchema = z.object({
-  name: z.string().min(2).max(64).regex(/^[a-zA-Z0-9._-]+$/, 'Name may only contain letters, numbers, ., _, -'),
-  host: z.string().min(1).max(253).regex(/^[a-zA-Z0-9.:_-]+$/, 'Invalid host or IP'),
-  port: z.coerce.number().int().min(1).max(65535).default(22),
-  username: z.string().min(1).max(64).regex(/^[a-zA-Z0-9._-]+$/, 'Invalid SSH username'),
-  authType: z.enum(['private_key', 'password']),
-  secret: z.string().min(1, 'SSH key or password is required').max(32768),
-  passphrase: z.string().max(1024).optional().default(''),
-  jumpHost: z.string().max(255).optional().nullable(),
-  tags: z.array(z.string().min(1).max(32)).max(12).optional().default([]),
-  maxConcurrency: z.coerce.number().int().min(1).max(16).optional().default(3),
-  providerConfigYaml: z.string().max(32768).optional().default(''),
+export const CreateServerSchema = z
+  .object({
+    name: z.string().min(2).max(64).regex(/^[a-zA-Z0-9._-]+$/, 'Name may only contain letters, numbers, ., _, -'),
+    host: z.string().min(1).max(253).regex(/^[a-zA-Z0-9.:_-]+$/, 'Invalid host or IP'),
+    port: z.coerce.number().int().min(1).max(65535).default(22),
+    username: z.string().min(1).max(64).regex(/^[a-zA-Z0-9._-]+$/, 'Invalid SSH username'),
+    authType: z.enum(['private_key', 'password']),
+    // Preferred zero-knowledge browser-encrypted ciphertext payload
+    clientEncryptedSecrets: z.string().min(16).max(131072).optional(),
+    credentialFingerprint: z.string().max(128).optional(),
+    hasProviderConfig: z.boolean().optional(),
+    // Legacy plaintext fallback (rejected unless explicitly needed in automated server tests)
+    secret: z.string().max(32768).optional(),
+    passphrase: z.string().max(1024).optional().default(''),
+    jumpHost: z.string().max(255).optional().nullable(),
+    tags: z.array(z.string().min(1).max(32)).max(12).optional().default([]),
+    maxConcurrency: z.coerce.number().int().min(1).max(16).optional().default(3),
+    providerConfigYaml: z.string().max(32768).optional().default(''),
+  })
+  .refine(
+    (v) => Boolean(v.clientEncryptedSecrets || (v.secret && v.secret.length > 0)),
+    { message: 'Client-encrypted credential ciphertext is required' },
+  );
+
+export const UpdateServerSchema = z.object({
+  name: z.string().min(2).max(64).regex(/^[a-zA-Z0-9._-]+$/, 'Name may only contain letters, numbers, ., _, -').optional(),
+  host: z.string().min(1).max(253).regex(/^[a-zA-Z0-9.:_-]+$/, 'Invalid host or IP').optional(),
+  port: z.coerce.number().int().min(1).max(65535).optional(),
+  username: z.string().min(1).max(64).regex(/^[a-zA-Z0-9._-]+$/, 'Invalid SSH username').optional(),
+  authType: z.enum(['private_key', 'password']).optional(),
+  jumpHost: z.string().max(255).nullable().optional(),
+  tags: z.array(z.string().min(1).max(32)).max(12).optional(),
+  maxConcurrency: z.coerce.number().int().min(1).max(16).optional(),
+  clientEncryptedSecrets: z.string().min(16).max(131072).optional(),
+  credentialFingerprint: z.string().max(128).optional(),
+  hasProviderConfig: z.boolean().optional(),
 });
 
-export const ReplaceServerSecretSchema = z.object({
-  authType: z.enum(['private_key', 'password']),
-  secret: z.string().min(1).max(32768),
-  passphrase: z.string().max(1024).optional().default(''),
-});
+export const ReplaceServerSecretSchema = z
+  .object({
+    authType: z.enum(['private_key', 'password']),
+    clientEncryptedSecrets: z.string().min(16).max(131072).optional(),
+    credentialFingerprint: z.string().max(128).optional(),
+    hasProviderConfig: z.boolean().optional(),
+    secret: z.string().max(32768).optional(),
+    passphrase: z.string().max(1024).optional().default(''),
+  })
+  .refine(
+    (v) => Boolean(v.clientEncryptedSecrets || (v.secret && v.secret.length > 0)),
+    { message: 'Encrypted credential payload is required' },
+  );
 
 export const AuthRegisterSchema = z.object({
   email: z.string().email().max(255),
@@ -213,6 +251,7 @@ export const WorkflowGraphSchema = z.object({
   name: z.string().min(1).max(120),
   description: z.string().max(1000).default(''),
   targetLabel: z.string().max(120).optional(),
+  revision: z.number().int().min(1).optional(),
   nodes: z.array(
     z.object({
       id: z.string().min(1),

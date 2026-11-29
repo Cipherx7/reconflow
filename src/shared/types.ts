@@ -26,14 +26,18 @@ export type ItemKind =
 
 export type FindingSeverity = 'info' | 'low' | 'medium' | 'high' | 'critical';
 
+export type ItemEnvelopeKind = 'subdomain' | 'url' | 'dns_record' | 'email' | 'host' | 'finding';
+
 export interface ReconItem {
   key: string;
   kind: ItemKind;
+  type?: ItemEnvelopeKind;
   value: string;
   rootDomain?: string;
   source: string;
   sources: string[];
   firstSeen: string;
+  meta?: Record<string, unknown>;
   metadata?: {
     statusCode?: number;
     title?: string;
@@ -54,6 +58,13 @@ export interface ReconItem {
     tags?: string[];
     [k: string]: unknown;
   };
+}
+
+export interface NodeDocsSpec {
+  man: string;
+  help?: string;
+  example?: string;
+  isExternal?: boolean;
 }
 
 export interface PortSpec {
@@ -100,6 +111,10 @@ export interface FieldDescriptor {
   max?: number;
 }
 
+export interface ParseOutputOptions {
+  onMalformedLine?: (line: string, reason?: string) => void;
+}
+
 export interface ReconNodePlugin<
   Cfg extends Record<string, unknown> = Record<string, unknown>,
   In = ReconItem[],
@@ -109,6 +124,7 @@ export interface ReconNodePlugin<
   category: NodeCategory;
   label: string;
   description: string;
+  docs: NodeDocsSpec;
   tool?: ToolSpec;
   requiresServer: boolean;
   configSchema: ZodType<Cfg>;
@@ -118,7 +134,11 @@ export interface ReconNodePlugin<
   outputs: PortSpec[];
   summarizeConfig(cfg: Cfg): string;
   buildCommand?(cfg: Cfg, input: In, ctx?: CommandBuildContext): SafeCommand;
-  parseOutput?(stdout: AsyncIterable<string>, sourceNode: string): AsyncIterable<Out>;
+  parseOutput?(
+    stdout: AsyncIterable<string>,
+    sourceNode: string,
+    options?: ParseOutputOptions,
+  ): AsyncIterable<Out>;
 }
 
 export interface CommandBuildContext {
@@ -169,6 +189,7 @@ export interface WorkflowNodeData {
   serverId: string | null;
   config: Record<string, unknown>;
   pinnedInput?: ReconItem[];
+  pinnedOutput?: ReconItem[];
 }
 
 export interface WorkflowNodeInstance {
@@ -192,6 +213,7 @@ export interface WorkflowGraph {
   name: string;
   description: string;
   targetLabel?: string;
+  revision?: number;
   nodes: WorkflowNodeInstance[];
   edges: WorkflowEdgeInstance[];
   scope: ScopeConfig;
@@ -200,6 +222,19 @@ export interface WorkflowGraph {
   createdAt?: string;
   updatedAt: string;
   archivedAt?: string | null;
+}
+
+export interface WorkflowVersionRecord {
+  id: string;
+  workspaceId: string;
+  workflowId: string;
+  revision: number;
+  label: string;
+  trigger: 'autosave' | 'manual' | 'restore' | 'import' | 'conflict-backup';
+  nodeCount: number;
+  edgeCount: number;
+  createdAt: string;
+  graph?: WorkflowGraph;
 }
 
 export type ServerStatus = 'online' | 'offline' | 'onboarding' | 'needs_attention';
@@ -221,6 +256,7 @@ export interface ServerRecord {
   username: string;
   authType: 'private_key' | 'password';
   credentialFingerprint: string;
+  clientEncryptedSecrets?: string | null;
   hostKeyFingerprint: string | null;
   hostKeyTrusted: boolean;
   jumpHost: string | null;
@@ -335,6 +371,7 @@ export interface NodeRunResult {
   durationMs: number | null;
   itemCount: number;
   droppedOutOfScope: number;
+  malformedLines?: number;
   error: string | null;
   fixHint: string | null;
   items: ReconItem[];

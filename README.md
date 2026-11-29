@@ -81,7 +81,7 @@ cp .env.example .env
 # openssl rand -hex 32
 npm run dev
 ```
-Open `http://localhost:3000`. By default, `RECONFLOW_TRANSPORT=mock` enables immediate, zero-network testing of the full workflow engine, live log streaming, onboarding wizard, and result visualizations. Switch to `SshTransport` in **Settings** (or set `RECONFLOW_TRANSPORT=ssh`) to execute against your own SSH servers.
+Open `http://localhost:3000`. On first visit, ReconFlow automatically creates a clean, empty anonymous workspace with a 256-bit **recovery key** (no sign-in or sign-up required) and autosaves every change to the cloud. Every tool command executes over SSH (`SshTransport`) on Linux servers you add in **Servers**. `MockTransport` is strictly gated behind `RECONFLOW_ALLOW_MOCK=true` or `NODE_ENV=test` for automated testing and is never exposed in the UI.
 
 ### Docker Compose (Production)
 ```bash
@@ -97,14 +97,17 @@ npm test
 
 ---
 
-## 3. Security Architecture
-1. **Envelope Encryption at Rest**: Every SSH key, password, passphrase, and provider YAML is encrypted with a fresh per-credential 256-bit DEK (AES-256-GCM), wrapped by the master KEK from `RECONFLOW_MASTER_KEY`. Secrets are write-only after save (UI receives only a SHA-256 fingerprint) and redacted in all logs.
-2. **SafeCommand Builder**: Tool commands are never built by raw string concatenation. Every domain, IP, CIDR, ASN, tag, and path is validated by strict allowlist regex + Zod schemas and escaped with POSIX single-quote quoting (`posixQuote`).
-3. **Recon-Only Invariant**: `nuclei` blocks intrusive/exploit/DoS/fuzz/brute-force tags at both Zod validation and command construction, always enforcing `-etags dos,fuzz,intrusive,brute-force,exploit`.
-4. **Mandatory Scope Guard**: Every target and discovered item passes `filterItemsByScope()` before and after every Recon/Scan node. Out-of-scope rules take strict precedence and dropped hits are logged.
-5. **TOFU SSH Host Key Pinning**: `SshTransport` records the server's SHA-256 host key on first approved connect and aborts immediately if the key ever changes unexpectedly.
-6. **Sandboxed JavaScript Node**: Browser test runs execute inside a dedicated Web Worker with `fetch`, `XMLHttpRequest`, `WebSocket`, and `importScripts` disabled and terminated after 5 seconds. Server runs execute inside a null-prototype `node:vm` context with zero Node globals and a 5-second timeout.
-7. **SSRF Protection**: Outbound webhook URLs enforce `https:` and reject loopback, RFC1918 private networks, link-local metadata (`169.254.169.254`), and `.local`/`.internal` hostnames.
+## 3. Security Architecture & Zero-Knowledge Cloud Autosave
+1. **Anonymous Recovery-Key Workspaces (No Sign-In / No Sign-Up)**: On first visit, the browser generates a workspace ID and a 256-bit high-entropy recovery key (`#recovery/<workspaceId>.<recoveryKey>`). Only a salted `scrypt` hash of a derived auth verifier is stored on the server. Every edit (graph, node config, settings, scope, servers) autosaves with an ~800 ms debounce, IndexedDB offline retry queue, `409 Conflict` revision protection, 1 MB payload cap, and rolling 20-version history per workflow. Anonymous workspace creation is rate-limited to 20 workspaces per IP per 24 hours.
+2. **Browser-Side Zero-Knowledge Secret Encryption**: SSH private keys, passwords, passphrases, and provider API configs are encrypted **in the browser** using WebCrypto (`PBKDF2-SHA256`, 250,000 iterations -> `AES-256-GCM`) with a key derived from your recovery key *before* upload. The server persists only the ciphertext blob (`clientEncryptedSecrets`) and can never decrypt stored server secrets at rest. Losing the recovery key permanently loses access to the workspace and its stored server secrets.
+3. **Ephemeral Secret Transport for Active SSH Runs**: Because browsers cannot open raw TCP/SSH sockets directly, when you explicitly trigger a workflow run, onboarding session, or tool check against a server, the browser decrypts only the required server credential(s) in memory and transmits them ephemerally over TLS in the request body for the duration of that operation. The backend holds those credentials solely in RAM for the `ssh2` connection, redacts them from all logs/audit records, and never writes plaintext credentials to disk or the database.
+4. **SafeCommand Builder**: Tool commands are never built by raw string concatenation. Every domain, IP, CIDR, ASN, tag, and path is validated by strict allowlist regex + Zod schemas and escaped with POSIX single-quote quoting (`posixQuote`).
+5. **Fixed Canonical JSON Output on All Tool Nodes**: Every tool node (`subfinder`, `amass`, `dnsrecon`, `theHarvester`, `gau`, `httpx`, `nuclei`) emits a fixed, non-editable JSON envelope (`{ type, value, source, firstSeen, meta }`) validated with Zod; malformed tool lines are skipped, counted, and surfaced without crashing the run.
+6. **Recon-Only Invariant**: `nuclei` blocks intrusive/exploit/DoS/fuzz/brute-force tags at both Zod validation and command construction, always enforcing `-etags dos,fuzz,intrusive,brute-force,exploit`.
+7. **Mandatory Scope Guard**: Every target and discovered item passes `filterItemsByScope()` before and after every Recon/Scan node. Out-of-scope rules take strict precedence and dropped hits are logged.
+8. **TOFU SSH Host Key Pinning**: `SshTransport` records the server's SHA-256 host key on first approved connect and aborts immediately if the key ever changes unexpectedly.
+9. **Sandboxed JavaScript Node & 5-Step Output Gate**: Browser test runs execute inside a dedicated Web Worker with `fetch`, `XMLHttpRequest`, `WebSocket`, and `importScripts` disabled and terminated after 5 seconds. Server runs execute inside a null-prototype `node:vm` context with zero Node globals and a 5-second timeout. Output must pass a 5-step JSON validation pipeline before a workflow run is permitted.
+10. **SSRF Protection**: Outbound webhook URLs enforce `https:` and reject loopback, RFC1918 private networks, link-local metadata (`169.254.169.254`), and `.local`/`.internal` hostnames.
 
 ---
 
