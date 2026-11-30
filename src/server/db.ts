@@ -1137,39 +1137,13 @@ export class ReconDatabase {
       : tpl
         ? structuredClone(tpl.nodes)
         : [];
-    let edges = input.edges
+    const edges = input.edges
       ? structuredClone(input.edges)
       : tpl
         ? structuredClone(tpl.edges)
         : [];
 
-    if (!input.nodes && !tpl) {
-      nodes = [
-        {
-          id: 'n1',
-          type: 'reconNode',
-          position: { x: 80, y: 180 },
-          data: {
-            type: 'target',
-            label: 'Target',
-            serverId: null,
-            config: { targets: domain || 'example.com', expandWildcards: true, deduplicate: true },
-          },
-        },
-        {
-          id: 'n2',
-          type: 'reconNode',
-          position: { x: 400, y: 180 },
-          data: {
-            type: 'subfinder',
-            label: 'subfinder',
-            serverId: primarySrv,
-            config: { sources: '', recursive: false, allSources: false, rateLimit: 50, timeoutSec: 120, providerConfigPath: '' },
-          },
-        },
-      ];
-      edges = [{ id: 'e1-2', source: 'n1', sourceHandle: 'out', target: 'n2', targetHandle: 'in' }];
-    } else if (tpl && domain) {
+    if (tpl && domain) {
       nodes = nodes.map((n) =>
         n.data.type === 'target' ? { ...n, data: { ...n.data, config: { ...n.data.config, targets: domain } } } : n,
       );

@@ -250,16 +250,17 @@ export function JavaScriptInspectorModal({
   const [lastDurationMs, setLastDurationMs] = useState<number | null>(null);
   const [copiedOut, setCopiedOut] = useState(false);
 
-  // Close on Escape
+  // Close on Escape (capture phase so Monaco editor does not swallow Escape, and stop propagation to canvas)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
+        e.stopPropagation();
         onClose();
       }
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [onClose]);
 
   // Compute connected upstream buckets from the latest real run

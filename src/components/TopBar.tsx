@@ -54,6 +54,7 @@ export function TopBar() {
   const stopActiveRun = useReconStore((s) => s.stopActiveRun);
   const setCommandPaletteOpen = useReconStore((s) => s.setCommandPaletteOpen);
 
+  const backendAvailable = useReconStore((s) => s.backendAvailable);
   const syncStatus = useReconStore((s) => s.syncStatus);
   const lastSavedAt = useReconStore((s) => s.lastSavedAt);
   const pendingOfflineCount = useReconStore((s) => s.pendingOfflineCount);
@@ -227,7 +228,15 @@ export function TopBar() {
           {syncStatus === 'saved' && (
             <>
               <Cloud className="w-3.5 h-3.5 text-[var(--rf-ok)]" aria-hidden="true" />
-              <span>Saved to cloud · {formatRelativeSeconds(lastSavedAt, nowMs)}</span>
+              <span
+                title={
+                  backendAvailable
+                    ? 'Automatically synced to ReconFlow cloud storage'
+                    : 'Saved locally in your browser (connect VITE_API_BASE_URL for cloud sync & live SSH)'
+                }
+              >
+                {backendAvailable ? 'Saved to cloud' : 'Saved locally'} · {formatRelativeSeconds(lastSavedAt, nowMs)}
+              </span>
             </>
           )}
           {syncStatus === 'offline' && (
@@ -252,7 +261,7 @@ export function TopBar() {
           {syncStatus === 'idle' && (
             <>
               <Check className="w-3 h-3 text-[var(--rf-ok)]" aria-hidden="true" />
-              <span>Cloud sync ready</span>
+              <span>{backendAvailable ? 'Cloud sync ready' : 'Local autosave ready'}</span>
             </>
           )}
         </div>

@@ -254,12 +254,51 @@ test('Detached SSH disconnect reconnects with backoff and finishes cleanly witho
   db.archiveWorkflow(workspaceId, wf.id, true);
 });
 
+function buildTargetSubfinderGraph(domain: string, serverId: string) {
+  return {
+    nodes: [
+      {
+        id: 'n1',
+        type: 'reconNode' as const,
+        position: { x: 80, y: 180 },
+        data: {
+          type: 'target',
+          label: 'Target',
+          serverId: null,
+          config: { targets: domain, expandWildcards: true, deduplicate: true },
+        },
+      },
+      {
+        id: 'n2',
+        type: 'reconNode' as const,
+        position: { x: 400, y: 180 },
+        data: {
+          type: 'subfinder',
+          label: 'subfinder',
+          serverId,
+          config: { sources: '', recursive: false, allSources: false, rateLimit: 50, timeoutSec: 120, providerConfigPath: '' },
+        },
+      },
+    ],
+    edges: [{ id: 'e1-2', source: 'n1', sourceHandle: 'out', target: 'n2', targetHandle: 'in' }],
+  };
+}
+
 test('Startup recoverRunningRuns re-attaches to surviving detached PID and completes persisted run', async () => {
   clearMockDetachedJobs();
   const { workspaceId, serverId } = createTestWorkspaceWithServer('recover');
+  // Blank new workflow must start empty (0 nodes, 0 edges)
+  const blankCheck = db.createWorkflow(workspaceId, { name: 'Blank check', targetLabel: 'blank.example' });
+  assert.equal(blankCheck.nodes.length, 0);
+  assert.equal(blankCheck.edges.length, 0);
+  db.archiveWorkflow(workspaceId, blankCheck.id, true);
+
+  const starter = buildTargetSubfinderGraph('recover.example', serverId);
   const wf = db.createWorkflow(workspaceId, {
     name: 'Restart recovery test',
     targetLabel: 'recover.example',
+    nodes: starter.nodes,
+    edges: starter.edges,
   });
   const boundWf = db.saveWorkflow(workspaceId, bindToolNodes(wf, serverId), { recordVersion: false });
   const authorizedWf = db.updateWorkflowSettings(workspaceId, boundWf.id, {
@@ -366,9 +405,12 @@ test('3 concurrent workflows enforce distinct scopes, authorization guard blocks
   const createdIds: string[] = [];
 
   // 1. Unauthorized workflow must be blocked
+  const unauthStarter = buildTargetSubfinderGraph('blocked.test', serverId);
   const unauthRaw = db.createWorkflow(workspaceId, {
     name: 'Unauth blocked test',
     targetLabel: 'blocked.test',
+    nodes: unauthStarter.nodes,
+    edges: unauthStarter.edges,
   });
   const unauth = db.saveWorkflow(workspaceId, bindToolNodes(unauthRaw, serverId), { recordVersion: false });
   createdIds.push(unauth.id);
@@ -387,9 +429,12 @@ test('3 concurrent workflows enforce distinct scopes, authorization guard blocks
 
   // 2. Run 3 workflows concurrently with distinct scopes
   const workflows: WorkflowGraph[] = domains.map((dom) => {
+    const starter = buildTargetSubfinderGraph(dom, serverId);
     const wfRaw = db.createWorkflow(workspaceId, {
       name: `Concurrent ${dom}`,
       targetLabel: dom,
+      nodes: starter.nodes,
+      edges: starter.edges,
     });
     const wf = db.saveWorkflow(workspaceId, bindToolNodes(wfRaw, serverId), { recordVersion: false });
     createdIds.push(wf.id);

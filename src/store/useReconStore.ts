@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { apiUrl } from '../client/apiBase';
+import { apiUrl, detectWorkingApiBase } from '../client/apiBase';
 import {
   buildRecoveryLink,
   computeClientFingerprint,
@@ -17,8 +17,18 @@ import {
   listOfflineMutations,
   removeOfflineMutation,
 } from '../client/offlineQueue';
-import { computeAutoLayout } from '../shared/dag';
+import {
+  appendLocalWorkflowVersion,
+  buildLocalWorkspaceSummary,
+  createDefaultWorkflowSettings,
+  createLocalWorkflowRecord,
+  importLocalWorkflowRecord,
+  loadLocalWorkspaceBlob,
+  saveLocalWorkspaceBlob,
+} from '../client/localWorkspaceFallback';
+import { computeAutoLayout, getDownstreamSubgraph, validateAndPlanDag } from '../shared/dag';
 import { getNodePlugin } from '../shared/nodes';
+import { buildTemplates } from '../shared/templates';
 import type {
   ActivityEntry,
   AuditEntry,
@@ -119,6 +129,22 @@ class ApiError extends Error {
   }
 }
 
+class BackendUnavailableError extends Error {
+  constructor(message = 'ReconFlow backend API is unreachable') {
+    super(message);
+    this.name = 'BackendUnavailableError';
+  }
+}
+
+function isBackendUnavailableErr(err: unknown): boolean {
+  if (err instanceof BackendUnavailableError) return true;
+  if (err instanceof TypeError) return true;
+  if (err instanceof ApiError && (err.status === 404 || err.status === 405 || err.status === 502 || err.status === 503 || err.status === 504)) {
+    return true;
+  }
+  return false;
+}
+
 interface ReconStoreState {
   // Navigation & Theme
   view: AppView;
@@ -142,6 +168,7 @@ interface ReconStoreState {
   user: WorkspaceUser | null;
 
   // Automatic Cloud Sync Status
+  backendAvailable: boolean;
   syncStatus: CloudSyncStatus;
   lastSavedAt: string | null;
   pendingOfflineCount: number;
@@ -331,6 +358,7 @@ async function apiFetch<T>(
   url: string,
   options: RequestInit = {},
   auth?: AuthContext,
+  retries = 1,
 ): Promise<T> {
   const headers: Record<string, string> = {
     'X-Requested-With': 'ReconFlow',
@@ -339,7 +367,27 @@ async function apiFetch<T>(
     ...(auth?.authVerifier ? { Authorization: `Bearer ${auth.authVerifier}` } : {}),
     ...((options.headers as Record<string, string> | undefined) ?? {}),
   };
-  const res = await fetch(apiUrl(url), { ...options, headers });
+
+  let res: Response;
+  try {
+    res = await fetch(apiUrl(url), { ...options, headers });
+  } catch (err) {
+    if (retries > 0) {
+      await new Promise((r) => setTimeout(r, 350));
+      return apiFetch<T>(url, options, auth, retries - 1);
+    }
+    throw new BackendUnavailableError(
+      err instanceof Error ? err.message : 'NetworkError when attempting to fetch resource',
+    );
+  }
+
+  const contentType = res.headers.get('content-type') || '';
+  if (!contentType.includes('application/json')) {
+    if (res.status === 404 || res.status === 405 || res.status >= 500 || contentType.includes('text/html')) {
+      throw new BackendUnavailableError(`API endpoint ${url} returned non-JSON (${res.status})`);
+    }
+  }
+
   const data = (await res.json().catch(() => ({}))) as T & { error?: string };
   if (!res.ok) {
     throw new ApiError(
@@ -455,6 +503,28 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
     return queued;
   };
 
+  const syncCurrentStateToLocalStorage = (versionWf?: WorkflowGraph) => {
+    const st = get();
+    const wsId = st.workspaceId;
+    if (!wsId) return;
+    const createdAt = st.workspace?.createdAt ?? new Date().toISOString();
+    const prevBlob = loadLocalWorkspaceBlob(wsId, createdAt);
+    const nextVersions = { ...prevBlob.workflowVersions };
+    if (versionWf) {
+      nextVersions[versionWf.id] = appendLocalWorkflowVersion(nextVersions[versionWf.id] ?? [], versionWf);
+    }
+    saveLocalWorkspaceBlob(wsId, {
+      workspace: st.workspace ?? { id: wsId, name: 'Recon workspace', ownerId: wsId, createdAt },
+      workflows: st.workflows,
+      workflowVersions: nextVersions,
+      servers: st.servers,
+      runs: st.runs,
+      activities: st.activities,
+      auditLogs: st.auditLogs,
+      rateLimits: st.rateLimits,
+    });
+  };
+
   const persistWorkflowToCloud = async (wf: WorkflowGraph, seqAtStart: number) => {
     const wsId = get().workspaceId;
     if (!wsId) return;
@@ -465,6 +535,25 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
       recordVersion: true,
       versionLabel: 'Autosave',
     };
+
+    if (!get().backendAvailable) {
+      const now = new Date().toISOString();
+      const updatedWf: WorkflowGraph = { ...wf, revision: (wf.revision ?? 1) + 1, updatedAt: now };
+      const nextWorkflows = [updatedWf, ...get().workflows.filter((w) => w.id !== updatedWf.id)];
+      const computed = buildLocalWorkspaceSummary(nextWorkflows, get().servers, get().runs);
+      const cur = get().workflow;
+      set({
+        workflow: cur && cur.id === updatedWf.id ? (seqAtStart === localMutationSeq ? updatedWf : { ...cur, revision: updatedWf.revision, updatedAt: now }) : cur,
+        workflows: nextWorkflows,
+        workspaceSummary: computed.summary,
+        workflowSummaries: computed.workflowSummaries,
+        syncStatus: 'saved',
+        lastSavedAt: now,
+        conflictBanner: null,
+      });
+      syncCurrentStateToLocalStorage(updatedWf);
+      return;
+    }
 
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
       await enqueueOfflineMutation({
@@ -637,12 +726,13 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
   };
 
   const startWorkspaceStream = () => {
+    if (!get().backendAvailable) return;
     workspaceStreamAbort?.abort();
     workspaceStreamAbort = new AbortController();
     const signal = workspaceStreamAbort.signal;
 
     const connect = () => {
-      if (signal.aborted || !get().workspaceId || !get().authVerifier) return;
+      if (signal.aborted || !get().backendAvailable || !get().workspaceId || !get().authVerifier) return;
       void consumeSseStream(
         '/api/workspace/stream',
         getAuth(),
@@ -700,6 +790,7 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
 
     if (workspacePollTimer) clearInterval(workspacePollTimer);
     workspacePollTimer = setInterval(() => {
+      if (!get().backendAvailable) return;
       if (!get().workspaceSseConnected && !get().loading && get().workspaceId) {
         void get().refreshWorkspaceSummary();
       }
@@ -726,6 +817,7 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
     allowMockTransport: false,
     user: null,
 
+    backendAvailable: true,
     syncStatus: 'idle',
     lastSavedAt: null,
     pendingOfflineCount: 0,
@@ -856,7 +948,7 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
 
     flushOfflineQueue: async () => {
       const wsId = get().workspaceId;
-      if (!wsId) return;
+      if (!wsId || !get().backendAvailable) return;
       if (typeof navigator !== 'undefined' && !navigator.onLine) {
         set({ syncStatus: 'offline' });
         return;
@@ -922,6 +1014,15 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
 
     refreshWorkspaceSummary: async () => {
       if (!get().workspaceId || !get().authVerifier) return;
+      if (!get().backendAvailable) {
+        const computed = buildLocalWorkspaceSummary(get().workflows, get().servers, get().runs);
+        set({
+          workspaceSummary: computed.summary,
+          workflowSummaries: computed.workflowSummaries,
+          serversHealth: computed.serversHealth,
+        });
+        return;
+      }
       try {
         const snap = await apiFetch<WorkspaceSnapshotResponse>('/api/workspace/summary', {}, getAuth());
         set({
@@ -990,7 +1091,9 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
       if (typeof window !== 'undefined' && !onlineListenerBound) {
         onlineListenerBound = true;
         window.addEventListener('online', () => {
-          void get().flushOfflineQueue();
+          if (get().backendAvailable) {
+            void get().flushOfflineQueue();
+          }
         });
       }
 
@@ -1008,86 +1111,100 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
           allowMockTransport?: boolean;
         }>('/api/bootstrap', {}, { workspaceId, authVerifier });
 
+      // Step 0: Always guarantee a valid local recovery key & workspace ID first
+      // (never leaves recoveryKey null / "Not initialized" even if backend is offline or static Vercel).
+      const fromHash = typeof window !== 'undefined' ? parseRecoveryHash(window.location.hash) : null;
+      const existingLocal = loadLocalWorkspaceSession();
+      let ensuredWsId = fromHash?.workspaceId ?? existingLocal?.workspaceId ?? generateWorkspaceId();
+      let ensuredKey = fromHash?.recoveryKey ?? existingLocal?.recoveryKey ?? generateRecoveryKey();
+      let ensuredBannerDismissed = fromHash ? true : (existingLocal?.bannerDismissed ?? false);
+      const ensuredCreatedAt = existingLocal?.createdAt ?? new Date().toISOString();
+      let ensuredVerifier = await deriveAuthVerifier(ensuredKey);
+
+      saveLocalWorkspaceSession({
+        workspaceId: ensuredWsId,
+        recoveryKey: ensuredKey,
+        bannerDismissed: ensuredBannerDismissed,
+        createdAt: ensuredCreatedAt,
+      });
+
       try {
-        let activeWsId: string | null = null;
-        let activeRecoveryKey: string | null = null;
-        let activeVerifier: string | null = null;
-        let bannerDismissed = false;
+        const hasBackend = await detectWorkingApiBase();
+        if (!hasBackend) {
+          throw new BackendUnavailableError('No live ReconFlow backend detected; using browser-local workspace.');
+        }
         let bootstrapData: Awaited<ReturnType<typeof fetchBootstrapFor>> | null = null;
 
-        // 1. Check for recovery link in URL fragment (#recovery/<wsId>.<key>)
-        const fromHash = typeof window !== 'undefined' ? parseRecoveryHash(window.location.hash) : null;
+        // 1. Recovery link in URL fragment (#recovery/<wsId>.<key>)
         if (fromHash) {
           try {
-            const verifier = await deriveAuthVerifier(fromHash.recoveryKey);
-            bootstrapData = await fetchBootstrapFor(fromHash.workspaceId, verifier);
-            activeWsId = fromHash.workspaceId;
-            activeRecoveryKey = fromHash.recoveryKey;
-            activeVerifier = verifier;
-            bannerDismissed = true;
-            saveLocalWorkspaceSession({
-              workspaceId: activeWsId,
-              recoveryKey: activeRecoveryKey,
-              bannerDismissed: true,
-              createdAt: bootstrapData.workspace.createdAt,
-            });
-            // Strip recovery key from URL bar immediately so it isn't leaked in screenshots/history
+            bootstrapData = await fetchBootstrapFor(ensuredWsId, ensuredVerifier);
             window.history.replaceState(null, '', `${window.location.pathname}#workspace`);
             showToast('ok', `Opened workspace "${bootstrapData.workspace.name}" via recovery link`);
-          } catch {
+          } catch (err) {
+            if (isBackendUnavailableErr(err)) throw err;
             showToast('err', 'Recovery link is invalid or workspace was not found. Opening local workspace.');
+            // Fall back to existing local session or new workspace
+            ensuredWsId = existingLocal?.workspaceId ?? generateWorkspaceId();
+            ensuredKey = existingLocal?.recoveryKey ?? generateRecoveryKey();
+            ensuredVerifier = await deriveAuthVerifier(ensuredKey);
+            ensuredBannerDismissed = existingLocal?.bannerDismissed ?? false;
           }
         }
 
-        // 2. Otherwise check existing local anonymous session
-        if (!bootstrapData) {
-          const local = loadLocalWorkspaceSession();
-          if (local) {
-            try {
-              const verifier = await deriveAuthVerifier(local.recoveryKey);
-              bootstrapData = await fetchBootstrapFor(local.workspaceId, verifier);
-              activeWsId = local.workspaceId;
-              activeRecoveryKey = local.recoveryKey;
-              activeVerifier = verifier;
-              bannerDismissed = local.bannerDismissed;
-            } catch {
-              // Stored workspace no longer exists on server; provision fresh anonymous workspace below
-            }
+        // 2. Try loading existing workspace from backend (only if we had a saved local session)
+        if (!bootstrapData && existingLocal) {
+          try {
+            bootstrapData = await fetchBootstrapFor(ensuredWsId, ensuredVerifier);
+          } catch (err) {
+            if (isBackendUnavailableErr(err)) throw err;
+            // Workspace ID not registered on server yet -> register it below
           }
         }
 
-        // 3. First visit: provision a brand-new anonymous workspace automatically (zero sign-in)
+        // 3. First visit or new server DB: provision workspace on backend using our ensured key
         if (!bootstrapData) {
-          const newWsId = generateWorkspaceId();
-          const newKey = generateRecoveryKey();
-          const newVerifier = await deriveAuthVerifier(newKey);
-          await apiFetch<{ workspace: WorkspaceRecord }>('/api/workspaces/anonymous', {
-            method: 'POST',
-            body: JSON.stringify({
-              workspaceId: newWsId,
-              authVerifier: newVerifier,
-              name: 'Recon workspace',
-            }),
-          });
-          bootstrapData = await fetchBootstrapFor(newWsId, newVerifier);
-          activeWsId = newWsId;
-          activeRecoveryKey = newKey;
-          activeVerifier = newVerifier;
-          bannerDismissed = false;
+          try {
+            await apiFetch<{ workspace: WorkspaceRecord }>('/api/workspaces/anonymous', {
+              method: 'POST',
+              body: JSON.stringify({
+                workspaceId: ensuredWsId,
+                authVerifier: ensuredVerifier,
+                name: 'Recon workspace',
+              }),
+            });
+          } catch (err) {
+            if (isBackendUnavailableErr(err)) throw err;
+            // If workspace ID collided (409), generate a brand-new ID + key and retry once
+            ensuredWsId = generateWorkspaceId();
+            ensuredKey = generateRecoveryKey();
+            ensuredVerifier = await deriveAuthVerifier(ensuredKey);
+            ensuredBannerDismissed = false;
+            await apiFetch<{ workspace: WorkspaceRecord }>('/api/workspaces/anonymous', {
+              method: 'POST',
+              body: JSON.stringify({
+                workspaceId: ensuredWsId,
+                authVerifier: ensuredVerifier,
+                name: 'Recon workspace',
+              }),
+            });
+          }
+          bootstrapData = await fetchBootstrapFor(ensuredWsId, ensuredVerifier);
           saveLocalWorkspaceSession({
-            workspaceId: newWsId,
-            recoveryKey: newKey,
-            bannerDismissed: false,
+            workspaceId: ensuredWsId,
+            recoveryKey: ensuredKey,
+            bannerDismissed: ensuredBannerDismissed,
             createdAt: bootstrapData.workspace.createdAt,
           });
         }
 
         const wf = bootstrapData.workflows[0] ?? null;
         set({
-          workspaceId: activeWsId,
-          recoveryKey: activeRecoveryKey,
-          authVerifier: activeVerifier,
-          recoveryBannerDismissed: bannerDismissed,
+          backendAvailable: true,
+          workspaceId: ensuredWsId,
+          recoveryKey: ensuredKey,
+          authVerifier: ensuredVerifier,
+          recoveryBannerDismissed: ensuredBannerDismissed,
           allowMockTransport: Boolean(bootstrapData.allowMockTransport),
           user: bootstrapData.user,
           workspace: bootstrapData.workspace,
@@ -1113,28 +1230,91 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
         startWorkspaceStream();
         await get().flushOfflineQueue();
         await get().applyHashRoute();
-      } catch (err) {
-        set({ loading: false });
-        showToast('err', err instanceof Error ? err.message : 'Failed to initialize workspace');
+      } catch {
+        // Standalone static hosting (e.g. Vercel frontend without external Node/SSH backend)
+        // or temporary network disconnect: boot cleanly in persistent browser-local mode
+        // with recovery key fully initialized and zero NetworkError crashes.
+        const localBlob = loadLocalWorkspaceBlob(ensuredWsId, ensuredCreatedAt);
+        const computed = buildLocalWorkspaceSummary(localBlob.workflows, localBlob.servers, localBlob.runs);
+        const wf = localBlob.workflows[0] ?? null;
+        set({
+          backendAvailable: false,
+          workspaceId: ensuredWsId,
+          recoveryKey: ensuredKey,
+          authVerifier: ensuredVerifier,
+          recoveryBannerDismissed: ensuredBannerDismissed,
+          allowMockTransport: false,
+          user: {
+            id: ensuredWsId,
+            email: 'anonymous@workspace.local',
+            workspaceId: ensuredWsId,
+            role: 'owner',
+          },
+          workspace: localBlob.workspace,
+          workspaceSummary: computed.summary,
+          workflowSummaries: computed.workflowSummaries,
+          serversHealth: computed.serversHealth,
+          activities: localBlob.activities,
+          servers: localBlob.servers,
+          selectedServerId: localBlob.servers[0]?.id ?? null,
+          workflows: localBlob.workflows,
+          workflow: wf,
+          runs: localBlob.runs,
+          activeRun: wf ? (localBlob.runs.find((r) => r.workflowId === wf.id) ?? null) : null,
+          templates: buildTemplates(),
+          auditLogs: localBlob.auditLogs,
+          transportMode: 'ssh',
+          rateLimits: localBlob.rateLimits,
+          syncStatus: 'saved',
+          lastSavedAt: new Date().toISOString(),
+          loading: false,
+        });
+        await get().applyHashRoute();
       }
     },
 
     rotateRecoveryKey: async () => {
-      const oldKey = get().recoveryKey;
-      const wsId = get().workspaceId;
+      let oldKey = get().recoveryKey;
+      let wsId = get().workspaceId;
       if (!oldKey || !wsId) {
-        throw new Error('Workspace recovery key is not initialized.');
+        const local = loadLocalWorkspaceSession();
+        wsId = local?.workspaceId ?? generateWorkspaceId();
+        oldKey = local?.recoveryKey ?? generateRecoveryKey();
       }
       const newKey = generateRecoveryKey();
       const newVerifier = await deriveAuthVerifier(newKey);
 
       // Re-encrypt every server's browser-encrypted secret envelope locally before uploading
       const reEncryptedServers: Array<{ id: string; clientEncryptedSecrets: string }> = [];
+      const updatedLocalServers: ServerRecord[] = [];
       for (const srv of get().servers) {
-        if (!srv.clientEncryptedSecrets) continue;
+        if (!srv.clientEncryptedSecrets) {
+          updatedLocalServers.push(srv);
+          continue;
+        }
         const plain = await decryptSecretsFromCloud(oldKey, srv.clientEncryptedSecrets);
         const reCipher = await encryptSecretsForCloud(newKey, plain);
         reEncryptedServers.push({ id: srv.id, clientEncryptedSecrets: reCipher });
+        updatedLocalServers.push({ ...srv, clientEncryptedSecrets: reCipher });
+      }
+
+      if (!get().backendAvailable) {
+        saveLocalWorkspaceSession({
+          workspaceId: wsId,
+          recoveryKey: newKey,
+          bannerDismissed: false,
+          createdAt: get().workspace?.createdAt ?? new Date().toISOString(),
+        });
+        set({
+          workspaceId: wsId,
+          recoveryKey: newKey,
+          authVerifier: newVerifier,
+          recoveryBannerDismissed: false,
+          servers: updatedLocalServers,
+        });
+        syncCurrentStateToLocalStorage();
+        showToast('ok', 'Recovery key rotated and server secrets re-encrypted. Save your new key.');
+        return newKey;
       }
 
       const res = await apiFetch<{ ok: boolean; servers: ServerRecord[] }>(
@@ -1170,6 +1350,26 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
     },
 
     openWorkflow: async (workflowId, tab = 'graph') => {
+      if (!get().backendAvailable) {
+        const found = get().workflows.find((w) => w.id === workflowId);
+        if (!found) {
+          showToast('err', 'Workflow not found in local workspace.');
+          return;
+        }
+        const wfRuns = get().runs.filter((r) => r.workflowId === workflowId);
+        set({
+          workflow: found,
+          selectedNodeId: null,
+          past: [],
+          future: [],
+          conflictBanner: null,
+          activeRun: wfRuns[0] ?? null,
+          view: 'workflow',
+          workflowTab: tab,
+        });
+        updateUrlHash(tab === 'graph' ? `#workflow/${workflowId}` : `#workflow/${workflowId}/${tab}`);
+        return;
+      }
       try {
         const res = await apiFetch<{
           workflow: WorkflowGraph;
@@ -1202,6 +1402,23 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
     },
 
     createWorkflow: async (input) => {
+      if (!get().backendAvailable) {
+        const wsId = get().workspaceId ?? generateWorkspaceId();
+        const wf = createLocalWorkflowRecord(wsId, input);
+        const nextWorkflows = [wf, ...get().workflows];
+        const computed = buildLocalWorkspaceSummary(nextWorkflows, get().servers, get().runs);
+        set({
+          workflows: nextWorkflows,
+          workspaceSummary: computed.summary,
+          workflowSummaries: computed.workflowSummaries,
+          newWorkflowModalOpen: false,
+          syncStatus: 'saved',
+          lastSavedAt: new Date().toISOString(),
+        });
+        syncCurrentStateToLocalStorage(wf);
+        showToast('ok', `Created workflow "${wf.name}"`);
+        return wf;
+      }
       const res = await apiFetch<{ workflow: WorkflowGraph; summary: WorkflowSummary }>(
         '/api/workflows',
         { method: 'POST', body: JSON.stringify(input) },
@@ -1219,6 +1436,23 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
     },
 
     importWorkflowFromJson: async (rawJson) => {
+      if (!get().backendAvailable) {
+        const wsId = get().workspaceId ?? generateWorkspaceId();
+        const { workflow, unknownNodeTypes } = importLocalWorkflowRecord(wsId, rawJson);
+        const nextWorkflows = [workflow, ...get().workflows];
+        const computed = buildLocalWorkspaceSummary(nextWorkflows, get().servers, get().runs);
+        set({
+          workflows: nextWorkflows,
+          workspaceSummary: computed.summary,
+          workflowSummaries: computed.workflowSummaries,
+          importWorkflowModalOpen: false,
+          syncStatus: 'saved',
+          lastSavedAt: new Date().toISOString(),
+        });
+        syncCurrentStateToLocalStorage(workflow);
+        showToast('ok', `Imported workflow "${workflow.name}" (server bindings reset)`);
+        return { workflow, unknownNodeTypes };
+      }
       const res = await apiFetch<{
         workflow: WorkflowGraph;
         summary: WorkflowSummary;
@@ -1240,6 +1474,32 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
     },
 
     duplicateWorkflow: async (workflowId) => {
+      if (!get().backendAvailable) {
+        const orig = get().workflows.find((w) => w.id === workflowId);
+        if (!orig) return;
+        const now = new Date().toISOString();
+        const copy: WorkflowGraph = {
+          ...structuredClone(orig),
+          id: `wf-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+          name: `${orig.name} (copy)`,
+          revision: 1,
+          createdAt: now,
+          updatedAt: now,
+          archivedAt: null,
+        };
+        const nextWorkflows = [copy, ...get().workflows];
+        const computed = buildLocalWorkspaceSummary(nextWorkflows, get().servers, get().runs);
+        set({
+          workflows: nextWorkflows,
+          workspaceSummary: computed.summary,
+          workflowSummaries: computed.workflowSummaries,
+          syncStatus: 'saved',
+          lastSavedAt: now,
+        });
+        syncCurrentStateToLocalStorage(copy);
+        showToast('ok', `Duplicated "${copy.name}"`);
+        return;
+      }
       try {
         const res = await apiFetch<{ workflow: WorkflowGraph; summary: WorkflowSummary }>(
           `/api/workflows/${encodeURIComponent(workflowId)}/duplicate`,
@@ -1259,6 +1519,24 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
     },
 
     archiveWorkflow: async (workflowId) => {
+      if (!get().backendAvailable) {
+        const nextWorkflows = get().workflows.filter((w) => w.id !== workflowId);
+        const computed = buildLocalWorkspaceSummary(nextWorkflows, get().servers, get().runs);
+        set({
+          workflows: nextWorkflows,
+          workspaceSummary: computed.summary,
+          workflowSummaries: computed.workflowSummaries,
+          syncStatus: 'saved',
+          lastSavedAt: new Date().toISOString(),
+        });
+        if (get().workflow?.id === workflowId) {
+          set({ view: 'workspace', workflow: nextWorkflows[0] ?? null });
+          updateUrlHash('#workspace');
+        }
+        syncCurrentStateToLocalStorage();
+        showToast('info', 'Workflow archived');
+        return;
+      }
       try {
         await apiFetch(
           `/api/workflows/${encodeURIComponent(workflowId)}/archive`,
@@ -1285,6 +1563,53 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
       set({ syncStatus: 'saving' });
       const queueKey = `workflow-settings:${workflowId}`;
       const wsId = get().workspaceId;
+
+      if (!get().backendAvailable) {
+        const existing = get().workflows.find((w) => w.id === workflowId);
+        if (!existing) {
+          set({ syncStatus: 'idle' });
+          return;
+        }
+        const now = new Date().toISOString();
+        const nextSettings: WorkflowSettings = {
+          ...(existing.settings ?? createDefaultWorkflowSettings(existing.targetLabel ?? '')),
+          ...(payload.settings ?? {}),
+        };
+        const updatedWf: WorkflowGraph = {
+          ...existing,
+          name: payload.name ?? existing.name,
+          description: payload.description ?? existing.description,
+          targetLabel: payload.targetLabel ?? existing.targetLabel,
+          settings: nextSettings,
+          scope: {
+            ...existing.scope,
+            inScope: nextSettings.scopeIn,
+            outOfScope: nextSettings.scopeOut,
+            authorized: Boolean(nextSettings.authorizedAckAt),
+            authorizedAt: nextSettings.authorizedAckAt,
+            authorizedBy: nextSettings.authorizedAckBy,
+          },
+          revision: (existing.revision ?? 1) + 1,
+          updatedAt: now,
+        };
+        const nextWorkflows = [updatedWf, ...get().workflows.filter((w) => w.id !== workflowId)];
+        const computed = buildLocalWorkspaceSummary(nextWorkflows, get().servers, get().runs);
+        const isCurrent = get().workflow?.id === workflowId;
+        set({
+          workflow: isCurrent ? updatedWf : get().workflow,
+          workflows: nextWorkflows,
+          workspaceSummary: computed.summary,
+          workflowSummaries: computed.workflowSummaries,
+          syncStatus: 'saved',
+          lastSavedAt: now,
+        });
+        syncCurrentStateToLocalStorage(updatedWf);
+        if (!opts?.silent) {
+          showToast('ok', `Saved settings for "${updatedWf.name}"`);
+        }
+        return;
+      }
+
       try {
         const res = await apiFetch<{ workflow: WorkflowGraph; summary: WorkflowSummary }>(
           `/api/workflows/${encodeURIComponent(workflowId)}/settings`,
@@ -1326,6 +1651,16 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
     },
 
     loadWorkflowVersions: async (workflowId) => {
+      if (!get().backendAvailable) {
+        const wsId = get().workspaceId;
+        if (!wsId) {
+          set({ workflowVersions: [], workflowVersionsLoading: false });
+          return;
+        }
+        const blob = loadLocalWorkspaceBlob(wsId, get().workspace?.createdAt ?? new Date().toISOString());
+        set({ workflowVersions: blob.workflowVersions[workflowId] ?? [], workflowVersionsLoading: false });
+        return;
+      }
       set({ workflowVersionsLoading: true });
       try {
         const res = await apiFetch<{ versions: WorkflowVersionRecord[] }>(
@@ -1340,6 +1675,39 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
     },
 
     restoreWorkflowVersion: async (workflowId, versionId) => {
+      if (!get().backendAvailable) {
+        const wsId = get().workspaceId;
+        if (!wsId) return;
+        const blob = loadLocalWorkspaceBlob(wsId, get().workspace?.createdAt ?? new Date().toISOString());
+        const versions = blob.workflowVersions[workflowId] ?? [];
+        const match = versions.find((v) => v.id === versionId);
+        if (!match?.graph) {
+          showToast('err', 'Version snapshot is unavailable.');
+          return;
+        }
+        const now = new Date().toISOString();
+        const curWf = get().workflows.find((w) => w.id === workflowId);
+        const restored: WorkflowGraph = {
+          ...structuredClone(match.graph),
+          revision: (curWf?.revision ?? match.revision) + 1,
+          updatedAt: now,
+        };
+        const nextWorkflows = [restored, ...get().workflows.filter((w) => w.id !== workflowId)];
+        const computed = buildLocalWorkspaceSummary(nextWorkflows, get().servers, get().runs);
+        set({
+          workflow: get().workflow?.id === workflowId ? restored : get().workflow,
+          workflows: nextWorkflows,
+          workspaceSummary: computed.summary,
+          workflowSummaries: computed.workflowSummaries,
+          conflictBanner: null,
+          syncStatus: 'saved',
+          lastSavedAt: now,
+        });
+        syncCurrentStateToLocalStorage(restored);
+        await get().loadWorkflowVersions(workflowId);
+        showToast('ok', `Restored workflow to revision ${restored.revision ?? ''}`);
+        return;
+      }
       const res = await apiFetch<{ workflow: WorkflowGraph; summary: WorkflowSummary }>(
         `/api/workflows/${encodeURIComponent(workflowId)}/versions/${encodeURIComponent(versionId)}/restore`,
         { method: 'POST' },
@@ -1358,6 +1726,24 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
     },
 
     runWorkflowById: async (workflowId) => {
+      const wfLocal = get().workflows.find((w) => w.id === workflowId);
+      if (wfLocal) {
+        const plan = validateAndPlanDag(wfLocal, {
+          serverIds: new Set(get().servers.map((s) => s.id)),
+        });
+        if (!plan.valid) {
+          const first = plan.errors[0]!;
+          showToast('err', `Workflow logic error: ${first.message} ${first.fixHint}`);
+          return;
+        }
+      }
+      if (!get().backendAvailable) {
+        showToast(
+          'info',
+          'Live SSH runs require a ReconFlow Node backend. Set VITE_API_BASE_URL in Vercel to connect your server.',
+        );
+        return;
+      }
       const summary = get().workflowSummaries.find((w) => w.id === workflowId);
       if (summary && !summary.authorized) {
         await get().openWorkflow(workflowId, 'settings');
@@ -1391,19 +1777,29 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
     },
 
     pauseRunById: async (runId) => {
+      if (!get().backendAvailable) return;
       await apiFetch(`/api/runs/${encodeURIComponent(runId)}/pause`, { method: 'POST' }, getAuth());
     },
 
     resumeRunById: async (runId) => {
+      if (!get().backendAvailable) return;
       await apiFetch(`/api/runs/${encodeURIComponent(runId)}/resume`, { method: 'POST' }, getAuth());
     },
 
     stopRunById: async (runId) => {
+      if (!get().backendAvailable) return;
       await apiFetch(`/api/runs/${encodeURIComponent(runId)}/stop`, { method: 'POST' }, getAuth());
       showToast('info', 'Stop signal sent (SIGTERM -> SIGKILL)');
     },
 
     retryRunFromFailedNode: async (runId) => {
+      if (!get().backendAvailable) {
+        showToast(
+          'info',
+          'Live SSH runs require a ReconFlow Node backend. Set VITE_API_BASE_URL in Vercel to connect your server.',
+        );
+        return;
+      }
       try {
         const runRecord = get().runs.find((r) => r.id === runId);
         const serverIds = runRecord
@@ -1616,6 +2012,32 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
       const wf = get().workflow;
       if (!wf) return;
 
+      // Enforce workflow logic rules immediately (blank canvas, missing Target node, disconnected nodes, etc.)
+      let targetNodeIds: Set<string> | undefined;
+      if (opts?.mode === 'single_node' && opts.targetNodeId) {
+        targetNodeIds = new Set([opts.targetNodeId]);
+      } else if (opts?.mode === 'from_node' && opts.targetNodeId) {
+        targetNodeIds = getDownstreamSubgraph(wf.edges, opts.targetNodeId);
+      }
+      const plan = validateAndPlanDag(wf, {
+        serverIds: new Set(get().servers.map((s) => s.id)),
+        targetNodeIds,
+      });
+      if (!plan.valid) {
+        const first = plan.errors[0]!;
+        if (first.nodeId) set({ selectedNodeId: first.nodeId });
+        showToast('err', `Workflow logic error: ${first.message} ${first.fixHint}`);
+        return;
+      }
+
+      if (!get().backendAvailable) {
+        showToast(
+          'info',
+          'Live SSH execution requires a ReconFlow Node backend. Set VITE_API_BASE_URL in Vercel to your ReconFlow server.',
+        );
+        return;
+      }
+
       if (!wf.scope.authorized) {
         set({
           authModalOpen: true,
@@ -1690,7 +2112,10 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
           workflowTab: 'graph',
         });
         updateUrlHash(`#run/${runId}`);
-        if (found.status === 'running' || found.status === 'paused' || found.status === 'queued') {
+        if (
+          get().backendAvailable &&
+          (found.status === 'running' || found.status === 'paused' || found.status === 'queued')
+        ) {
           attachRunStream(found.id);
         }
       }
@@ -1708,6 +2133,50 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
         providerConfigYaml: payload.providerConfigYaml ?? '',
       });
       const credentialFingerprint = await computeClientFingerprint(payload.secret);
+
+      if (!get().backendAvailable) {
+        const now = new Date().toISOString();
+        const server: ServerRecord = {
+          id: `srv-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+          workspaceId: get().workspaceId ?? '',
+          name: payload.name,
+          host: payload.host,
+          port: payload.port,
+          username: payload.username,
+          authType: payload.authType,
+          credentialFingerprint,
+          clientEncryptedSecrets,
+          hostKeyFingerprint: null,
+          hostKeyTrusted: false,
+          jumpHost: payload.jumpHost?.trim() ? payload.jumpHost.trim() : null,
+          tags: payload.tags ?? [],
+          status: 'offline',
+          osInfo: null,
+          arch: null,
+          packageManager: null,
+          hasSudo: null,
+          latencyMs: null,
+          onboarded: false,
+          maxConcurrency: payload.maxConcurrency ?? 3,
+          tools: {},
+          hasProviderConfig: Boolean(payload.providerConfigYaml?.trim()),
+          lastSeenAt: null,
+          createdAt: now,
+        };
+        const nextServers = [...get().servers, server];
+        const computed = buildLocalWorkspaceSummary(get().workflows, nextServers, get().runs);
+        set({
+          servers: nextServers,
+          selectedServerId: server.id,
+          workspaceSummary: computed.summary,
+          serversHealth: computed.serversHealth,
+          syncStatus: 'saved',
+          lastSavedAt: now,
+        });
+        syncCurrentStateToLocalStorage();
+        showToast('ok', `Added "${server.name}" (encrypted in browser with your recovery key)`);
+        return server;
+      }
 
       const res = await apiFetch<{ server: ServerRecord }>(
         '/api/servers',
@@ -1753,16 +2222,54 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
         tags: payload.tags,
         maxConcurrency: payload.maxConcurrency,
       };
+      let nextEncrypted: string | undefined;
+      let nextFingerprint: string | undefined;
+      let nextHasProvider: boolean | undefined;
       if (payload.secret && payload.secret.trim()) {
         if (!key) throw new Error('Workspace recovery key missing.');
-        body.clientEncryptedSecrets = await encryptSecretsForCloud(key, {
+        nextEncrypted = await encryptSecretsForCloud(key, {
           secret: payload.secret,
           passphrase: payload.passphrase ?? '',
           providerConfigYaml: payload.providerConfigYaml ?? '',
         });
-        body.credentialFingerprint = await computeClientFingerprint(payload.secret);
-        body.hasProviderConfig = Boolean(payload.providerConfigYaml?.trim());
+        nextFingerprint = await computeClientFingerprint(payload.secret);
+        nextHasProvider = Boolean(payload.providerConfigYaml?.trim());
+        body.clientEncryptedSecrets = nextEncrypted;
+        body.credentialFingerprint = nextFingerprint;
+        body.hasProviderConfig = nextHasProvider;
       }
+
+      if (!get().backendAvailable) {
+        const existing = get().servers.find((s) => s.id === serverId);
+        if (!existing) throw new Error('Server not found.');
+        const updated: ServerRecord = {
+          ...existing,
+          name: payload.name ?? existing.name,
+          host: payload.host ?? existing.host,
+          port: payload.port ?? existing.port,
+          username: payload.username ?? existing.username,
+          authType: payload.authType ?? existing.authType,
+          jumpHost: payload.jumpHost !== undefined ? payload.jumpHost : existing.jumpHost,
+          tags: payload.tags ?? existing.tags,
+          maxConcurrency: payload.maxConcurrency ?? existing.maxConcurrency,
+          ...(nextEncrypted ? { clientEncryptedSecrets: nextEncrypted } : {}),
+          ...(nextFingerprint ? { credentialFingerprint: nextFingerprint } : {}),
+          ...(nextHasProvider !== undefined ? { hasProviderConfig: nextHasProvider } : {}),
+        };
+        const nextServers = get().servers.map((s) => (s.id === serverId ? updated : s));
+        const computed = buildLocalWorkspaceSummary(get().workflows, nextServers, get().runs);
+        set({
+          servers: nextServers,
+          workspaceSummary: computed.summary,
+          serversHealth: computed.serversHealth,
+          syncStatus: 'saved',
+          lastSavedAt: new Date().toISOString(),
+        });
+        syncCurrentStateToLocalStorage();
+        showToast('ok', `Updated server "${updated.name}"`);
+        return updated;
+      }
+
       const res = await apiFetch<{ server: ServerRecord }>(
         `/api/servers/${encodeURIComponent(serverId)}`,
         { method: 'PUT', body: JSON.stringify(body) },
@@ -1788,6 +2295,27 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
         providerConfigYaml: payload.providerConfigYaml ?? '',
       });
       const credentialFingerprint = await computeClientFingerprint(payload.secret);
+
+      if (!get().backendAvailable) {
+        const existing = get().servers.find((s) => s.id === serverId);
+        if (!existing) throw new Error('Server not found.');
+        const updated: ServerRecord = {
+          ...existing,
+          authType: payload.authType,
+          clientEncryptedSecrets,
+          credentialFingerprint,
+          hasProviderConfig: Boolean(payload.providerConfigYaml?.trim()),
+        };
+        set({
+          servers: get().servers.map((s) => (s.id === serverId ? updated : s)),
+          syncStatus: 'saved',
+          lastSavedAt: new Date().toISOString(),
+        });
+        syncCurrentStateToLocalStorage();
+        showToast('ok', `Rotated credential on ${updated.name}`);
+        return;
+      }
+
       const res = await apiFetch<{ server: ServerRecord }>(
         `/api/servers/${encodeURIComponent(serverId)}/secret`,
         {
@@ -1811,6 +2339,21 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
 
     deleteServer: async (serverId) => {
       set({ syncStatus: 'saving' });
+      if (!get().backendAvailable) {
+        const next = get().servers.filter((s) => s.id !== serverId);
+        const computed = buildLocalWorkspaceSummary(get().workflows, next, get().runs);
+        set({
+          servers: next,
+          selectedServerId: get().selectedServerId === serverId ? (next[0]?.id ?? null) : get().selectedServerId,
+          workspaceSummary: computed.summary,
+          serversHealth: computed.serversHealth,
+          syncStatus: 'saved',
+          lastSavedAt: new Date().toISOString(),
+        });
+        syncCurrentStateToLocalStorage();
+        showToast('info', 'Server removed');
+        return;
+      }
       await apiFetch(`/api/servers/${encodeURIComponent(serverId)}`, { method: 'DELETE' }, getAuth());
       const next = get().servers.filter((s) => s.id !== serverId);
       set({
@@ -1824,6 +2367,13 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
     },
 
     startOnboarding: async (serverId, fromStepIndex = 0) => {
+      if (!get().backendAvailable) {
+        showToast(
+          'info',
+          'SSH server onboarding requires a ReconFlow Node backend. Set VITE_API_BASE_URL in Vercel to connect.',
+        );
+        return;
+      }
       const ephMap = await decryptEphemeralSecretsForServers([serverId]);
       await apiFetch(
         `/api/servers/${encodeURIComponent(serverId)}/onboard`,
@@ -1860,6 +2410,13 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
     },
 
     checkServerTools: async (serverId) => {
+      if (!get().backendAvailable) {
+        showToast(
+          'info',
+          'SSH tool checks require a ReconFlow Node backend. Set VITE_API_BASE_URL in Vercel to connect.',
+        );
+        return;
+      }
       const ephMap = await decryptEphemeralSecretsForServers([serverId]);
       const res = await apiFetch<{ server: ServerRecord }>(
         `/api/servers/${encodeURIComponent(serverId)}/check-tools`,
@@ -1871,6 +2428,13 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
     },
 
     updateServerTool: async (serverId, binary) => {
+      if (!get().backendAvailable) {
+        showToast(
+          'info',
+          'Remote tool installation requires a ReconFlow Node backend. Set VITE_API_BASE_URL in Vercel to connect.',
+        );
+        return;
+      }
       const ephMap = await decryptEphemeralSecretsForServers([serverId]);
       const res = await apiFetch<{ server: ServerRecord }>(
         `/api/servers/${encodeURIComponent(serverId)}/update-tool`,
@@ -1882,6 +2446,13 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
     },
 
     fetchToolHelp: async (serverId, binary) => {
+      if (!get().backendAvailable) {
+        return {
+          binary,
+          exitCode: 1,
+          output: 'Connect a ReconFlow Node backend (VITE_API_BASE_URL) to inspect live SSH tool flags.',
+        };
+      }
       const ephMap = await decryptEphemeralSecretsForServers([serverId]);
       return apiFetch<{ binary: string; exitCode: number; output: string }>(
         `/api/servers/${encodeURIComponent(serverId)}/tool-help`,
@@ -1893,6 +2464,20 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
     updateWorkspaceSettings: async (patch) => {
       set({ syncStatus: 'saving' });
       const wsId = get().workspaceId;
+      if (!get().backendAvailable) {
+        const nextRates: RateLimitDefaults = {
+          ...get().rateLimits,
+          ...(patch.rateLimits ?? {}),
+        };
+        set({
+          transportMode: patch.transportMode ?? get().transportMode,
+          rateLimits: nextRates,
+          syncStatus: 'saved',
+          lastSavedAt: new Date().toISOString(),
+        });
+        syncCurrentStateToLocalStorage();
+        return;
+      }
       try {
         const res = await apiFetch<{ settings: { transportMode: 'mock' | 'ssh'; rateLimits: RateLimitDefaults } }>(
           '/api/settings',
@@ -1930,7 +2515,7 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
     },
 
     refreshAuditLogs: async () => {
-      if (!get().workspaceId || !get().authVerifier) return;
+      if (!get().backendAvailable || !get().workspaceId || !get().authVerifier) return;
       try {
         const res = await apiFetch<{ auditLogs: AuditEntry[] }>('/api/audit-logs', {}, getAuth());
         set({ auditLogs: res.auditLogs });

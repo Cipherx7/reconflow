@@ -90,6 +90,13 @@ export RECONFLOW_TRANSPORT=ssh
 docker compose up --build
 ```
 
+### Deploying on Vercel (`https://reconflow-ruddy.vercel.app`)
+ReconFlow includes a `vercel.json` configured for static Vite SPA hosting (`npm run build` -> `dist/`).
+- **Standalone Vercel mode (no backend required):** Works out of the box with zero `NetworkError` errors. Your 256-bit recovery key is generated immediately in the browser, and workflows, version history, settings, JavaScript sandbox tests, and browser-encrypted server credentials persist locally.
+- **Connecting live SSH execution & cloud sync:** Because Vercel serverless functions cannot maintain long-lived `ssh2` sockets, SSE streams, or SQLite files, host `server.ts` (using the included `Dockerfile`) on any persistent Node host (Fly.io, Railway, Render, or your own VPS):
+  1. Set `VITE_API_BASE_URL=https://your-reconflow-backend.example.com` in **Vercel -> Project Settings -> Environment Variables** and redeploy.
+  2. Set `ALLOWED_ORIGINS=https://reconflow-ruddy.vercel.app` (and `RECONFLOW_MASTER_KEY`, `RECONFLOW_TRANSPORT=ssh`) on your persistent backend.
+
 ### Run Tests
 ```bash
 npm test

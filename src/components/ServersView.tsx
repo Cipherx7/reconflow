@@ -27,6 +27,7 @@ function ServerCredsModal({
   const addServer = useReconStore((s) => s.addServer);
   const updateServer = useReconStore((s) => s.updateServer);
   const startOnboarding = useReconStore((s) => s.startOnboarding);
+  const backendAvailable = useReconStore((s) => s.backendAvailable);
   const setToast = useReconStore((s) => s.setToast);
 
   const [name, setName] = useState(editingServer?.name ?? '');
@@ -84,7 +85,9 @@ function ServerCredsModal({
           providerConfigYaml,
         });
         onClose();
-        void startOnboarding(created.id, 0);
+        if (backendAvailable) {
+          void startOnboarding(created.id, 0);
+        }
       }
     } catch (err) {
       setToast({ kind: 'err', message: err instanceof Error ? err.message : 'Failed to save server credentials' });

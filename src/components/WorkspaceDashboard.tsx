@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
+  ChevronDown,
   Copy,
   FileCode2,
   Pause,
@@ -166,8 +167,8 @@ function NewWorkflowModal() {
                     : 'border-[var(--rf-line)] bg-[var(--rf-bg)] hover:border-[var(--rf-mut)]'
                 }`}
               >
-                <div className="text-[12.5px] font-medium text-[var(--rf-fg)]">Blank starter</div>
-                <div className="text-[11px] text-[var(--rf-mut)] mt-0.5">Target + subfinder ready to wire</div>
+                <div className="text-[12.5px] font-medium text-[var(--rf-fg)]">Blank canvas</div>
+                <div className="text-[11px] text-[var(--rf-mut)] mt-0.5">Empty graph — start by adding a Target node</div>
               </button>
               {templates.map((tpl) => (
                 <button
@@ -345,6 +346,26 @@ export function WorkspaceDashboard() {
   const [filter, setFilter] = useState<FilterChip>('all');
   const [sort, setSort] = useState<SortMode>('recent');
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [newMenuOpen, setNewMenuOpen] = useState(false);
+  const newMenuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!newMenuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (newMenuRef.current && !newMenuRef.current.contains(e.target as Node)) {
+        setNewMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setNewMenuOpen(false);
+    };
+    window.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [newMenuOpen]);
 
   // Tick elapsed timers once per second while any workflow is actively running
   const anyRunning = workflows.some(
@@ -437,33 +458,73 @@ export function WorkspaceDashboard() {
                 className="w-48 sm:w-56 pl-8 pr-3 py-1.5 rounded-md border border-[var(--rf-line)] bg-[var(--rf-panel)] text-[13px] text-[var(--rf-fg)] placeholder:text-[var(--rf-mut)] focus:border-[var(--rf-accent)] focus:outline-none"
               />
             </div>
-            <button
-              type="button"
-              onClick={() => setNewWorkflowModalOpen(true)}
-              data-testid="workspace-new-workflow-btn"
-              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] text-[13px] font-medium hover:brightness-105 transition-all whitespace-nowrap shrink-0"
-            >
-              <Plus className="w-3.5 h-3.5" aria-hidden="true" />
-              New workflow
-            </button>
-            <button
-              type="button"
-              onClick={() => setView('templates')}
-              data-testid="workspace-from-template-btn"
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-[var(--rf-line)] bg-[var(--rf-panel)] text-[13px] text-[var(--rf-fg)] hover:border-[var(--rf-accent)] transition-colors whitespace-nowrap shrink-0"
-            >
-              <FileCode2 className="w-3.5 h-3.5 text-[var(--rf-mut)]" aria-hidden="true" />
-              From template
-            </button>
-            <button
-              type="button"
-              onClick={() => setImportWorkflowModalOpen(true)}
-              data-testid="workspace-import-workflow-btn"
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-[var(--rf-line)] bg-[var(--rf-panel)] text-[13px] text-[var(--rf-fg)] hover:border-[var(--rf-accent)] transition-colors whitespace-nowrap shrink-0"
-            >
-              <Upload className="w-3.5 h-3.5 text-[var(--rf-mut)]" aria-hidden="true" />
-              Import
-            </button>
+            <div className="relative inline-flex" ref={newMenuRef}>
+              <div className="inline-flex items-stretch rounded-md bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] overflow-hidden shadow-sm">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setNewMenuOpen(false);
+                    setNewWorkflowModalOpen(true);
+                  }}
+                  data-testid="workspace-new-workflow-btn"
+                  className="inline-flex items-center gap-1.5 pl-3.5 pr-2.5 py-1.5 text-[13px] font-medium hover:brightness-105 transition-all whitespace-nowrap shrink-0"
+                >
+                  <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                  New workflow
+                </button>
+                <span className="w-px my-1 bg-[var(--rf-accent-fg)]/25 shrink-0" aria-hidden="true" />
+                <button
+                  type="button"
+                  onClick={() => setNewMenuOpen((o) => !o)}
+                  aria-label="More workflow creation options"
+                  aria-haspopup="menu"
+                  aria-expanded={newMenuOpen}
+                  data-testid="workspace-new-workflow-menu-btn"
+                  className="inline-flex items-center justify-center px-2 py-1.5 hover:brightness-105 transition-all shrink-0"
+                >
+                  <ChevronDown
+                    className={`w-3.5 h-3.5 transition-transform ${newMenuOpen ? 'rotate-180' : ''}`}
+                    aria-hidden="true"
+                  />
+                </button>
+              </div>
+
+              {newMenuOpen && (
+                <div
+                  role="menu"
+                  aria-label="Create workflow options"
+                  data-testid="workspace-new-workflow-dropdown"
+                  className="absolute right-0 top-[calc(100%+6px)] z-30 w-48 rounded-md border border-[var(--rf-line)] bg-[var(--rf-panel)] shadow-2xl py-1"
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setNewMenuOpen(false);
+                      setView('templates');
+                    }}
+                    data-testid="workspace-from-template-btn"
+                    className="w-full px-3 py-2 flex items-center gap-2 text-left text-[12.5px] text-[var(--rf-fg)] hover:bg-[var(--rf-panel2)] transition-colors"
+                  >
+                    <FileCode2 className="w-3.5 h-3.5 text-[var(--rf-mut)] shrink-0" aria-hidden="true" />
+                    <span>From template</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setNewMenuOpen(false);
+                      setImportWorkflowModalOpen(true);
+                    }}
+                    data-testid="workspace-import-workflow-btn"
+                    className="w-full px-3 py-2 flex items-center gap-2 text-left text-[12.5px] text-[var(--rf-fg)] hover:bg-[var(--rf-panel2)] transition-colors"
+                  >
+                    <Upload className="w-3.5 h-3.5 text-[var(--rf-mut)] shrink-0" aria-hidden="true" />
+                    <span>Import workflow</span>
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
         </div>
 
@@ -559,45 +620,17 @@ export function WorkspaceDashboard() {
           {/* Workflow List */}
           <div className="rounded-lg border border-[var(--rf-line)] bg-[var(--rf-panel)] overflow-hidden">
             {filteredWorkflows.length === 0 ? (
-              <div className="p-10 text-center space-y-3" data-testid="workspace-empty-state">
+              <div className="p-10 text-center space-y-2" data-testid="workspace-empty-state">
                 <div className="text-[14px] font-medium text-[var(--rf-fg)]">
                   {workflows.length === 0
-                    ? 'No workflows yet. Create one or import one.'
+                    ? 'No workflows yet.'
                     : 'No workflows match your filter'}
                 </div>
                 <p className="text-[12.5px] text-[var(--rf-mut)]">
                   {workflows.length === 0
-                    ? 'Start with a blank recon pipeline, pick a ready-made template, or import a JSON export.'
+                    ? 'Use New workflow above to start a blank graph, pick a template, or import JSON.'
                     : 'Try clearing the search query or switching to the All filter.'}
                 </p>
-                {workflows.length === 0 && (
-                  <div className="pt-1 flex flex-wrap items-center justify-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setNewWorkflowModalOpen(true)}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] text-[12.5px] font-medium hover:brightness-105"
-                    >
-                      <Plus className="w-3.5 h-3.5" />
-                      New workflow
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setView('templates')}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] text-[12.5px] text-[var(--rf-fg)] hover:border-[var(--rf-accent)]"
-                    >
-                      <FileCode2 className="w-3.5 h-3.5 text-[var(--rf-mut)]" />
-                      From template
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setImportWorkflowModalOpen(true)}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] text-[12.5px] text-[var(--rf-fg)] hover:border-[var(--rf-accent)]"
-                    >
-                      <Upload className="w-3.5 h-3.5 text-[var(--rf-mut)]" />
-                      Import
-                    </button>
-                  </div>
-                )}
               </div>
             ) : (
               <div className="overflow-x-auto">

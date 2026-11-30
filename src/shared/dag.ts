@@ -11,6 +11,9 @@ export interface DagValidationError {
     | 'INVALID_CONFIG'
     | 'INVALID_JS_NODE'
     | 'EMPTY_WORKFLOW'
+    | 'MISSING_TARGET_NODE'
+    | 'EMPTY_TARGET'
+    | 'DISCONNECTED_NODE'
     | 'MISSING_SCOPE';
   nodeId?: string;
   edgeId?: string;
@@ -18,9 +21,17 @@ export interface DagValidationError {
   fixHint: string;
 }
 
+export interface DagValidationWarning {
+  code: 'NO_DOWNSTREAM_NODES';
+  nodeId?: string;
+  message: string;
+  fixHint: string;
+}
+
 export interface DagValidationResult {
   valid: boolean;
   errors: DagValidationError[];
+  warnings: DagValidationWarning[];
   layers: string[][];
 }
 
@@ -42,11 +53,22 @@ export function isJsNodeValidated(config: Record<string, unknown>): {
   return { status: 'not_run', stale: Boolean(hash && hash !== currentHash) };
 }
 
+function extractTargetEntries(rawTargets: unknown): string[] {
+  if (typeof rawTargets !== 'string') return [];
+  return rawTargets
+    .split(/[\n,]+/)
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+}
+
 export function validateAndPlanDag(
   graph: WorkflowGraph,
   options?: { serverIds?: Set<string>; targetNodeIds?: Set<string> },
 ): DagValidationResult {
   const errors: DagValidationError[] = [];
+  const warnings: DagValidationWarning[] = [];
+  const isPartialSubgraphRun = Boolean(options?.targetNodeIds);
+
   const activeNodes = options?.targetNodeIds
     ? graph.nodes.filter((n) => options.targetNodeIds!.has(n.id))
     : graph.nodes;
@@ -56,10 +78,33 @@ export function validateAndPlanDag(
   if (activeNodes.length === 0) {
     errors.push({
       code: 'EMPTY_WORKFLOW',
-      message: 'Workflow has no nodes to execute.',
-      fixHint: 'Drop a Target node onto the canvas and connect recon nodes to it.',
+      message: 'Workflow is blank and has no nodes to run.',
+      fixHint: 'Add a Target node from the Input section to initiate the workflow, then connect recon nodes to it.',
     });
-    return { valid: false, errors, layers: [] };
+    return { valid: false, errors, warnings, layers: [] };
+  }
+
+  // Full-workflow initiation logic: a Target node is mandatory to seed downstream recon nodes
+  const targetNodes = activeNodes.filter((n) => n.data.type === 'target');
+  if (!isPartialSubgraphRun && targetNodes.length === 0) {
+    errors.push({
+      code: 'MISSING_TARGET_NODE',
+      message: 'A Target node is required to initiate this workflow.',
+      fixHint: 'Add a Target node from the Input section and connect its output to your first recon node.',
+    });
+  }
+
+  // Every Target node must contain at least one domain, IP, or CIDR
+  for (const tNode of targetNodes) {
+    const entries = extractTargetEntries(tNode.data.config?.targets);
+    if (entries.length === 0) {
+      errors.push({
+        code: 'EMPTY_TARGET',
+        nodeId: tNode.id,
+        message: `Target node "${tNode.data.label}" has no targets configured.`,
+        fixHint: `Select "${tNode.data.label}" and enter at least one authorized domain, IP, or CIDR.`,
+      });
+    }
   }
 
   if (graph.scope.inScope.length === 0) {
@@ -178,6 +223,52 @@ export function validateAndPlanDag(
     inDegree.set(edge.target, (inDegree.get(edge.target) ?? 0) + 1);
   }
 
+  // Reachability from Target nodes: every non-entry node must be fed downstream from a Target node
+  if (!isPartialSubgraphRun && targetNodes.length > 0) {
+    const reachableFromTarget = new Set<string>();
+    const queue: string[] = [];
+    for (const t of targetNodes) {
+      reachableFromTarget.add(t.id);
+      queue.push(t.id);
+    }
+    while (queue.length > 0) {
+      const cur = queue.shift()!;
+      for (const nextId of adjacency.get(cur) ?? []) {
+        if (!reachableFromTarget.has(nextId)) {
+          reachableFromTarget.add(nextId);
+          queue.push(nextId);
+        }
+      }
+    }
+
+    for (const node of activeNodes) {
+      const plugin = getNodePlugin(node.data.type);
+      if (!plugin || plugin.inputs.length === 0) continue;
+      if (!reachableFromTarget.has(node.id)) {
+        const incomingCount = activeEdges.filter((e) => e.target === node.id).length;
+        errors.push({
+          code: 'DISCONNECTED_NODE',
+          nodeId: node.id,
+          message:
+            incomingCount === 0
+              ? `Node "${node.data.label}" has no upstream input and cannot run.`
+              : `Node "${node.data.label}" is not reachable from any Target node.`,
+          fixHint: `Connect a Target node (or an upstream node fed by Target) into "${node.data.label}".`,
+        });
+      }
+    }
+
+    // Helpful warning if the user only placed a Target node with no downstream recon steps yet
+    if (activeNodes.length === targetNodes.length) {
+      warnings.push({
+        code: 'NO_DOWNSTREAM_NODES',
+        nodeId: targetNodes[0]?.id,
+        message: 'Target node has no downstream recon nodes connected yet.',
+        fixHint: 'Connect subfinder, amass, dnsrecon, or another tool node to run reconnaissance.',
+      });
+    }
+  }
+
   const layers: string[][] = [];
   let visited = 0;
   let frontier = activeNodes.filter((n) => (inDegree.get(n.id) ?? 0) === 0).map((n) => n.id);
@@ -207,6 +298,7 @@ export function validateAndPlanDag(
   return {
     valid: errors.length === 0,
     errors,
+    warnings,
     layers,
   };
 }

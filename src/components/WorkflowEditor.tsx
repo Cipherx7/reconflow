@@ -36,6 +36,7 @@ import {
   AlertTriangle,
   X,
 } from 'lucide-react';
+import { validateAndPlanDag } from '../shared/dag';
 import { ALL_NODE_PLUGINS, NODE_CATEGORIES, arePortTypesCompatible, getNodePlugin } from '../shared/nodes';
 import { formatDurationCompact } from '../shared/progress';
 import type { ReconNodePlugin, WorkflowEdgeInstance, WorkflowNodeInstance } from '../shared/types';
@@ -381,10 +382,17 @@ export function WorkflowEditor() {
     [paletteWidth, inspectorWidth],
   );
 
+  const [logicMenuOpen, setLogicMenuOpen] = useState(false);
+
   const currentSummary = useMemo(
     () => (workflow ? workflowSummaries.find((w) => w.id === workflow.id) ?? null : null),
     [workflow, workflowSummaries],
   );
+
+  const dagValidation = useMemo(() => {
+    if (!workflow) return null;
+    return validateAndPlanDag(workflow, { serverIds: new Set(servers.map((s) => s.id)) });
+  }, [workflow, servers]);
 
   const allNodesMeasured = Boolean(
     workflow &&
@@ -695,6 +703,26 @@ export function WorkflowEditor() {
                 <Download className="w-3.5 h-3.5" aria-hidden="true" />
                 Export
               </button>
+              {dagValidation && (dagValidation.errors.length > 0 || dagValidation.warnings.length > 0) && (
+                <button
+                  type="button"
+                  onClick={() => setLogicMenuOpen((o) => !o)}
+                  data-testid="workflow-logic-status-btn"
+                  title="Inspect workflow logic errors and warnings"
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded border text-[11.5px] font-mono whitespace-nowrap transition-colors ${
+                    dagValidation.errors.length > 0
+                      ? 'border-[var(--rf-bad)]/60 bg-[var(--rf-bad)]/10 text-[var(--rf-bad)] hover:bg-[var(--rf-bad)]/15'
+                      : 'border-[var(--rf-warn)]/60 bg-[var(--rf-warn)]/10 text-[var(--rf-warn)] hover:bg-[var(--rf-warn)]/15'
+                  }`}
+                >
+                  <AlertTriangle className="w-3 h-3 shrink-0" aria-hidden="true" />
+                  <span>
+                    {dagValidation.errors.length > 0
+                      ? `${dagValidation.errors.length} logic ${dagValidation.errors.length === 1 ? 'error' : 'errors'}`
+                      : `${dagValidation.warnings.length} warning`}
+                  </span>
+                </button>
+              )}
             </>
           )}
 
@@ -953,70 +981,139 @@ export function WorkflowEditor() {
 
             {/* Center React Flow Canvas */}
             <main className="relative flex-1 min-w-0 min-h-0 h-full overflow-hidden bg-[var(--rf-bg)]" data-testid="workflow-canvas">
-              {workflow && workflow.nodes.length === 0 ? (
-                <div className="h-full flex flex-col items-center justify-center p-6 text-center">
-                  <h2 className="text-[15px] font-semibold text-[var(--rf-fg)]">Start a reconnaissance workflow</h2>
-                  <p className="mt-1.5 max-w-sm text-[13px] text-[var(--rf-mut)]">
-                    Add a server in Servers, then drop a Target node from the left palette or load a ready-made template.
-                  </p>
-                  <div className="mt-4 flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => addNode('target', { x: 120, y: 180 })}
-                      className="px-3.5 py-1.5 rounded-md bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] text-[12.5px] font-medium"
-                    >
-                      Drop Target node
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => requestWorkflowExit('templates')}
-                      className="px-3.5 py-1.5 rounded-md border border-[var(--rf-line)] bg-[var(--rf-panel)] text-[12.5px] text-[var(--rf-fg)]"
-                    >
-                      Browse templates
-                    </button>
+              <ReactFlow
+                nodes={rfNodes}
+                edges={rfEdges}
+                nodeTypes={nodeTypes}
+                onNodesChange={onNodesChange}
+                onEdgesChange={onEdgesChange}
+                onConnect={onConnect}
+                onNodeClick={(_e, node) => {
+                  setSelectedNodeId(node.id);
+                  if (inspectorCollapsed) openInspectorPeek();
+                }}
+                onNodeDoubleClick={(_e, node) => {
+                  const wfNode = workflow?.nodes.find((n) => n.id === node.id);
+                  if (wfNode?.data.type === 'javascript') {
+                    setSelectedNodeId(wfNode.id);
+                    setJsEditorNodeId(wfNode.id);
+                  }
+                }}
+                onPaneClick={() => {
+                  setSelectedNodeId(null);
+                  setLogicMenuOpen(false);
+                }}
+                snapToGrid
+                snapGrid={[20, 20]}
+                minZoom={0.2}
+                maxZoom={2}
+                defaultViewport={{ x: 60, y: 60, zoom: DEFAULT_CANVAS_ZOOM }}
+                fitView={Boolean(workflow && workflow.nodes.length > 0)}
+                fitViewOptions={{ padding: 0.2, minZoom: 0.25, maxZoom: DEFAULT_CANVAS_ZOOM }}
+              >
+                <Background variant={BackgroundVariant.Dots} gap={20} size={2.5} color="var(--grid-dot)" />
+                <Controls showInteractive={false} />
+                <CanvasZoomBadge />
+                <CanvasAutoFit fitKey={fitKey} />
+                <MiniMap
+                  pannable
+                  zoomable
+                  nodeColor="var(--rf-line)"
+                  maskColor="rgba(12, 18, 24, 0.55)"
+                />
+              </ReactFlow>
+
+              {workflow && workflow.nodes.length === 0 && (
+                <div
+                  className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center p-6"
+                  data-testid="blank-canvas-overlay"
+                >
+                  <div className="pointer-events-auto max-w-sm rounded-lg border border-[var(--rf-line)] bg-[var(--rf-panel)]/95 backdrop-blur-sm px-6 py-5 text-center shadow-xl">
+                    <h2 className="text-[14.5px] font-semibold text-[var(--rf-fg)]">Blank workflow</h2>
+                    <p className="mt-1.5 text-[12.5px] text-[var(--rf-mut)] leading-relaxed">
+                      A <strong className="text-[var(--rf-fg)]">Target</strong> node is required to initiate reconnaissance. Add one below, then connect recon tools from the left palette.
+                    </p>
+                    <div className="mt-4 flex items-center justify-center">
+                      <button
+                        type="button"
+                        onClick={() => addNode('target', { x: 140, y: 180 })}
+                        data-testid="blank-canvas-add-target-btn"
+                        className="px-3.5 py-1.5 rounded-md bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] text-[12.5px] font-medium hover:brightness-105 transition-all"
+                      >
+                        Add Target node
+                      </button>
+                    </div>
                   </div>
                 </div>
-              ) : (
-                <ReactFlow
-                  nodes={rfNodes}
-                  edges={rfEdges}
-                  nodeTypes={nodeTypes}
-                  onNodesChange={onNodesChange}
-                  onEdgesChange={onEdgesChange}
-                  onConnect={onConnect}
-                  onNodeClick={(_e, node) => {
-                    setSelectedNodeId(node.id);
-                    if (inspectorCollapsed) openInspectorPeek();
-                  }}
-                  onNodeDoubleClick={(_e, node) => {
-                    const wfNode = workflow?.nodes.find((n) => n.id === node.id);
-                    if (wfNode?.data.type === 'javascript') {
-                      setSelectedNodeId(wfNode.id);
-                      setJsEditorNodeId(wfNode.id);
-                    }
-                  }}
-                  onPaneClick={() => setSelectedNodeId(null)}
-                  snapToGrid
-                  snapGrid={[20, 20]}
-                  minZoom={0.2}
-                  maxZoom={2}
-                  defaultViewport={{ x: 60, y: 60, zoom: DEFAULT_CANVAS_ZOOM }}
-                  fitView
-                  fitViewOptions={{ padding: 0.2, minZoom: 0.25, maxZoom: DEFAULT_CANVAS_ZOOM }}
-                >
-                  <Background variant={BackgroundVariant.Dots} gap={20} size={2.5} color="var(--grid-dot)" />
-                  <Controls showInteractive={false} />
-                  <CanvasZoomBadge />
-                  <CanvasAutoFit fitKey={fitKey} />
-                  <MiniMap
-                    pannable
-                    zoomable
-                    nodeColor="var(--rf-line)"
-                    maskColor="rgba(12, 18, 24, 0.55)"
-                  />
-                </ReactFlow>
               )}
-              {servers.length === 0 && (
+
+              {logicMenuOpen && dagValidation && (dagValidation.errors.length > 0 || dagValidation.warnings.length > 0) && (
+                <div
+                  data-testid="workflow-logic-popover"
+                  className="absolute top-3 right-3 z-30 w-[360px] max-w-[calc(100%-24px)] rounded-lg border border-[var(--rf-line)] bg-[var(--rf-panel)] shadow-2xl overflow-hidden"
+                >
+                  <div className="px-3.5 py-2.5 border-b border-[var(--rf-line)] flex items-center justify-between gap-2">
+                    <span className="font-mono text-[11px] uppercase tracking-wider text-[var(--rf-fg)] font-semibold">
+                      Workflow logic checks
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setLogicMenuOpen(false)}
+                      aria-label="Close logic checks"
+                      className="text-[var(--rf-mut)] hover:text-[var(--rf-fg)]"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                  <div className="max-h-72 overflow-y-auto divide-y divide-[var(--rf-line)]/70">
+                    {dagValidation.errors.map((err, idx) => (
+                      <div key={`${err.code}-${err.nodeId ?? idx}`} className="p-3 space-y-1">
+                        <div className="flex items-start justify-between gap-2">
+                          <span className="text-[12px] font-medium text-[var(--rf-bad)] leading-snug">
+                            {err.message}
+                          </span>
+                          <span className="font-mono text-[9.5px] uppercase text-[var(--rf-mut)] shrink-0">
+                            {err.code.replace(/_/g, ' ')}
+                          </span>
+                        </div>
+                        <p className="text-[11.5px] text-[var(--rf-mut)] leading-snug">{err.fixHint}</p>
+                        {(err.code === 'EMPTY_WORKFLOW' || err.code === 'MISSING_TARGET_NODE') && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              addNode('target', { x: 100, y: 160 });
+                              setLogicMenuOpen(false);
+                            }}
+                            className="mt-1 inline-flex items-center px-2 py-0.5 rounded bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] text-[11px] font-medium hover:brightness-105"
+                          >
+                            + Add Target node
+                          </button>
+                        )}
+                        {err.nodeId && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedNodeId(err.nodeId!);
+                              setLogicMenuOpen(false);
+                            }}
+                            className="mt-1 inline-flex items-center px-2 py-0.5 rounded border border-[var(--rf-line)] bg-[var(--rf-bg)] text-[11px] text-[var(--rf-fg)] hover:border-[var(--rf-accent)]"
+                          >
+                            Inspect node
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                    {dagValidation.warnings.map((warn, idx) => (
+                      <div key={`${warn.code}-${idx}`} className="p-3 space-y-1">
+                        <div className="text-[12px] font-medium text-[var(--rf-warn)] leading-snug">{warn.message}</div>
+                        <p className="text-[11.5px] text-[var(--rf-mut)] leading-snug">{warn.fixHint}</p>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {servers.length === 0 && !logicMenuOpen && workflow && workflow.nodes.length > 0 && (
                 <div className="absolute top-3 left-1/2 -translate-x-1/2 rounded-md border border-[var(--rf-warn)]/60 bg-[var(--rf-panel)] px-3 py-1.5 text-[12px] text-[var(--rf-warn)]">
                   No servers connected yet. Add a server before running tool nodes.
                 </div>
