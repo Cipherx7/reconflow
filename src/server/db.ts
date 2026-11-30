@@ -1,10 +1,12 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import Database from 'better-sqlite3';
 import { encryptSecretEnvelope, decryptSecretEnvelope, computeCredentialFingerprint } from './crypto';
 import { buildTemplates } from '../shared/templates';
 import { computeItemCounts, computeWeightedRunProgress } from '../shared/progress';
+import { computeWorkflowFingerprint, evaluateRevisionConflict } from '../shared/workflowSync';
 import type {
   ActivityEntry,
   ActivityType,
@@ -101,6 +103,7 @@ export function buildDefaultWorkflowSettings(
     nodeTimeoutMin: existing?.nodeTimeoutMin ?? 30,
     runTimeoutMin: existing?.runTimeoutMin ?? 240,
     schedule: existing?.schedule ?? wf?.scheduleCron ?? 'manual',
+    skipNextScheduledAt: existing?.skipNextScheduledAt ?? null,
     notifyOnNew: existing?.notifyOnNew ?? true,
     notifyChannels: existing?.notifyChannels ?? [],
     authorizedAckAt: wf?.scope?.authorized === false ? null : authorizedAckAt,
@@ -168,19 +171,62 @@ export function normalizeWorkflowGraph(
 
 export class ReconDatabase {
   private db: Database.Database;
+  private lastEditorTabByWorkflow = new Map<string, string>();
 
   constructor(dbPath?: string) {
-    const resolvedPath = dbPath ?? process.env.RECONFLOW_DB_PATH ?? './data/reconflow.sqlite';
-    if (resolvedPath !== ':memory:') {
-      const dir = path.dirname(path.resolve(resolvedPath));
-      if (!fs.existsSync(dir)) {
-        fs.mkdirSync(dir, { recursive: true });
+    const preferredPath = dbPath ?? process.env.RECONFLOW_DB_PATH ?? './data/reconflow.sqlite';
+    this.db = this.openDatabase(preferredPath);
+    this.migrate();
+  }
+
+  private openDatabase(preferredPath: string): Database.Database {
+    if (preferredPath === ':memory:') {
+      const memDb = new Database(':memory:');
+      memDb.pragma('foreign_keys = ON');
+      return memDb;
+    }
+
+    const primaryPath = path.resolve(preferredPath);
+    const fallbackPath = path.join(
+      os.tmpdir(),
+      'reconflow',
+      path.basename(preferredPath) || 'reconflow.sqlite',
+    );
+    const candidates = primaryPath === fallbackPath ? [primaryPath] : [primaryPath, fallbackPath];
+
+    let lastError: unknown = null;
+    for (const candidate of candidates) {
+      let instance: Database.Database | null = null;
+      try {
+        const dir = path.dirname(candidate);
+        if (!fs.existsSync(dir)) {
+          fs.mkdirSync(dir, { recursive: true });
+        }
+        instance = new Database(candidate);
+        instance.pragma('journal_mode = WAL');
+        instance.pragma('foreign_keys = ON');
+        if (candidate !== primaryPath) {
+          console.warn(
+            `[ReconFlow] Could not open SQLite at ${primaryPath}; using writable fallback ${candidate}`,
+          );
+        }
+        return instance;
+      } catch (err) {
+        lastError = err;
+        try {
+          instance?.close();
+        } catch {
+          // ignore close error on failed handle
+        }
       }
     }
-    this.db = new Database(resolvedPath);
-    this.db.pragma('journal_mode = WAL');
-    this.db.pragma('foreign_keys = ON');
-    this.migrate();
+
+    console.warn(
+      `[ReconFlow] Could not open SQLite on disk (${lastError instanceof Error ? lastError.message : String(lastError)}); falling back to :memory:`,
+    );
+    const memDb = new Database(':memory:');
+    memDb.pragma('foreign_keys = ON');
+    return memDb;
   }
 
   private hasColumn(table: string, column: string): boolean {
@@ -1039,42 +1085,69 @@ export class ReconDatabase {
     workflow: WorkflowGraph,
     options?: {
       expectedRevision?: number;
+      clientTabId?: string;
       recordVersion?: boolean;
       trigger?: WorkflowVersionRecord['trigger'];
       versionLabel?: string;
+      forceBump?: boolean;
     },
   ): WorkflowGraph {
     const existing = this.getWorkflow(workspaceId, workflow.id);
-    if (
-      existing &&
-      typeof options?.expectedRevision === 'number' &&
-      (existing.revision ?? 1) !== options.expectedRevision
-    ) {
-      // Save incoming stale payload as a backup version so user can restore if desired, then report conflict keeping newest
-      const backupId = this.recordWorkflowVersion(
-        workspaceId,
-        { ...workflow, revision: existing.revision ?? 1 },
-        'conflict-backup',
-        `Overwritten tab draft (base Rev ${options.expectedRevision})`,
-      );
-      throw new RevisionConflictError(existing, backupId);
-    }
-
     const now = new Date().toISOString();
     const servers = this.listServers(workspaceId);
     const defaultSrv = servers[0]?.id ?? null;
-    const nextRevision = existing ? (existing.revision ?? 1) + 1 : 1;
-    const normalized = normalizeWorkflowGraph(
+    const tabKey = `${workspaceId}:${workflow.id}`;
+
+    // Normalize incoming candidate first so default fields align when comparing fingerprints
+    const normalizedCandidate = normalizeWorkflowGraph(
       {
         ...workflow,
-        revision: nextRevision,
+        revision: existing ? (existing.revision ?? 1) : 1,
         createdAt: existing?.createdAt ?? workflow.createdAt ?? now,
-        updatedAt: now,
+        updatedAt: existing?.updatedAt ?? now,
         archivedAt: workflow.archivedAt !== undefined ? workflow.archivedAt : existing?.archivedAt ?? null,
       },
       workspaceId,
       defaultSrv,
     );
+
+    if (existing) {
+      const existingFingerprint = computeWorkflowFingerprint(existing);
+      const incomingFingerprint = computeWorkflowFingerprint(normalizedCandidate);
+      const decision = evaluateRevisionConflict({
+        serverRevision: existing.revision ?? 1,
+        expectedRevision: options?.expectedRevision,
+        existingFingerprint,
+        incomingFingerprint,
+        lastEditorTabId: this.lastEditorTabByWorkflow.get(tabKey) ?? null,
+        clientTabId: options?.clientTabId ?? null,
+      });
+
+      if (decision === 'idempotent_noop' && !options?.forceBump && options?.trigger !== 'restore') {
+        if (options?.clientTabId) {
+          this.lastEditorTabByWorkflow.set(tabKey, options.clientTabId);
+        }
+        return existing;
+      }
+
+      if (decision === 'conflict') {
+        // Genuine conflict from another tab/device: save incoming draft as backup version so user can restore
+        const backupId = this.recordWorkflowVersion(
+          workspaceId,
+          { ...normalizedCandidate, revision: existing.revision ?? 1 },
+          'conflict-backup',
+          `Overwritten tab draft (base Rev ${options?.expectedRevision ?? '?'})`,
+        );
+        throw new RevisionConflictError(existing, backupId);
+      }
+    }
+
+    const nextRevision = existing ? (existing.revision ?? 1) + 1 : 1;
+    const normalized: WorkflowGraph = {
+      ...normalizedCandidate,
+      revision: nextRevision,
+      updatedAt: now,
+    };
 
     this.db
       .prepare(
@@ -1103,6 +1176,10 @@ export class ReconDatabase {
         normalized.updatedAt,
         normalized.archivedAt ?? null,
       );
+
+    if (options?.clientTabId) {
+      this.lastEditorTabByWorkflow.set(tabKey, options.clientTabId);
+    }
 
     if (options?.recordVersion !== false) {
       this.recordWorkflowVersion(workspaceId, normalized, options?.trigger ?? 'autosave', options?.versionLabel);
@@ -1209,7 +1286,7 @@ export class ReconDatabase {
     workspaceId: string,
     workflowId: string,
     settings: WorkflowSettings,
-    extra?: { name?: string; description?: string; targetLabel?: string },
+    extra?: { name?: string; description?: string; targetLabel?: string; clientTabId?: string },
   ): WorkflowGraph | null {
     const existing = this.getWorkflow(workspaceId, workflowId);
     if (!existing) return null;
@@ -1230,7 +1307,7 @@ export class ReconDatabase {
       },
       scheduleCron: settings.schedule === 'manual' ? null : settings.schedule,
     };
-    return this.saveWorkflow(workspaceId, updated);
+    return this.saveWorkflow(workspaceId, updated, { clientTabId: extra?.clientTabId });
   }
 
   duplicateWorkflow(workspaceId: string, workflowId: string): WorkflowGraph | null {
@@ -1268,6 +1345,31 @@ export class ReconDatabase {
       ...existing,
       archivedAt: archived ? new Date().toISOString() : null,
     });
+  }
+
+  deleteWorkflow(workspaceId: string, workflowId: string): boolean {
+    const existing = this.getWorkflow(workspaceId, workflowId);
+    if (!existing) return false;
+    const tx = this.db.transaction(() => {
+      const runRows = this.db
+        .prepare('SELECT id FROM runs WHERE workspace_id = ? AND workflow_id = ?')
+        .all(workspaceId, workflowId) as Array<{ id: string }>;
+      const delRunNodes = this.db.prepare('DELETE FROM run_nodes WHERE run_id = ?');
+      for (const r of runRows) {
+        delRunNodes.run(r.id);
+      }
+      this.db.prepare('DELETE FROM runs WHERE workspace_id = ? AND workflow_id = ?').run(workspaceId, workflowId);
+      this.db
+        .prepare('DELETE FROM workflow_versions WHERE workspace_id = ? AND workflow_id = ?')
+        .run(workspaceId, workflowId);
+      this.db.prepare('DELETE FROM scheduler_state WHERE workflow_id = ?').run(workflowId);
+      this.db
+        .prepare('DELETE FROM activities WHERE workspace_id = ? AND workflow_id = ?')
+        .run(workspaceId, workflowId);
+      this.db.prepare('DELETE FROM workflows WHERE workspace_id = ? AND id = ?').run(workspaceId, workflowId);
+    });
+    tx();
+    return true;
   }
 
   // ---- Runs & RunNodes ----

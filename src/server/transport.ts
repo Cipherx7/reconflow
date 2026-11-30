@@ -1,8 +1,34 @@
 import crypto from 'node:crypto';
+import net from 'node:net';
 import { Client as SshClient, type ClientChannel } from 'ssh2';
+import {
+  buildPathPrefix,
+  classifyLatency,
+  classifySshAuthError,
+  detectPrivilegeLevel,
+  detectRestrictedShell,
+  formatLatencyShort,
+  mapArchitecture,
+  OUTBOUND_CHECK_HOSTS,
+  scrubSensitiveStrings,
+} from '../shared/onboardingLogic';
 import { posixQuote, renderSafeShellLine } from '../shared/safeCommand';
-import type { SafeCommand, ServerRecord, ToolSpec } from '../shared/types';
+import type {
+  ConnectionCheckItem,
+  ConnectionProbeReport,
+  OutboundCheckResult,
+  PrivilegeLevel,
+  SafeCommand,
+  ServerRecord,
+  ToolSpec,
+} from '../shared/types';
 import type { StoredServerSecrets } from './db';
+import {
+  buildDetachedLaunchCommand,
+  buildDetachedRunnerScript,
+  buildDetachedTailCommand,
+  parseDetachedTailLine,
+} from './detachedScripts';
 
 export interface CommandStreamHandlers {
   onStdout: (line: string) => void;
@@ -58,6 +84,28 @@ export interface ToolCheckResult {
   path?: string;
 }
 
+export interface ScriptExecOptions {
+  stdinData?: string;
+  timeoutMs?: number;
+  onStdout?: (line: string) => void;
+  onStderr?: (line: string) => void;
+  redactSecrets?: string[];
+  signal?: AbortSignal;
+  acceptNewHostKey?: boolean;
+}
+
+export interface ScriptExecResult {
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+  durationMs: number;
+}
+
+export interface ConnectionCheckOptions {
+  acceptNewHostKey?: boolean;
+  onProgress?: (report: ConnectionProbeReport) => void;
+}
+
 export interface ExecutionTransport {
   readonly mode: 'mock' | 'ssh';
   testConnection(
@@ -65,6 +113,17 @@ export interface ExecutionTransport {
     secrets: StoredServerSecrets,
     options?: { acceptNewHostKey?: boolean },
   ): Promise<HostProbeResult>;
+  runConnectionCheck(
+    server: ServerRecord,
+    secrets: StoredServerSecrets,
+    options?: ConnectionCheckOptions,
+  ): Promise<ConnectionProbeReport>;
+  execScript(
+    server: ServerRecord,
+    secrets: StoredServerSecrets,
+    script: string,
+    options?: ScriptExecOptions,
+  ): Promise<ScriptExecResult>;
   checkTool(
     server: ServerRecord,
     secrets: StoredServerSecrets,
@@ -92,6 +151,7 @@ export interface ExecutionTransport {
     server: ServerRecord,
     secrets: StoredServerSecrets,
     remotePid: number,
+    options?: { force?: boolean },
   ): Promise<void>;
 }
 
@@ -197,9 +257,210 @@ export class MockTransport implements ExecutionTransport {
       hostKeyFingerprint: server.hostKeyFingerprint ?? `SHA256:${hash.slice(0, 16)}`,
       osInfo: server.osInfo ?? 'Ubuntu 24.04 LTS',
       arch: server.arch ?? 'x86_64',
-      packageManager: server.packageManager ?? 'apt',
+      packageManager: server.packageManager ?? 'apt-get',
       hasSudo: server.hasSudo ?? server.username === 'root',
     };
+  }
+
+  async runConnectionCheck(
+    server: ServerRecord,
+    _secrets: StoredServerSecrets,
+    options?: ConnectionCheckOptions,
+  ): Promise<ConnectionProbeReport> {
+    const hash = crypto.createHash('sha256').update(`${server.host}:${server.port}`).digest('base64').replace(/=+$/, '');
+    const fp = server.hostKeyFingerprint ?? `SHA256:${hash.slice(0, 32)}`;
+    const baseChecks: ConnectionCheckItem[] = [
+      { id: 'reachability', label: 'Reachability', description: `TCP connect to ${server.host}:${server.port}`, status: 'pending', summary: 'Waiting' },
+      { id: 'ssh_handshake', label: 'SSH handshake', description: 'Verify SSH-2.0 banner and key exchange algorithms', status: 'pending', summary: 'Waiting' },
+      { id: 'host_key', label: 'Host key trust (TOFU)', description: 'Confirm server fingerprint to prevent MITM', status: 'pending', summary: 'Waiting' },
+      { id: 'authentication', label: 'Authentication', description: `Authenticate as ${server.username} via ${server.authType.replace('_', ' ')}`, status: 'pending', summary: 'Waiting' },
+      { id: 'shell_access', label: 'Shell access', description: 'Verify non-interactive POSIX shell, UID, and groups', status: 'pending', summary: 'Waiting' },
+      { id: 'privileges', label: 'Privileges', description: 'Detect root, passwordless sudo, password sudo, or user-only', status: 'pending', summary: 'Waiting' },
+      { id: 'latency', label: 'Latency (5 round trips)', description: 'Measure SSH round-trip latency min / avg / max', status: 'pending', summary: 'Waiting' },
+      { id: 'system_info', label: 'System info & egress', description: 'Detect OS, arch, package manager, disk, RAM, and HTTPS reachability', status: 'pending', summary: 'Waiting' },
+    ];
+
+    const report: ConnectionProbeReport = {
+      serverId: server.id,
+      ok: false,
+      checkedAt: new Date().toISOString(),
+      checks: baseChecks,
+      hostKeyFingerprint: fp,
+      expectedHostKeyFingerprint: server.hostKeyFingerprint,
+      privilegeLevel: 'unknown',
+    };
+
+    const emit = () => options?.onProgress?.(structuredClone(report));
+    const setCheck = (idx: number, patch: Partial<ConnectionCheckItem>) => {
+      report.checks[idx] = { ...report.checks[idx]!, ...patch };
+      emit();
+    };
+
+    await sleep(this.stepDelayMs);
+    setCheck(0, { status: 'passed', summary: `TCP ${server.host}:${server.port} reachable`, durationMs: 18 });
+    await sleep(this.stepDelayMs);
+    report.sshBanner = 'SSH-2.0-OpenSSH_9.9p1 Ubuntu-3ubuntu3';
+    setCheck(1, { status: 'passed', summary: report.sshBanner, durationMs: 22 });
+
+    if (!server.hostKeyTrusted && !options?.acceptNewHostKey) {
+      report.requiresHostKeyTrust = true;
+      setCheck(2, {
+        status: 'waiting_confirm',
+        summary: `New host key ${fp} — confirm trust to continue`,
+        detail: fp,
+      });
+      return report;
+    }
+
+    setCheck(2, { status: 'passed', summary: `Trusted (${fp})`, detail: fp, durationMs: 8 });
+    await sleep(this.stepDelayMs);
+    setCheck(3, { status: 'passed', summary: `Logged in as ${server.username}`, durationMs: 31 });
+
+    const uid = server.username === 'root' ? 0 : 1000;
+    const priv: PrivilegeLevel =
+      server.privilegeLevel && server.privilegeLevel !== 'unknown'
+        ? server.privilegeLevel
+        : uid === 0
+          ? 'root'
+          : server.hasSudo === false
+            ? 'no_sudo'
+            : 'password_sudo';
+    const privInfo = detectPrivilegeLevel({
+      uid,
+      sudoBinaryPresent: priv !== 'no_sudo',
+      sudoNonInteractiveExitCode: priv === 'passwordless_sudo' ? 0 : 1,
+      sudoNonInteractiveStderr: priv === 'password_sudo' ? 'sudo: a password is required' : 'not in the sudoers file',
+      groups: priv === 'no_sudo' ? [server.username] : [server.username, 'sudo'],
+    });
+    report.username = server.username;
+    report.uid = uid;
+    report.groups = priv === 'no_sudo' ? [server.username] : [server.username, 'sudo'];
+    report.shell = '/bin/bash';
+    report.restrictedShell = false;
+    setCheck(4, { status: 'passed', summary: `${server.username} (uid=${uid}) · /bin/bash`, durationMs: 19 });
+
+    report.privilegeLevel = privInfo.level;
+    setCheck(5, { status: 'passed', summary: privInfo.label, durationMs: 24 });
+
+    const samples = [42, 48, 51, 45, 49];
+    const minMs = Math.min(...samples);
+    const maxMs = Math.max(...samples);
+    const avgMs = Math.round(samples.reduce((a, b) => a + b, 0) / samples.length);
+    const lat = classifyLatency(avgMs);
+    report.latency = { minMs, avgMs, maxMs, samplesMs: samples, rating: lat.rating, label: lat.label };
+    setCheck(6, { status: 'passed', summary: `${minMs} / ${avgMs} / ${maxMs} ms (${lat.label})`, durationMs: avgMs * 5 });
+
+    const osInfo = server.osInfo ?? 'Ubuntu 26.04.1 LTS';
+    const arch = server.arch ?? 'x86_64';
+    const pm = server.packageManager ?? 'apt-get';
+    const outbound: OutboundCheckResult[] = OUTBOUND_CHECK_HOSTS.map((host) => ({ host, ok: true, detail: 'HTTPS 200' }));
+    report.system = {
+      osInfo,
+      arch,
+      goArch: mapArchitecture(arch).goArch,
+      packageManager: pm,
+      diskFreeMb: 24500,
+      ramMb: 4096,
+      outbound,
+    };
+    setCheck(7, {
+      status: 'passed',
+      summary: `${osInfo} ${arch} · ${pm} · 24.5 GB free · 4.0 GB RAM · HTTPS ok`,
+      durationMs: 65,
+    });
+
+    report.ok = true;
+    report.successSummary = `Connected to ${server.username}@${server.host}. Login works, host key trusted, latency ${formatLatencyShort(avgMs)} (${lat.label}), ${osInfo} ${arch}, ${privInfo.label}. Next: install the recon tools.`;
+    emit();
+    return report;
+  }
+
+  async execScript(
+    server: ServerRecord,
+    _secrets: StoredServerSecrets,
+    script: string,
+    options?: ScriptExecOptions,
+  ): Promise<ScriptExecResult> {
+    const started = Date.now();
+    const secretsToScrub = options?.redactSecrets ?? [];
+    const emitOut = (line: string) => options?.onStdout?.(scrubSensitiveStrings(line, secretsToScrub));
+    const emitErr = (line: string) => options?.onStderr?.(scrubSensitiveStrings(line, secretsToScrub));
+
+    await sleep(this.stepDelayMs, options?.signal);
+
+    // Simulate sudo -S -p '' -v verification in mock mode
+    if (script.includes("sudo -S -p '' -v")) {
+      const provided = (options?.stdinData ?? '').replace(/\r?\n$/, '');
+      if (server.privilegeLevel === 'no_sudo') {
+        const msg = `${server.username} is not in the sudoers file. This incident will be reported.`;
+        emitErr(msg);
+        return { exitCode: 1, stdout: '', stderr: msg, durationMs: Date.now() - started };
+      }
+      if (!provided || provided === 'wrong-password' || provided === 'badpass') {
+        const msg = 'Sorry, try again.';
+        emitErr(msg);
+        return { exitCode: 1, stdout: '', stderr: msg, durationMs: Date.now() - started };
+      }
+      emitOut('sudo verified');
+      return { exitCode: 0, stdout: 'sudo verified', stderr: '', durationMs: Date.now() - started };
+    }
+
+    // Simulate preflight probe
+    if (script.includes('__RF_PREFLIGHT__')) {
+      const lines = [
+        '__RF_PREFLIGHT__',
+        'DISK_MB=24500',
+        'CMD:curl=8.12.0',
+        'CMD:git=2.48.1',
+        'CMD:unzip=6.00',
+        'CMD:jq=1.7.1',
+        'CMD:python3=3.13.2',
+        'CMD:uv=missing',
+        'CMD:go=missing',
+      ];
+      for (const bin of ['subfinder', 'amass', 'gau', 'nuclei', 'httpx', 'dnsrecon', 'theHarvester']) {
+        const t = server.tools[bin];
+        lines.push(`TOOL:${bin}=${t?.installed ? `${t.version ?? 'installed'}|${t.path ?? `/home/${server.username}/go/bin/${bin}`}` : 'missing'}`);
+      }
+      const stdout = lines.join('\n');
+      return { exitCode: 0, stdout, stderr: '', durationMs: Date.now() - started };
+    }
+
+    // Simulate Go install / version check
+    if (script.includes('go.dev/dl') || script.includes('/go version')) {
+      emitOut('[phase:downloading] Downloading go1.24.2.linux-amd64.tar.gz...');
+      await sleep(this.stepDelayMs, options?.signal);
+      emitOut('[phase:verifying] SHA-256 verified');
+      emitOut('[phase:installing] Extracted Go toolchain');
+      const out = 'go version go1.24.2 linux/amd64';
+      emitOut(out);
+      return { exitCode: 0, stdout: out, stderr: '', durationMs: Date.now() - started };
+    }
+
+    // Simulate failing a specific binary if configured in tests
+    if (this.failBinary && script.includes(this.failBinary)) {
+      const msg = `mock failure installing ${this.failBinary}`;
+      emitErr(msg);
+      return { exitCode: 1, stdout: '', stderr: msg, durationMs: Date.now() - started };
+    }
+
+    // Simulate httpx version check
+    if (script.includes('httpx') && script.includes('-version')) {
+      const out = '[INF] Current Version: v1.6.10 (ProjectDiscovery)';
+      emitOut(out);
+      return { exitCode: 0, stdout: out, stderr: '', durationMs: Date.now() - started };
+    }
+
+    // Simulate tool version / install output
+    if (script.includes('subfinder')) emitOut('subfinder v2.7.0');
+    else if (script.includes('amass')) emitOut('amass v5.0.0');
+    else if (script.includes('nuclei')) emitOut('nuclei v3.4.1');
+    else if (script.includes('gau')) emitOut('gau v2.2.4');
+    else if (script.includes('dnsrecon')) emitOut('dnsrecon 1.3.1');
+    else if (script.includes('theHarvester')) emitOut('theHarvester 4.7.1');
+    else emitOut('ok');
+
+    return { exitCode: 0, stdout: 'ok', stderr: '', durationMs: Date.now() - started };
   }
 
   async checkTool(server: ServerRecord, _secrets: StoredServerSecrets, tool: ToolSpec): Promise<ToolCheckResult> {
@@ -221,12 +482,12 @@ export class MockTransport implements ExecutionTransport {
     const signal = handlers.signal;
     const domain = this.extractPrimaryDomain(cmd);
 
-    if (cmd.binary === 'go' || cmd.binary === 'pipx' || cmd.binary === 'apt-get' || cmd.binary === 'reconflow-fetch-release') {
+    if (cmd.binary === 'go' || cmd.binary === 'uv') {
       handlers.onStdout(`[mock-ssh:${server.name}] resolving package metadata...`);
       await sleep(this.stepDelayMs * 2, signal);
       handlers.onStdout(`[mock-ssh:${server.name}] downloading & verifying checksums...`);
       await sleep(this.stepDelayMs * 3, signal);
-      handlers.onStdout(`[mock-ssh:${server.name}] binary installed to ~/reconflow/bin`);
+      handlers.onStdout(`[mock-ssh:${server.name}] binary installed to ~/go/bin`);
       return { exitCode: 0, durationMs: Date.now() - started, truncated: false };
     }
 
@@ -371,12 +632,13 @@ export class MockTransport implements ExecutionTransport {
     _server: ServerRecord,
     _secrets: StoredServerSecrets,
     remotePid: number,
+    options?: { force?: boolean },
   ): Promise<void> {
     const job = mockDetachedJobs.get(remotePid);
     if (job) {
       job.aborted = true;
       job.finished = true;
-      job.exitCode = 143;
+      job.exitCode = options?.force ? 137 : 143;
       if (job.timer) clearInterval(job.timer);
     }
   }
@@ -546,19 +808,99 @@ export class MockTransport implements ExecutionTransport {
 export class SshTransport implements ExecutionTransport {
   readonly mode = 'ssh' as const;
 
+  private tcpProbeAndBanner(
+    host: string,
+    port: number,
+    timeoutMs = 10000,
+  ): Promise<{
+    reachable: boolean;
+    banner: string | null;
+    connectMs: number;
+    errorCode?: string;
+    errorMessage?: string;
+  }> {
+    return new Promise((resolve) => {
+      const started = Date.now();
+      let settled = false;
+      let connected = false;
+      let bannerBuf = '';
+      const socket = new net.Socket();
+
+      const done = (result: {
+        reachable: boolean;
+        banner: string | null;
+        connectMs: number;
+        errorCode?: string;
+        errorMessage?: string;
+      }) => {
+        if (settled) return;
+        settled = true;
+        socket.destroy();
+        resolve(result);
+      };
+
+      socket.setTimeout(timeoutMs);
+      socket.on('connect', () => {
+        connected = true;
+        // Wait briefly for the server's SSH-2.0 banner
+        socket.setTimeout(4000);
+      });
+      socket.on('data', (chunk: Buffer) => {
+        bannerBuf += chunk.toString('utf8');
+        if (bannerBuf.includes('\n') || bannerBuf.length > 256) {
+          const firstLine = bannerBuf.split(/\r?\n/)[0]?.trim() || null;
+          done({ reachable: true, banner: firstLine, connectMs: Date.now() - started });
+        }
+      });
+      socket.on('timeout', () => {
+        if (connected) {
+          done({
+            reachable: true,
+            banner: bannerBuf.trim() || null,
+            connectMs: Date.now() - started,
+            errorMessage: bannerBuf.trim() ? undefined : 'TCP port opened, but no SSH banner was received within 4 s.',
+          });
+        } else {
+          done({
+            reachable: false,
+            banner: null,
+            connectMs: Date.now() - started,
+            errorCode: 'ETIMEDOUT',
+            errorMessage: `TCP connection to ${host}:${port} timed out after ${Math.round(timeoutMs / 1000)} s.`,
+          });
+        }
+      });
+      socket.on('error', (err: NodeJS.ErrnoException) => {
+        done({
+          reachable: connected,
+          banner: bannerBuf.trim() || null,
+          connectMs: Date.now() - started,
+          errorCode: err.code,
+          errorMessage: err.message,
+        });
+      });
+      socket.connect(port, host);
+    });
+  }
+
   private connect(
     server: ServerRecord,
     secrets: StoredServerSecrets,
     acceptNewHostKey = false,
-  ): Promise<{ client: SshClient; hostKeyFingerprint: string; latencyMs: number }> {
+  ): Promise<{ client: SshClient; hostKeyFingerprint: string; latencyMs: number; banner?: string }> {
     return new Promise((resolve, reject) => {
       const client = new SshClient();
       const started = Date.now();
       let capturedFingerprint = server.hostKeyFingerprint ?? '';
-      let hostKeyError: Error | null = null;
+      let hostKeyError: (Error & { code?: string; fingerprint?: string }) | null = null;
+      let banner: string | undefined;
+
+      client.on('banner', (msg: string) => {
+        if (msg?.trim()) banner = msg.trim();
+      });
 
       client.on('ready', () => {
-        resolve({ client, hostKeyFingerprint: capturedFingerprint, latencyMs: Date.now() - started });
+        resolve({ client, hostKeyFingerprint: capturedFingerprint, latencyMs: Date.now() - started, banner });
       });
 
       client.on('error', (err) => {
@@ -573,19 +915,25 @@ export class SshTransport implements ExecutionTransport {
         keepaliveInterval: 10000,
         hostHash: 'sha256',
         hostVerifier: (hashedKey: string) => {
-          const fp = `SHA256:${hashedKey.slice(0, 22)}`;
+          const fp = `SHA256:${hashedKey.slice(0, 32)}`;
           capturedFingerprint = fp;
-          if (!server.hostKeyFingerprint) {
+          if (!server.hostKeyFingerprint || !server.hostKeyTrusted) {
             if (acceptNewHostKey) return true;
-            hostKeyError = new Error(
-              `Unverified SSH host key (${fp}) on ${server.name}. Confirm trust-on-first-use in Servers before executing.`,
-            );
+            const e = new Error(
+              `Unverified SSH host key (${fp}) on ${server.name}. Confirm trust-on-first-use before continuing.`,
+            ) as Error & { code?: string; fingerprint?: string };
+            e.code = 'HOST_KEY_UNTRUSTED';
+            e.fingerprint = fp;
+            hostKeyError = e;
             return false;
           }
           if (server.hostKeyFingerprint !== fp) {
-            hostKeyError = new Error(
-              `SSH HOST KEY CHANGED on ${server.name}! Expected ${server.hostKeyFingerprint}, got ${fp}. Connection aborted to prevent MITM.`,
-            );
+            const e = new Error(
+              `SSH HOST KEY CHANGED on ${server.name}! Expected ${server.hostKeyFingerprint}, got ${fp}. Connection blocked to protect against MITM.`,
+            ) as Error & { code?: string; fingerprint?: string };
+            e.code = 'HOST_KEY_CHANGED';
+            e.fingerprint = fp;
+            hostKeyError = e;
             return false;
           }
           return true;
@@ -599,21 +947,34 @@ export class SshTransport implements ExecutionTransport {
         config.password = secrets.secret;
       }
 
-      client.connect(config);
+      try {
+        client.connect(config);
+      } catch (err) {
+        reject(err);
+      }
     });
   }
 
-  private execSimple(client: SshClient, command: string, timeoutMs = 15000): Promise<{ stdout: string; stderr: string; code: number }> {
+  private execSimple(
+    client: SshClient,
+    command: string,
+    timeoutMs = 15000,
+    stdinData?: string,
+  ): Promise<{ stdout: string; stderr: string; code: number }> {
     return new Promise((resolve, reject) => {
       let stdout = '';
       let stderr = '';
-      const timer = setTimeout(() => reject(new Error('SSH probe timed out')), timeoutMs);
+      const timer = setTimeout(() => reject(new Error('SSH command timed out')), timeoutMs);
       client.exec(command, (err, stream) => {
         if (err) {
           clearTimeout(timer);
           reject(err);
           return;
         }
+        if (stdinData !== undefined) {
+          stream.write(stdinData);
+        }
+        stream.end();
         stream.on('data', (d: Buffer) => {
           stdout += d.toString('utf8');
         });
@@ -628,50 +989,461 @@ export class SshTransport implements ExecutionTransport {
     });
   }
 
-  async testConnection(
+  async runConnectionCheck(
     server: ServerRecord,
     secrets: StoredServerSecrets,
-    options?: { acceptNewHostKey?: boolean },
-  ): Promise<HostProbeResult> {
-    const { client, hostKeyFingerprint, latencyMs } = await this.connect(
-      server,
-      secrets,
-      options?.acceptNewHostKey ?? false,
-    );
+    options?: ConnectionCheckOptions,
+  ): Promise<ConnectionProbeReport> {
+    const checks: ConnectionCheckItem[] = [
+      { id: 'reachability', label: 'Reachability', description: `TCP connect to ${server.host}:${server.port} (10 s timeout)`, status: 'pending', summary: 'Waiting' },
+      { id: 'ssh_handshake', label: 'SSH handshake', description: 'Read SSH protocol banner and negotiate algorithms', status: 'pending', summary: 'Waiting' },
+      { id: 'host_key', label: 'Host key trust (TOFU)', description: 'Verify server host key fingerprint', status: 'pending', summary: 'Waiting' },
+      { id: 'authentication', label: 'Authentication', description: `Log in as ${server.username} using ${server.authType.replace('_', ' ')}`, status: 'pending', summary: 'Waiting' },
+      { id: 'shell_access', label: 'Authorization & shell access', description: 'Confirm working POSIX shell, UID, and groups', status: 'pending', summary: 'Waiting' },
+      { id: 'privileges', label: 'Privileges', description: 'Detect root, passwordless sudo, password sudo, or no sudo', status: 'pending', summary: 'Waiting' },
+      { id: 'latency', label: 'Latency (5 round trips)', description: 'Measure SSH round-trip min / avg / max', status: 'pending', summary: 'Waiting' },
+      { id: 'system_info', label: 'System info & outbound HTTPS', description: 'Inspect OS, arch, package manager, disk, RAM, and egress', status: 'pending', summary: 'Waiting' },
+    ];
+
+    const report: ConnectionProbeReport = {
+      serverId: server.id,
+      ok: false,
+      checkedAt: new Date().toISOString(),
+      checks,
+      expectedHostKeyFingerprint: server.hostKeyFingerprint,
+      privilegeLevel: 'unknown',
+    };
+
+    const emit = () => options?.onProgress?.(structuredClone(report));
+    const updateCheck = (idx: number, patch: Partial<ConnectionCheckItem>) => {
+      report.checks[idx] = { ...report.checks[idx]!, ...patch };
+      emit();
+    };
+
+    // 1. Reachability + 2. SSH handshake banner
+    updateCheck(0, { status: 'running', summary: `Connecting to ${server.host}:${server.port}...` });
+    const tcp = await this.tcpProbeAndBanner(server.host, server.port, 10000);
+    if (!tcp.reachable) {
+      const reason =
+        tcp.errorCode === 'ECONNREFUSED'
+          ? `Port ${server.port} refused the TCP connection on ${server.host}.`
+          : tcp.errorCode === 'ENOTFOUND'
+            ? `Hostname "${server.host}" could not be resolved via DNS.`
+            : tcp.errorMessage ?? `Could not reach ${server.host}:${server.port}.`;
+      const fixHint =
+        tcp.errorCode === 'ECONNREFUSED'
+          ? `Check that sshd is running on ${server.host} and listening on port ${server.port}.`
+          : tcp.errorCode === 'ENOTFOUND'
+            ? 'Verify the hostname spelling or use the server IP address directly.'
+            : `Check your cloud security group / UFW firewall allows TCP port ${server.port} from this ReconFlow backend.`;
+      updateCheck(0, { status: 'failed', summary: 'Unreachable', reason, fixHint, durationMs: tcp.connectMs });
+      report.failedCheckId = 'reachability';
+      report.failureReason = reason;
+      report.failureFixHint = fixHint;
+      return report;
+    }
+    updateCheck(0, { status: 'passed', summary: `TCP open (${tcp.connectMs} ms)`, durationMs: tcp.connectMs });
+
+    updateCheck(1, { status: 'running', summary: 'Checking SSH banner...' });
+    if (!tcp.banner || !tcp.banner.startsWith('SSH-')) {
+      const reason = tcp.banner
+        ? `Port ${server.port} replied with "${tcp.banner.slice(0, 60)}" instead of an SSH-2.0 banner.`
+        : `Port ${server.port} accepted TCP but sent no SSH banner.`;
+      const fixHint = 'Verify you entered the SSH port (usually 22) and not an HTTP/proxy port.';
+      updateCheck(1, { status: 'failed', summary: 'No SSH-2.0 banner', reason, fixHint });
+      report.failedCheckId = 'ssh_handshake';
+      report.failureReason = reason;
+      report.failureFixHint = fixHint;
+      return report;
+    }
+    report.sshBanner = tcp.banner;
+    updateCheck(1, { status: 'passed', summary: tcp.banner, durationMs: tcp.connectMs });
+
+    // 3. Host key + 4. Authentication
+    updateCheck(2, { status: 'running', summary: 'Verifying SSH host key fingerprint...' });
+    updateCheck(3, { status: 'running', summary: `Authenticating as ${server.username}...` });
+
+    let client: SshClient;
+    let hostKeyFingerprint = '';
+    const authT0 = Date.now();
     try {
-      const probe = await this.execSimple(
+      const conn = await this.connect(server, secrets, options?.acceptNewHostKey ?? false);
+      client = conn.client;
+      hostKeyFingerprint = conn.hostKeyFingerprint;
+      report.hostKeyFingerprint = hostKeyFingerprint;
+      updateCheck(2, {
+        status: 'passed',
+        summary: `Trusted (${hostKeyFingerprint})`,
+        detail: hostKeyFingerprint,
+      });
+      updateCheck(3, {
+        status: 'passed',
+        summary: `Authenticated as ${server.username} (${server.authType.replace('_', ' ')})`,
+        durationMs: Date.now() - authT0,
+      });
+    } catch (err) {
+      const typedErr = err as Error & { code?: string; fingerprint?: string };
+      if (typedErr.code === 'HOST_KEY_UNTRUSTED') {
+        report.requiresHostKeyTrust = true;
+        report.hostKeyFingerprint = typedErr.fingerprint;
+        updateCheck(2, {
+          status: 'waiting_confirm',
+          summary: `New host key: ${typedErr.fingerprint}`,
+          detail: typedErr.fingerprint,
+          reason: 'First time connecting to this server. Confirm the fingerprint matches your server before logging in.',
+          fixHint: 'Verify with `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` on your server, then click "Trust host key & continue".',
+        });
+        updateCheck(3, { status: 'pending', summary: 'Waiting for host key confirmation' });
+        return report;
+      }
+      if (typedErr.code === 'HOST_KEY_CHANGED') {
+        report.hostKeyChanged = true;
+        report.hostKeyFingerprint = typedErr.fingerprint;
+        const reason = `Server host key changed! Previously trusted ${server.hostKeyFingerprint}, now receiving ${typedErr.fingerprint}.`;
+        const fixHint =
+          'This can indicate a server reinstall OR a man-in-the-middle attack. Verify the new fingerprint out-of-band before resetting trust.';
+        updateCheck(2, { status: 'failed', summary: 'Host key mismatch — blocked', reason, fixHint });
+        updateCheck(3, { status: 'pending', summary: 'Blocked by host key mismatch' });
+        report.failedCheckId = 'host_key';
+        report.failureReason = reason;
+        report.failureFixHint = fixHint;
+        return report;
+      }
+
+      // Host key passed, authentication failed
+      if (report.checks[2]?.status === 'running') {
+        updateCheck(2, {
+          status: 'passed',
+          summary: server.hostKeyFingerprint ? `Trusted (${server.hostKeyFingerprint})` : 'Host key accepted',
+        });
+      }
+      const classified = classifySshAuthError(typedErr.message || String(err), server.authType, server.username);
+      updateCheck(3, {
+        status: 'failed',
+        summary: classified.category.replace(/_/g, ' '),
+        reason: classified.reason,
+        fixHint: classified.fixHint,
+        durationMs: Date.now() - authT0,
+      });
+      report.failedCheckId = 'authentication';
+      report.failureReason = classified.reason;
+      report.failureFixHint = classified.fixHint;
+      return report;
+    }
+
+    try {
+      // 5. Authorization / shell access
+      updateCheck(4, { status: 'running', summary: 'Checking shell, UID, and groups...' });
+      const shellT0 = Date.now();
+      const shellProbe = await this.execSimple(
         client,
-        'echo ok && uname -m && (. /etc/os-release 2>/dev/null && echo "$PRETTY_NAME" || uname -s) && (for pm in apt-get dnf yum apk pacman; do command -v $pm >/dev/null && echo $pm && break; done) && (sudo -n true 2>/dev/null && echo sudo-yes || echo sudo-no)',
+        'echo "__RF_SHELL_OK__"; id -un; id -u; id -Gn; echo "${SHELL:-/bin/sh}"',
+        10000,
       );
-      const lines = probe.stdout.split('\n').map((l) => l.trim());
-      return {
-        ok: lines[0] === 'ok',
-        latencyMs,
-        hostKeyFingerprint,
-        arch: lines[1] || 'x86_64',
-        osInfo: lines[2] || 'Linux',
-        packageManager: lines[3] || 'apt-get',
-        hasSudo: lines[4] === 'sudo-yes' || server.username === 'root',
+      const shellLines = shellProbe.stdout.split(/\r?\n/).map((l) => l.trim());
+      const resolvedUser = shellLines[1] || server.username;
+      const resolvedUid = Number.parseInt(shellLines[2] || '1000', 10);
+      const resolvedGroups = (shellLines[3] || '').split(/\s+/).filter(Boolean);
+      const resolvedShell = shellLines[4] || '/bin/sh';
+      const restriction = detectRestrictedShell(resolvedShell, shellProbe.stdout);
+
+      report.username = resolvedUser;
+      report.uid = Number.isFinite(resolvedUid) ? resolvedUid : 1000;
+      report.groups = resolvedGroups;
+      report.shell = resolvedShell;
+      report.restrictedShell = restriction.restricted;
+
+      if (shellProbe.code !== 0 || restriction.restricted) {
+        const reason = restriction.reason ?? `Shell probe exited with code ${shellProbe.code}: ${shellProbe.stderr}`;
+        const fixHint = 'Ensure this SSH user has a normal POSIX shell (e.g. /bin/bash) and no forced command in ~/.ssh/authorized_keys.';
+        updateCheck(4, { status: 'failed', summary: 'Restricted or broken shell', reason, fixHint, durationMs: Date.now() - shellT0 });
+        report.failedCheckId = 'shell_access';
+        report.failureReason = reason;
+        report.failureFixHint = fixHint;
+        return report;
+      }
+      updateCheck(4, {
+        status: 'passed',
+        summary: `${resolvedUser} (uid=${report.uid}) · ${resolvedShell} · groups: ${resolvedGroups.slice(0, 4).join(', ')}`,
+        durationMs: Date.now() - shellT0,
+      });
+
+      // 6. Privileges
+      updateCheck(5, { status: 'running', summary: 'Checking root and sudo privileges...' });
+      const privT0 = Date.now();
+      const privProbe = await this.execSimple(
+        client,
+        'if command -v sudo >/dev/null 2>&1; then echo "SUDO_BIN=1"; sudo -n true 2>&1; echo "SUDO_RC=$?"; else echo "SUDO_BIN=0"; echo "SUDO_RC=127"; fi',
+        10000,
+      );
+      const sudoBinPresent = privProbe.stdout.includes('SUDO_BIN=1');
+      const rcMatch = /SUDO_RC=(\d+)/.exec(privProbe.stdout);
+      const sudoRc = rcMatch ? Number.parseInt(rcMatch[1]!, 10) : 1;
+      const sudoMsg = [privProbe.stdout, privProbe.stderr].join('\n');
+      const privResult = detectPrivilegeLevel({
+        uid: report.uid,
+        sudoBinaryPresent: sudoBinPresent,
+        sudoNonInteractiveExitCode: sudoRc,
+        sudoNonInteractiveStderr: sudoMsg,
+        groups: resolvedGroups,
+      });
+      report.privilegeLevel = privResult.level;
+      updateCheck(5, {
+        status: 'passed',
+        summary: privResult.label,
+        detail: privResult.needsSudoPassword
+          ? 'Will prompt once for sudo password during Full setup (or choose User-only setup).'
+          : privResult.canUseFullSetup
+            ? 'No password prompt needed.'
+            : 'Will automatically use User-only setup (no root required).',
+        durationMs: Date.now() - privT0,
+      });
+
+      // 7. Latency (5 round trips)
+      updateCheck(6, { status: 'running', summary: 'Running 5 SSH round trips...' });
+      const samplesMs: number[] = [];
+      for (let i = 0; i < 5; i++) {
+        const t = Date.now();
+        await this.execSimple(client, 'echo ping', 8000);
+        samplesMs.push(Math.max(1, Date.now() - t));
+      }
+      const minMs = Math.min(...samplesMs);
+      const maxMs = Math.max(...samplesMs);
+      const avgMs = Math.round(samplesMs.reduce((a, b) => a + b, 0) / samplesMs.length);
+      const latClass = classifyLatency(avgMs);
+      report.latency = {
+        minMs,
+        avgMs,
+        maxMs,
+        samplesMs,
+        rating: latClass.rating,
+        label: latClass.label,
       };
+      updateCheck(6, {
+        status: 'passed',
+        summary: `min ${minMs} ms · avg ${avgMs} ms · max ${maxMs} ms (${latClass.label})`,
+        durationMs: samplesMs.reduce((a, b) => a + b, 0),
+      });
+
+      // 8. System info & outbound HTTPS checks
+      updateCheck(7, { status: 'running', summary: 'Checking OS, disk, RAM, and outbound HTTPS...' });
+      const sysT0 = Date.now();
+      const outboundCmd = OUTBOUND_CHECK_HOSTS.map(
+        (h) =>
+          `(if command -v curl >/dev/null 2>&1; then curl -fsSI --max-time 6 https://${h} >/dev/null 2>&1 && echo "OUT:${h}=ok" || echo "OUT:${h}=fail"; elif command -v wget >/dev/null 2>&1; then wget -q --spider --timeout=6 https://${h} >/dev/null 2>&1 && echo "OUT:${h}=ok" || echo "OUT:${h}=fail"; else echo "OUT:${h}=no_client"; fi)`,
+      ).join('; ');
+
+      const sysProbe = await this.execSimple(
+        client,
+        [
+          'echo "ARCH=$(uname -m)"',
+          'OS=$(. /etc/os-release 2>/dev/null && echo "$PRETTY_NAME" || uname -sr); echo "OS=$OS"',
+          'PM="unknown"; for p in apt-get dnf yum apk pacman; do if command -v "$p" >/dev/null 2>&1; then PM="$p"; break; fi; done; echo "PM=$PM"',
+          'DISK=$(df -Pm "$HOME" 2>/dev/null | awk \'NR==2 {print $4}\'); echo "DISK_MB=${DISK:-0}"',
+          'RAM=$(awk \'/MemTotal:/ {printf "%d", $2/1024}\' /proc/meminfo 2>/dev/null || echo 0); echo "RAM_MB=${RAM:-0}"',
+          outboundCmd,
+        ].join('; '),
+        25000,
+      );
+
+      const kv = new Map<string, string>();
+      const outbound: OutboundCheckResult[] = [];
+      for (const line of sysProbe.stdout.split(/\r?\n/)) {
+        if (line.startsWith('OUT:')) {
+          const [hostPart, state] = line.slice(4).split('=');
+          if (hostPart) {
+            outbound.push({
+              host: hostPart,
+              ok: state === 'ok',
+              detail: state === 'ok' ? 'HTTPS reachable' : state === 'no_client' ? 'curl/wget missing' : 'blocked or unreachable',
+            });
+          }
+        } else {
+          const eq = line.indexOf('=');
+          if (eq > 0) kv.set(line.slice(0, eq), line.slice(eq + 1).trim());
+        }
+      }
+
+      const arch = kv.get('ARCH') || 'x86_64';
+      const osInfo = kv.get('OS') || 'Linux';
+      const packageManager = kv.get('PM') || 'apt-get';
+      const diskFreeMb = Number.parseInt(kv.get('DISK_MB') || '0', 10) || 0;
+      const ramMb = Number.parseInt(kv.get('RAM_MB') || '0', 10) || 0;
+      const goArch = mapArchitecture(arch).goArch;
+      const failedOutbound = outbound.filter((o) => !o.ok);
+
+      report.system = { osInfo, arch, goArch, packageManager, diskFreeMb, ramMb, outbound };
+      const diskGb = (diskFreeMb / 1024).toFixed(1);
+      const ramGb = (ramMb / 1024).toFixed(1);
+      updateCheck(7, {
+        status: 'passed',
+        summary: `${osInfo} ${arch} · ${packageManager} · ${diskGb} GB free · ${ramGb} GB RAM · ${failedOutbound.length === 0 ? 'outbound HTTPS ok' : `${failedOutbound.length} host(s) unreachable`}`,
+        detail: failedOutbound.length > 0 ? `Unreachable: ${failedOutbound.map((o) => o.host).join(', ')}` : undefined,
+        durationMs: Date.now() - sysT0,
+      });
+
+      report.ok = true;
+      report.successSummary = `Connected to ${resolvedUser}@${server.host}. Login works, host key trusted, latency ${formatLatencyShort(avgMs)} (${latClass.label}), ${osInfo} ${arch}, ${privResult.label}. Next: install the recon tools.`;
+      emit();
+      return report;
     } finally {
       client.end();
     }
   }
 
+  async execScript(
+    server: ServerRecord,
+    secrets: StoredServerSecrets,
+    script: string,
+    options?: ScriptExecOptions,
+  ): Promise<ScriptExecResult> {
+    const started = Date.now();
+    const secretsToScrub = options?.redactSecrets ?? [];
+    const { client } = await this.connect(server, secrets, options?.acceptNewHostKey ?? false);
+    const timeoutMs = options?.timeoutMs ?? 600_000;
+
+    // Upload the script via base64 into a per-invocation temp file so stdin stays completely free
+    // for piping the sudo password directly into `sudo -S -p ''` without touching CLI args or env.
+    const scriptB64 = Buffer.from(`${buildPathPrefix()}\n${script}\n`, 'utf8').toString('base64');
+    const slug = crypto.randomBytes(6).toString('hex');
+    const remoteScript = `"\${TMPDIR:-/tmp}/rf-step-${slug}.sh"`;
+    const remoteExec = [
+      `RF_S=${remoteScript}`,
+      `trap 'rm -f "$RF_S"' EXIT`,
+      `printf '%s' ${posixQuote(scriptB64)} | base64 -d > "$RF_S"`,
+      'chmod 700 "$RF_S"',
+      'sh "$RF_S"',
+    ].join(' && ');
+
+    return new Promise<ScriptExecResult>((resolve, reject) => {
+      let stdoutAll = '';
+      let stderrAll = '';
+      let stdoutBuf = '';
+      let stderrBuf = '';
+      let activeStream: ClientChannel | null = null;
+      let finished = false;
+
+      const finish = (exitCode: number) => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(timer);
+        if (stdoutBuf.trim()) {
+          const clean = scrubSensitiveStrings(stdoutBuf.trim(), secretsToScrub);
+          options?.onStdout?.(clean);
+        }
+        if (stderrBuf.trim()) {
+          const clean = scrubSensitiveStrings(stderrBuf.trim(), secretsToScrub);
+          options?.onStderr?.(clean);
+        }
+        client.end();
+        resolve({
+          exitCode,
+          stdout: scrubSensitiveStrings(stdoutAll.trim(), secretsToScrub),
+          stderr: scrubSensitiveStrings(stderrAll.trim(), secretsToScrub),
+          durationMs: Date.now() - started,
+        });
+      };
+
+      const timer = setTimeout(() => {
+        const msg = `Step timed out after ${Math.round(timeoutMs / 1000)} s.`;
+        stderrAll += `\n${msg}`;
+        options?.onStderr?.(msg);
+        try {
+          activeStream?.signal('TERM');
+        } catch {
+          // ignore
+        }
+        finish(124);
+      }, timeoutMs);
+
+      options?.signal?.addEventListener(
+        'abort',
+        () => {
+          try {
+            activeStream?.signal('TERM');
+          } catch {
+            // ignore
+          }
+          finish(143);
+        },
+        { once: true },
+      );
+
+      client.exec(remoteExec, (err, stream) => {
+        if (err) {
+          clearTimeout(timer);
+          client.end();
+          reject(err);
+          return;
+        }
+        activeStream = stream;
+        if (options?.stdinData !== undefined) {
+          stream.write(options.stdinData);
+        }
+        stream.end();
+
+        stream.on('data', (chunk: Buffer) => {
+          const text = scrubSensitiveStrings(chunk.toString('utf8'), secretsToScrub);
+          stdoutAll += text;
+          stdoutBuf += text;
+          const parts = stdoutBuf.split('\n');
+          stdoutBuf = parts.pop() ?? '';
+          for (const line of parts) {
+            options?.onStdout?.(line);
+          }
+        });
+
+        stream.stderr.on('data', (chunk: Buffer) => {
+          const text = scrubSensitiveStrings(chunk.toString('utf8'), secretsToScrub);
+          stderrAll += text;
+          stderrBuf += text;
+          const parts = stderrBuf.split('\n');
+          stderrBuf = parts.pop() ?? '';
+          for (const line of parts) {
+            options?.onStderr?.(line);
+          }
+        });
+
+        stream.on('close', (code: number) => {
+          finish(code ?? 0);
+        });
+      });
+    });
+  }
+
+  async testConnection(
+    server: ServerRecord,
+    secrets: StoredServerSecrets,
+    options?: { acceptNewHostKey?: boolean },
+  ): Promise<HostProbeResult> {
+    const report = await this.runConnectionCheck(server, secrets, { acceptNewHostKey: options?.acceptNewHostKey });
+    if (!report.ok) {
+      throw new Error(report.failureReason ?? 'SSH connection check failed');
+    }
+    return {
+      ok: true,
+      latencyMs: report.latency?.avgMs ?? 0,
+      hostKeyFingerprint: report.hostKeyFingerprint ?? server.hostKeyFingerprint ?? '',
+      arch: report.system?.arch ?? 'x86_64',
+      osInfo: report.system?.osInfo ?? 'Linux',
+      packageManager: report.system?.packageManager ?? 'apt-get',
+      hasSudo: report.privilegeLevel === 'root' || report.privilegeLevel === 'passwordless_sudo' || report.privilegeLevel === 'password_sudo',
+    };
+  }
+
   async checkTool(server: ServerRecord, secrets: StoredServerSecrets, tool: ToolSpec): Promise<ToolCheckResult> {
     const { client } = await this.connect(server, secrets, false);
     try {
-      const envPrefix = 'export PATH="$HOME/reconflow/bin:$HOME/go/bin:$HOME/.local/bin:/usr/local/go/bin:$PATH";';
+      const envPrefix = buildPathPrefix();
       const binQuoted = posixQuote(tool.binary);
-      const verCmd = renderSafeShellLine({
-        binary: tool.binary,
-        args: tool.versionArgs,
-        timeoutSec: 15,
-        maxOutputBytes: 65536,
-      });
+      const argsQuoted = tool.versionArgs.map(posixQuote).join(' ');
+      const preferredCheck = tool.preferredAbsPath
+        ? `if [ -x "${tool.preferredAbsPath}" ]; then BIN="${tool.preferredAbsPath}"; else BIN=$(command -v ${binQuoted} 2>/dev/null || true); fi;`
+        : `BIN=$(command -v ${binQuoted} 2>/dev/null || true);`;
       const res = await this.execSimple(
         client,
-        `${envPrefix} BIN=$(command -v ${binQuoted} 2>/dev/null) && echo "PATH:$BIN" && (${verCmd} 2>&1 | head -n 5)`,
+        `${envPrefix} ${preferredCheck} [ -n "$BIN" ] && echo "PATH:$BIN" && ("$BIN" ${argsQuoted} 2>&1 | head -n 12)`,
+        20000,
       );
       if (res.code !== 0 || !res.stdout.includes('PATH:')) {
         return { installed: false, version: null };
@@ -679,6 +1451,9 @@ export class SshTransport implements ExecutionTransport {
       const lines = res.stdout.split('\n');
       const binPath = lines[0]?.replace('PATH:', '').trim();
       const rest = lines.slice(1).join(' ');
+      if (tool.verifyContains && !rest.toLowerCase().includes(tool.verifyContains.toLowerCase())) {
+        return { installed: false, version: null, path: binPath };
+      }
       const match = new RegExp(tool.versionRegex, 'i').exec(rest);
       return {
         installed: true,
@@ -701,7 +1476,13 @@ export class SshTransport implements ExecutionTransport {
     const runSlug = crypto.randomBytes(6).toString('hex');
     const remoteDir = `$HOME/reconflow/runs/rf-${runSlug}`;
     const safeLine = renderSafeShellLine(cmd);
-    const envPrefix = 'export PATH="$HOME/reconflow/bin:$HOME/go/bin:$HOME/.local/bin:/usr/local/go/bin:$PATH";';
+    const extraEnv = cmd.env
+      ? Object.entries(cmd.env)
+          .filter(([k]) => /^[A-Z_][A-Z0-9_]*$/.test(k))
+          .map(([k, v]) => `export ${k}=${posixQuote(v)};`)
+          .join(' ')
+      : '';
+    const envPrefix = `${buildPathPrefix()} ${extraEnv}`.trim();
     const wrapped = `${envPrefix} mkdir -p ${remoteDir} && cd ${remoteDir} && trap 'rm -rf ${remoteDir}' EXIT; exec ${safeLine}`;
 
     return new Promise<CommandExecResult>((resolve, reject) => {
@@ -830,39 +1611,25 @@ export class SshTransport implements ExecutionTransport {
     const { client } = await this.connect(server, secrets, false);
     let handle: DetachedLaunchInfo;
     try {
-      const envPrefix = 'export PATH="$HOME/reconflow/bin:$HOME/go/bin:$HOME/.local/bin:/usr/local/go/bin:$PATH";';
-      const dirExpr = `"$HOME/reconflow/runs/${safeRun}/${safeNode}"`;
-      const logExpr = `"$DIR/output.log"`;
-      const doneExpr = `"$DIR/exit.done"`;
-      const stdinExpr = `"$DIR/stdin.txt"`;
-      const runnerExpr = `"$DIR/run.sh"`;
-
-      const runnerScript = [
-        '#!/usr/bin/env sh',
-        'export PATH="$HOME/reconflow/bin:$HOME/go/bin:$HOME/.local/bin:/usr/local/go/bin:$PATH"',
-        `cd ${dirExpr}`,
-        `${safeLine} < ${stdinExpr} > ${logExpr} 2>&1`,
-        'RC=$?',
-        `echo "$RC" > ${doneExpr}`,
-        'exit $RC',
-      ].join('\n');
+      const extraEnvLines = cmd.env
+        ? Object.entries(cmd.env)
+            .filter(([k]) => /^[A-Z_][A-Z0-9_]*$/.test(k))
+            .map(([k, v]) => `export ${k}=${posixQuote(v)}`)
+        : [];
+      const runnerScript = buildDetachedRunnerScript({
+        safeRun,
+        safeNode,
+        safeLine,
+        extraEnvLines,
+      });
       const runnerB64 = Buffer.from(runnerScript, 'utf8').toString('base64');
 
-      const launchCmd = [
-        envPrefix,
-        `DIR=${dirExpr};`,
-        'mkdir -p "$DIR";',
-        `printf '%s' ${posixQuote(stdinB64)} | base64 -d > ${stdinExpr};`,
-        `printf '%s' ${posixQuote(runnerB64)} | base64 -d > ${runnerExpr};`,
-        `chmod 700 ${runnerExpr};`,
-        `: > ${logExpr};`,
-        `rm -f ${doneExpr};`,
-        `if command -v setsid >/dev/null 2>&1; then setsid sh ${runnerExpr} </dev/null >/dev/null 2>&1 & else nohup sh ${runnerExpr} </dev/null >/dev/null 2>&1 & fi;`,
-        'PID=$!;',
-        'echo "PID:$PID";',
-        `echo "LOG:$DIR/output.log";`,
-        `echo "DONE:$DIR/exit.done"`,
-      ].join(' ');
+      const launchCmd = buildDetachedLaunchCommand({
+        safeRun,
+        safeNode,
+        stdinB64,
+        runnerB64,
+      });
 
       const launchRes = await this.execSimple(client, launchCmd, 20000);
       const pidLine = launchRes.stdout.split('\n').find((l) => l.startsWith('PID:'));
@@ -902,31 +1669,19 @@ export class SshTransport implements ExecutionTransport {
     let delivered = handlers.fromLine ?? 0;
 
     // Stream lines from log starting at startLine until exit.done exists or process disappears
-    const logQ = posixQuote(handle.remoteLogPath);
-    const doneQ = posixQuote(handle.remoteDonePath);
     const pid = Math.floor(handle.remotePid);
-    const tailScript = [
-      `if [ ! -f ${logQ} ] && [ ! -f ${doneQ} ]; then echo "__RF_MISSING__"; exit 2; fi;`,
-      `tail -n +${startLine} -f ${logQ} 2>/dev/null &`,
-      'TAIL_PID=$!;',
-      `while [ ! -f ${doneQ} ]; do`,
-      `  if ! kill -0 ${pid} 2>/dev/null; then`,
-      '    sleep 0.3;',
-      `    if [ ! -f ${doneQ} ]; then kill $TAIL_PID 2>/dev/null; echo "__RF_LOST__"; exit 3; fi;`,
-      '    break;',
-      '  fi;',
-      '  sleep 0.5;',
-      'done;',
-      'sleep 0.2;',
-      'kill $TAIL_PID 2>/dev/null;',
-      `RC=$(cat ${doneQ} 2>/dev/null || echo 1);`,
-      'echo "__RF_EXIT__:$RC"',
-    ].join(' ');
+    const tailScript = buildDetachedTailCommand({
+      remoteLogPath: handle.remoteLogPath,
+      remoteDonePath: handle.remoteDonePath,
+      remotePid: pid,
+      startLine,
+    });
 
     return new Promise<CommandExecResult>((resolve, reject) => {
       let buf = '';
       let doneCode: number | null = null;
       let missingOrLost: string | null = null;
+      const launchErrLines: string[] = [];
       let settled = false;
 
       const onAbort = () => {
@@ -972,16 +1727,26 @@ export class SshTransport implements ExecutionTransport {
         }
 
         const handleLine = (line: string) => {
-          if (line.startsWith('__RF_EXIT__:')) {
-            doneCode = Number(line.slice('__RF_EXIT__:'.length).trim());
+          const parsed = parseDetachedTailLine(line);
+          if (parsed.prefixStdout) {
+            delivered++;
+            handlers.onStdout(parsed.prefixStdout);
+          }
+          if (parsed.kind === 'exit') {
+            doneCode = parsed.exitCode ?? 1;
             return;
           }
-          if (line === '__RF_MISSING__') {
+          if (parsed.kind === 'err') {
+            if (parsed.errMessage) launchErrLines.push(parsed.errMessage);
+            return;
+          }
+          if (parsed.kind === 'missing') {
             missingOrLost = `Remote log ${handle.remoteLogPath} not found on ${server.name}`;
             return;
           }
-          if (line === '__RF_LOST__') {
-            missingOrLost = `Remote process ${pid} vanished without exit marker on ${server.name}`;
+          if (parsed.kind === 'lost') {
+            const detail = launchErrLines.length > 0 ? ` (${launchErrLines.join(' | ')})` : '';
+            missingOrLost = `Remote process ${pid} vanished without exit marker on ${server.name}${detail}`;
             return;
           }
           delivered++;
@@ -1007,15 +1772,15 @@ export class SshTransport implements ExecutionTransport {
     server: ServerRecord,
     secrets: StoredServerSecrets,
     remotePid: number,
+    options?: { force?: boolean },
   ): Promise<void> {
     if (!Number.isInteger(remotePid) || remotePid <= 0) return;
     const { client } = await this.connect(server, secrets, false);
     try {
-      await this.execSimple(
-        client,
-        `kill -TERM -${remotePid} 2>/dev/null || kill -TERM ${remotePid} 2>/dev/null; sleep 1.5; kill -KILL -${remotePid} 2>/dev/null || kill -KILL ${remotePid} 2>/dev/null; true`,
-        10000,
-      );
+      const cmd = options?.force
+        ? `kill -KILL -${remotePid} 2>/dev/null || kill -KILL ${remotePid} 2>/dev/null; true`
+        : `kill -TERM -${remotePid} 2>/dev/null || kill -TERM ${remotePid} 2>/dev/null; sleep 1.5; kill -KILL -${remotePid} 2>/dev/null || kill -KILL ${remotePid} 2>/dev/null; true`;
+      await this.execSimple(client, cmd, 10000);
     } finally {
       client.end();
     }

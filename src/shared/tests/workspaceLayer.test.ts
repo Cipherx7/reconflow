@@ -7,7 +7,13 @@ import {
   deriveWorkflowStatus,
   parseToolProgressSignal,
 } from '../progress';
-import { getNextCronDate, matchesCronMinute, parseCron, validateScheduleExpression } from '../cron';
+import {
+  getEffectiveNextCronDate,
+  getNextCronDate,
+  matchesCronMinute,
+  parseCron,
+  validateScheduleExpression,
+} from '../cron';
 import { buildTemplates } from '../templates';
 import { db, DEFAULT_USER_EMAIL, DEFAULT_USER_ID, DEFAULT_WORKSPACE_ID } from '../../server/db';
 import {
@@ -15,6 +21,7 @@ import {
   recoverRunningRuns,
   retryFromFailedNode,
   startWorkflowRun,
+  stopRun,
 } from '../../server/engine';
 import { tickScheduler } from '../../server/scheduler';
 import { clearMockDetachedJobs, MockTransport, registerMockDetachedJobForTest } from '../../server/transport';
@@ -524,3 +531,102 @@ test('3 concurrent workflows enforce distinct scopes, authorization guard blocks
     db.archiveWorkflow(workspaceId, id, true);
   }
 });
+
+test('skipNextScheduledAt skips one scheduled run and advances nextScheduledAt, and deleteWorkflow permanently removes workflow data', async () => {
+  const { workspaceId, serverId } = createTestWorkspaceWithServer('skip-del');
+  const dom = `skip-del-${Date.now()}.example`;
+  const starter = buildTargetSubfinderGraph(dom, serverId);
+
+  const created = db.createWorkflow(workspaceId, {
+    name: 'Skip & Delete Test',
+    targetLabel: dom,
+    nodes: starter.nodes,
+    edges: starter.edges,
+  });
+  const bound = db.saveWorkflow(workspaceId, bindToolNodes(created, serverId), { recordVersion: false });
+
+  const due1 = new Date(Date.UTC(2026, 11, 5, 4, 0, 0));
+  const due2 = new Date(Date.UTC(2026, 11, 5, 5, 0, 0));
+  const beforeDue1 = new Date(Date.UTC(2026, 11, 5, 3, 30, 0));
+
+  // Verify getEffectiveNextCronDate advances past the skipped slot
+  const effectiveNext = getEffectiveNextCronDate('0 * * * *', beforeDue1, due1.toISOString());
+  assert.equal(effectiveNext?.toISOString(), due2.toISOString());
+
+  // Configure hourly schedule with skipNextScheduledAt pointing to due1
+  db.updateWorkflowSettings(workspaceId, bound.id, {
+    ...bound.settings!,
+    schedule: '0 * * * *',
+    skipNextScheduledAt: due1.toISOString(),
+    scopeIn: [`*.${dom}`, dom],
+    scopeOut: [],
+    authorizedAckAt: new Date().toISOString(),
+    authorizedAckBy: DEFAULT_USER_EMAIL,
+  });
+
+  // Tick at due1 -> must skip firing and clear skipNextScheduledAt
+  const firedAtDue1 = await tickScheduler(due1, {
+    transport: new MockTransport({ fast: true }),
+    waitForCompletion: true,
+  });
+  assert.equal(firedAtDue1.length, 0);
+  const afterSkip = db.getWorkflow(workspaceId, bound.id)!;
+  assert.equal(afterSkip.settings?.skipNextScheduledAt, null);
+
+  // Tick at due2 -> must fire normally now
+  const firedAtDue2 = await tickScheduler(due2, {
+    transport: new MockTransport({ fast: true }),
+    waitForCompletion: true,
+  });
+  assert.equal(firedAtDue2.length, 1);
+
+  // Force stop on a persisted running run marks it stopped cleanly
+  const orphanRunId = `run-orphan-${Date.now()}`;
+  const orphanRun: RunRecord = {
+    id: orphanRunId,
+    workspaceId,
+    workflowId: bound.id,
+    workflowName: bound.name,
+    status: 'running',
+    trigger: 'manual',
+    transportMode: 'mock',
+    startedAt: new Date().toISOString(),
+    finishedAt: null,
+    durationMs: null,
+    graphSnapshot: afterSkip,
+    nodeResults: {
+      n2: {
+        nodeId: 'n2',
+        nodeType: 'subfinder',
+        nodeLabel: 'subfinder',
+        serverId,
+        serverName: 'Test Mock Runner',
+        status: 'running',
+        commandPreview: 'subfinder -d ' + dom,
+        startedAt: new Date().toISOString(),
+        finishedAt: null,
+        durationMs: null,
+        itemCount: 0,
+        droppedOutOfScope: 0,
+        error: null,
+        fixHint: null,
+        items: [],
+        logs: [],
+      },
+    },
+    mergedItems: [],
+    diff: null,
+    totalDroppedOutOfScope: 0,
+  };
+  db.saveRun(orphanRun);
+  const stoppedOk = stopRun(orphanRunId, { force: true, workspaceId });
+  assert.equal(stoppedOk, true);
+  assert.equal(db.getRun(workspaceId, orphanRunId)?.status, 'stopped');
+
+  // Permanent delete removes workflow and its runs completely
+  const deleted = db.deleteWorkflow(workspaceId, bound.id);
+  assert.equal(deleted, true);
+  assert.equal(db.getWorkflow(workspaceId, bound.id), null);
+  assert.equal(db.getRun(workspaceId, orphanRunId), null);
+});
+

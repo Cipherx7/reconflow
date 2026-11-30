@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 
 let cachedMasterKey: Buffer | null = null;
@@ -25,24 +26,32 @@ function getMasterKey(): Buffer {
   }
 
   const dbPath = process.env.RECONFLOW_DB_PATH || path.resolve(process.cwd(), 'data', 'reconflow.sqlite');
-  const keyFilePath = path.join(path.dirname(dbPath), '.master.key');
-  try {
-    fs.mkdirSync(path.dirname(keyFilePath), { recursive: true, mode: 0o700 });
-    if (fs.existsSync(keyFilePath)) {
-      const hex = fs.readFileSync(keyFilePath, 'utf8').trim();
-      if (/^[0-9a-fA-F]{64}$/.test(hex)) {
-        cachedMasterKey = Buffer.from(hex, 'hex');
-        return cachedMasterKey;
+  const candidateKeyPaths = [
+    path.join(path.dirname(dbPath), '.master.key'),
+    path.join(os.tmpdir(), 'reconflow', '.master.key'),
+  ];
+
+  for (const keyFilePath of candidateKeyPaths) {
+    try {
+      fs.mkdirSync(path.dirname(keyFilePath), { recursive: true, mode: 0o700 });
+      if (fs.existsSync(keyFilePath)) {
+        const hex = fs.readFileSync(keyFilePath, 'utf8').trim();
+        if (/^[0-9a-fA-F]{64}$/.test(hex)) {
+          cachedMasterKey = Buffer.from(hex, 'hex');
+          return cachedMasterKey;
+        }
       }
+      const generated = crypto.randomBytes(32);
+      fs.writeFileSync(keyFilePath, generated.toString('hex') + '\n', { mode: 0o600 });
+      cachedMasterKey = generated;
+      return cachedMasterKey;
+    } catch {
+      // Try next writable location
     }
-    const generated = crypto.randomBytes(32);
-    fs.writeFileSync(keyFilePath, generated.toString('hex') + '\n', { mode: 0o600 });
-    cachedMasterKey = generated;
-    return cachedMasterKey;
-  } catch {
-    cachedMasterKey = crypto.randomBytes(32);
-    return cachedMasterKey;
   }
+
+  cachedMasterKey = crypto.randomBytes(32);
+  return cachedMasterKey;
 }
 
 export interface EncryptedEnvelope {

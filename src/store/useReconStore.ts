@@ -29,11 +29,16 @@ import {
 import { computeAutoLayout, getDownstreamSubgraph, validateAndPlanDag } from '../shared/dag';
 import { getNodePlugin } from '../shared/nodes';
 import { buildTemplates } from '../shared/templates';
+import { buildFullManualSetupScript, DEFAULT_SELECTED_TOOL_IDS, type SelectableToolInfo } from '../shared/onboardingLogic';
+import { SingleFlightWorkflowSaver, type SingleFlightSaveResult } from '../shared/workflowSync';
 import type {
   ActivityEntry,
   AuditEntry,
+  ConnectionProbeReport,
   LogEntry,
+  OnboardingMode,
   OnboardingSession,
+  PreflightReport,
   RateLimitDefaults,
   ReconItem,
   RunRecord,
@@ -203,9 +208,14 @@ interface ReconStoreState {
   workflowVersions: WorkflowVersionRecord[];
   workflowVersionsLoading: boolean;
 
-  // Onboarding live session
+  // Onboarding live session & guided wizard
   onboardingSessions: Record<string, OnboardingSession>;
+  connectionReports: Record<string, ConnectionProbeReport>;
+  preflightReports: Record<string, PreflightReport>;
+  connectionCheckingId: string | null;
+  preflightCheckingId: string | null;
   onboardingModalServerId: string | null;
+  onboardingWizardServerId: string | null;
 
   // Console UI
   consoleOpen: boolean;
@@ -245,7 +255,11 @@ interface ReconStoreState {
   flushOfflineQueue: () => Promise<void>;
 
   // Multi-Workflow Workspace Actions
-  openWorkflow: (workflowId: string, tab?: WorkflowEditorTab) => Promise<void>;
+  openWorkflow: (
+    workflowId: string,
+    tab?: WorkflowEditorTab,
+    opts?: { openVersions?: boolean },
+  ) => Promise<void>;
   createWorkflow: (input: {
     name: string;
     description?: string;
@@ -258,6 +272,7 @@ interface ReconStoreState {
   }>;
   duplicateWorkflow: (workflowId: string) => Promise<void>;
   archiveWorkflow: (workflowId: string) => Promise<void>;
+  deleteWorkflow: (workflowId: string) => Promise<void>;
   saveWorkflowSettings: (
     workflowId: string,
     payload: { name?: string; description?: string; targetLabel?: string; settings: WorkflowSettings },
@@ -265,10 +280,10 @@ interface ReconStoreState {
   ) => Promise<void>;
   loadWorkflowVersions: (workflowId: string) => Promise<void>;
   restoreWorkflowVersion: (workflowId: string, versionId: string) => Promise<void>;
-  runWorkflowById: (workflowId: string) => Promise<void>;
+  runWorkflowById: (workflowId: string, opts?: { skipNextScheduledRun?: boolean }) => Promise<void>;
   pauseRunById: (runId: string) => Promise<void>;
   resumeRunById: (runId: string) => Promise<void>;
-  stopRunById: (runId: string) => Promise<void>;
+  stopRunById: (runId: string, opts?: { force?: boolean }) => Promise<void>;
   retryRunFromFailedNode: (runId: string) => Promise<void>;
 
   // Workflow mutations (all trigger debounced cloud autosave)
@@ -329,6 +344,39 @@ interface ReconStoreState {
     payload: { authType: 'private_key' | 'password'; secret: string; passphrase: string; providerConfigYaml?: string },
   ) => Promise<void>;
   deleteServer: (serverId: string) => Promise<void>;
+  openOnboardingWizard: (serverId: string, opts?: { autoCheck?: boolean }) => void;
+  closeOnboardingWizard: () => void;
+  loadOnboardingStatus: (serverId: string) => Promise<void>;
+  runConnectionCheck: (serverId: string, acceptNewHostKey?: boolean) => Promise<ConnectionProbeReport | null>;
+  runPreflightCheck: (
+    serverId: string,
+    opts: { mode: OnboardingMode; selectedTools: SelectableToolInfo['id'][]; upgradeTools?: string[] },
+  ) => Promise<PreflightReport | null>;
+  startGuidedOnboarding: (
+    serverId: string,
+    opts?: {
+      mode?: OnboardingMode;
+      selectedTools?: SelectableToolInfo['id'][];
+      upgradeTools?: string[];
+      sudoPassword?: string;
+      useSshPasswordForSudo?: boolean;
+      fromStepIndex?: number;
+      acceptNewHostKey?: boolean;
+    },
+  ) => Promise<void>;
+  submitOnboardingSudo: (
+    serverId: string,
+    opts: { sudoPassword?: string; useSshPassword?: boolean },
+  ) => Promise<{
+    ok: boolean;
+    status: 'verified' | 'rejected' | 'not_in_sudoers';
+    attemptsUsed: number;
+    maxAttempts: number;
+    message: string;
+    session?: OnboardingSession;
+  }>;
+  skipOnboardingStep: (serverId: string, stepId: string) => Promise<void>;
+  fetchManualSetupScript: (serverId: string, mode?: OnboardingMode) => Promise<string>;
   startOnboarding: (serverId: string, fromStepIndex?: number) => Promise<void>;
   checkServerTools: (serverId: string) => Promise<void>;
   updateServerTool: (serverId: string, binary: string) => Promise<void>;
@@ -339,7 +387,20 @@ interface ReconStoreState {
   refreshAuditLogs: () => Promise<void>;
 }
 
-let workflowSaveTimer: ReturnType<typeof setTimeout> | null = null;
+function getOrCreateClientTabId(): string {
+  try {
+    const existing = window.sessionStorage.getItem('reconflow-tab-id');
+    if (existing) return existing;
+    const fresh = `tab-${crypto.randomUUID().slice(0, 12)}`;
+    window.sessionStorage.setItem('reconflow-tab-id', fresh);
+    return fresh;
+  } catch {
+    return `tab-${Math.random().toString(36).slice(2, 12)}`;
+  }
+}
+
+const CLIENT_TAB_ID = typeof window !== 'undefined' ? getOrCreateClientTabId() : 'tab-server';
+
 let offlineRetryTimer: ReturnType<typeof setTimeout> | null = null;
 let offlineRetryAttempt = 0;
 let onlineListenerBound = false;
@@ -347,7 +408,8 @@ let runStreamAbort: AbortController | null = null;
 let onboardStreamAbort: AbortController | null = null;
 let workspaceStreamAbort: AbortController | null = null;
 let workspacePollTimer: ReturnType<typeof setInterval> | null = null;
-let localMutationSeq = 0;
+let crossTabChannel: BroadcastChannel | null = null;
+let crossTabChannelWorkspaceId: string | null = null;
 
 interface AuthContext {
   workspaceId: string | null;
@@ -362,6 +424,7 @@ async function apiFetch<T>(
 ): Promise<T> {
   const headers: Record<string, string> = {
     'X-Requested-With': 'ReconFlow',
+    'X-ReconFlow-Tab-Id': CLIENT_TAB_ID,
     ...(options.body ? { 'Content-Type': 'application/json' } : {}),
     ...(auth?.workspaceId ? { 'X-ReconFlow-Workspace': auth.workspaceId } : {}),
     ...(auth?.authVerifier ? { Authorization: `Bearer ${auth.authVerifier}` } : {}),
@@ -525,13 +588,66 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
     });
   };
 
-  const persistWorkflowToCloud = async (wf: WorkflowGraph, seqAtStart: number) => {
+  const broadcastWorkflowSynced = (wf: WorkflowGraph) => {
     const wsId = get().workspaceId;
-    if (!wsId) return;
+    if (!wsId || typeof BroadcastChannel === 'undefined') return;
+    try {
+      if (!crossTabChannel || crossTabChannelWorkspaceId !== wsId) {
+        ensureCrossTabChannel(wsId);
+      }
+      crossTabChannel?.postMessage({
+        type: 'workflow_synced',
+        fromTabId: CLIENT_TAB_ID,
+        workflow: wf,
+      });
+    } catch {
+      // Ignore BroadcastChannel errors in restricted origins
+    }
+  };
+
+  const ensureCrossTabChannel = (wsId: string) => {
+    if (typeof BroadcastChannel === 'undefined') return;
+    if (crossTabChannel && crossTabChannelWorkspaceId === wsId) return;
+    try {
+      crossTabChannel?.close();
+      crossTabChannel = new BroadcastChannel(`reconflow-wf-sync:${wsId}`);
+      crossTabChannelWorkspaceId = wsId;
+      crossTabChannel.onmessage = (evt: MessageEvent) => {
+        const data = evt.data as { type?: string; fromTabId?: string; workflow?: WorkflowGraph } | null;
+        if (!data || data.type !== 'workflow_synced' || !data.workflow || data.fromTabId === CLIENT_TAB_ID) {
+          return;
+        }
+        const incoming = data.workflow;
+        const cur = get().workflow;
+        const nextWorkflows = [incoming, ...get().workflows.filter((w) => w.id !== incoming.id)];
+        // Like n8n live session sync: if this tab has NO unsaved local edits for this workflow,
+        // silently fast-forward to the newest revision so switching tabs never triggers a 409!
+        if (cur && cur.id === incoming.id && !workflowSaver.isDirty(incoming.id)) {
+          workflowSaver.markSynced(incoming);
+          set({
+            workflow: incoming,
+            workflows: nextWorkflows,
+            conflictBanner: null,
+            syncStatus: 'saved',
+            lastSavedAt: incoming.updatedAt,
+          });
+        } else {
+          set({ workflows: nextWorkflows });
+        }
+      };
+    } catch {
+      // BroadcastChannel unavailable
+    }
+  };
+
+  const persistWorkflowToCloud = async (wf: WorkflowGraph, seqAtStart: number): Promise<SingleFlightSaveResult> => {
+    const wsId = get().workspaceId;
+    if (!wsId) return {};
     const queueKey = `workflow:${wf.id}`;
     const body = {
       ...wf,
       expectedRevision: wf.revision ?? 1,
+      clientTabId: CLIENT_TAB_ID,
       recordVersion: true,
       versionLabel: 'Autosave',
     };
@@ -543,7 +659,12 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
       const computed = buildLocalWorkspaceSummary(nextWorkflows, get().servers, get().runs);
       const cur = get().workflow;
       set({
-        workflow: cur && cur.id === updatedWf.id ? (seqAtStart === localMutationSeq ? updatedWf : { ...cur, revision: updatedWf.revision, updatedAt: now }) : cur,
+        workflow:
+          cur && cur.id === updatedWf.id
+            ? seqAtStart === workflowSaver.getMutationSeq()
+              ? updatedWf
+              : { ...cur, revision: updatedWf.revision, updatedAt: now }
+            : cur,
         workflows: nextWorkflows,
         workspaceSummary: computed.summary,
         workflowSummaries: computed.workflowSummaries,
@@ -552,7 +673,8 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
         conflictBanner: null,
       });
       syncCurrentStateToLocalStorage(updatedWf);
-      return;
+      broadcastWorkflowSynced(updatedWf);
+      return { savedWorkflow: updatedWf };
     }
 
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
@@ -568,7 +690,7 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
       await refreshPendingOfflineCount();
       set({ syncStatus: 'offline' });
       scheduleOfflineRetry();
-      return;
+      return { offline: true };
     }
 
     set({ syncStatus: 'saving' });
@@ -586,10 +708,11 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
       const remaining = await refreshPendingOfflineCount();
 
       const cur = get().workflow;
-      // Preserve newer local edits if user kept typing while request was in flight
+      // Preserve newer local edits if user kept typing while request was in flight,
+      // while adopting the fresh server revision so the follow-up drain matches cleanly.
       const updatedCurrent =
         cur && cur.id === res.workflow.id
-          ? seqAtStart === localMutationSeq
+          ? seqAtStart === workflowSaver.getMutationSeq()
             ? res.workflow
             : { ...cur, revision: res.workflow.revision, updatedAt: res.workflow.updatedAt }
           : cur;
@@ -604,6 +727,8 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
         lastSavedAt: new Date().toISOString(),
         conflictBanner: null,
       });
+      broadcastWorkflowSynced(res.workflow);
+      return { savedWorkflow: res.workflow };
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) {
         const latest = err.payload.latestWorkflow as WorkflowGraph | undefined;
@@ -623,7 +748,7 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
             },
           });
         }
-        return;
+        return { savedWorkflow: latest, conflict: true };
       }
 
       // Network or transient server failure: queue in IndexedDB for retry with backoff
@@ -639,23 +764,23 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
       await refreshPendingOfflineCount();
       set({ syncStatus: 'offline' });
       scheduleOfflineRetry();
+      return { offline: true };
     }
   };
+
+  const workflowSaver = new SingleFlightWorkflowSaver({
+    debounceMs: 800,
+    getCurrentWorkflow: () => get().workflow,
+    performSave: persistWorkflowToCloud,
+  });
 
   const scheduleWorkflowAutosave = () => {
     const wf = get().workflow;
     if (!wf) return;
-    localMutationSeq += 1;
-    const seq = localMutationSeq;
-    set({ syncStatus: 'saving' });
-    if (workflowSaveTimer) clearTimeout(workflowSaveTimer);
-    workflowSaveTimer = setTimeout(() => {
-      workflowSaveTimer = null;
-      const latestWf = get().workflow;
-      if (latestWf) {
-        void persistWorkflowToCloud(latestWf, seq);
-      }
-    }, 800);
+    workflowSaver.schedule();
+    if (workflowSaver.isDirty(wf.id)) {
+      set({ syncStatus: 'saving' });
+    }
   };
 
   const attachRunStream = (runId: string) => {
@@ -726,6 +851,8 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
   };
 
   const startWorkspaceStream = () => {
+    const wsId = get().workspaceId;
+    if (wsId) ensureCrossTabChannel(wsId);
     if (!get().backendAvailable) return;
     workspaceStreamAbort?.abort();
     workspaceStreamAbort = new AbortController();
@@ -860,7 +987,12 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
     workflowVersionsLoading: false,
 
     onboardingSessions: {},
+    connectionReports: {},
+    preflightReports: {},
+    connectionCheckingId: null,
+    preflightCheckingId: null,
     onboardingModalServerId: null,
+    onboardingWizardServerId: null,
 
     consoleOpen: true,
     consoleHeight: 245,
@@ -924,7 +1056,11 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
       }
       set({ recoveryBannerDismissed: true });
     },
-    dismissConflictBanner: () => set({ conflictBanner: null }),
+    dismissConflictBanner: () =>
+      set((state) => ({
+        conflictBanner: null,
+        syncStatus: state.syncStatus === 'conflict' ? 'saved' : state.syncStatus,
+      })),
     requestWorkflowExit: (target) => {
       // Automatic cloud save flushes silently — no save/discard prompt required
       void get().flushWorkflowAutosaveNow();
@@ -973,6 +1109,8 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
           await removeOfflineMutation(item.key);
           if (item.key.startsWith('workflow:') && res.workflow) {
             const savedWf = res.workflow as WorkflowGraph;
+            workflowSaver.markSynced(savedWf);
+            broadcastWorkflowSynced(savedWf);
             const cur = get().workflow;
             set({
               workflow: cur?.id === savedWf.id ? savedWf : cur,
@@ -986,6 +1124,7 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
               typeof err.payload.previousVersionId === 'string' ? err.payload.previousVersionId : null;
             await removeOfflineMutation(item.key);
             if (latest) {
+              workflowSaver.markSynced(latest);
               set({
                 workflow: latest,
                 workflows: [latest, ...get().workflows.filter((w) => w.id !== latest.id)],
@@ -1226,6 +1365,9 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
           lastSavedAt: new Date().toISOString(),
           loading: false,
         });
+        for (const item of bootstrapData.workflows) {
+          workflowSaver.markSynced(item);
+        }
 
         startWorkspaceStream();
         await get().flushOfflineQueue();
@@ -1269,6 +1411,9 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
           lastSavedAt: new Date().toISOString(),
           loading: false,
         });
+        for (const item of localBlob.workflows) {
+          workflowSaver.markSynced(item);
+        }
         await get().applyHashRoute();
       }
     },
@@ -1349,13 +1494,14 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
       return newKey;
     },
 
-    openWorkflow: async (workflowId, tab = 'graph') => {
+    openWorkflow: async (workflowId, tab = 'graph', opts) => {
       if (!get().backendAvailable) {
         const found = get().workflows.find((w) => w.id === workflowId);
         if (!found) {
           showToast('err', 'Workflow not found in local workspace.');
           return;
         }
+        workflowSaver.markSynced(found);
         const wfRuns = get().runs.filter((r) => r.workflowId === workflowId);
         set({
           workflow: found,
@@ -1368,14 +1514,22 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
           workflowTab: tab,
         });
         updateUrlHash(tab === 'graph' ? `#workflow/${workflowId}` : `#workflow/${workflowId}/${tab}`);
+        if (opts?.openVersions) {
+          get().setCloudHistoryOpen(true);
+        }
         return;
       }
       try {
+        // Flush any dirty changes on the previously open workflow cleanly before switching
+        if (get().workflow && get().workflow!.id !== workflowId) {
+          await workflowSaver.flushNow();
+        }
         const res = await apiFetch<{
           workflow: WorkflowGraph;
           summary: WorkflowSummary;
           runs: RunRecord[];
         }>(`/api/workflows/${encodeURIComponent(workflowId)}`, {}, getAuth());
+        workflowSaver.markSynced(res.workflow);
         const latest = res.runs[0] ?? null;
         set({
           workflow: res.workflow,
@@ -1395,6 +1549,9 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
         updateUrlHash(tab === 'graph' ? `#workflow/${workflowId}` : `#workflow/${workflowId}/${tab}`);
         if (latest && (latest.status === 'running' || latest.status === 'paused' || latest.status === 'queued')) {
           attachRunStream(latest.id);
+        }
+        if (opts?.openVersions) {
+          get().setCloudHistoryOpen(true);
         }
       } catch (err) {
         showToast('err', err instanceof Error ? err.message : 'Unable to open workflow');
@@ -1424,6 +1581,7 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
         { method: 'POST', body: JSON.stringify(input) },
         getAuth(),
       );
+      workflowSaver.markSynced(res.workflow);
       set({
         workflows: [res.workflow, ...get().workflows],
         workflowSummaries: [res.summary, ...get().workflowSummaries.filter((w) => w.id !== res.summary.id)],
@@ -1559,6 +1717,50 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
       }
     },
 
+    deleteWorkflow: async (workflowId) => {
+      if (!get().backendAvailable) {
+        const nextWorkflows = get().workflows.filter((w) => w.id !== workflowId);
+        const nextRuns = get().runs.filter((r) => r.workflowId !== workflowId);
+        const computed = buildLocalWorkspaceSummary(nextWorkflows, get().servers, nextRuns);
+        set({
+          workflows: nextWorkflows,
+          runs: nextRuns,
+          workspaceSummary: computed.summary,
+          workflowSummaries: computed.workflowSummaries,
+          syncStatus: 'saved',
+          lastSavedAt: new Date().toISOString(),
+        });
+        if (get().workflow?.id === workflowId) {
+          set({ view: 'workspace', workflow: nextWorkflows[0] ?? null, activeRun: null });
+          updateUrlHash('#workspace');
+        }
+        syncCurrentStateToLocalStorage();
+        showToast('info', 'Workflow deleted permanently');
+        return;
+      }
+      try {
+        await apiFetch(
+          `/api/workflows/${encodeURIComponent(workflowId)}`,
+          { method: 'DELETE' },
+          getAuth(),
+        );
+        set({
+          workflowSummaries: get().workflowSummaries.filter((w) => w.id !== workflowId),
+          workflows: get().workflows.filter((w) => w.id !== workflowId),
+          runs: get().runs.filter((r) => r.workflowId !== workflowId),
+          syncStatus: 'saved',
+          lastSavedAt: new Date().toISOString(),
+        });
+        if (get().workflow?.id === workflowId) {
+          set({ view: 'workspace', workflow: null, activeRun: null });
+          updateUrlHash('#workspace');
+        }
+        showToast('info', 'Workflow deleted permanently');
+      } catch (err) {
+        showToast('err', err instanceof Error ? err.message : 'Failed to delete workflow');
+      }
+    },
+
     saveWorkflowSettings: async (workflowId, payload, opts) => {
       set({ syncStatus: 'saving' });
       const queueKey = `workflow-settings:${workflowId}`;
@@ -1611,13 +1813,17 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
       }
 
       try {
+        // Ensure any pending/in-flight graph autosave finishes before saving settings so they never race
+        await workflowSaver.flushNow();
         const res = await apiFetch<{ workflow: WorkflowGraph; summary: WorkflowSummary }>(
           `/api/workflows/${encodeURIComponent(workflowId)}/settings`,
-          { method: 'PUT', body: JSON.stringify(payload) },
+          { method: 'PUT', body: JSON.stringify({ ...payload, clientTabId: CLIENT_TAB_ID }) },
           getAuth(),
         );
         await removeOfflineMutation(queueKey);
         await refreshPendingOfflineCount();
+        workflowSaver.markSynced(res.workflow);
+        broadcastWorkflowSynced(res.workflow);
         const isCurrent = get().workflow?.id === workflowId;
         set({
           workflow: isCurrent ? res.workflow : get().workflow,
@@ -1625,6 +1831,7 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
           workflowSummaries: get().workflowSummaries.map((w) => (w.id === workflowId ? res.summary : w)),
           syncStatus: 'saved',
           lastSavedAt: new Date().toISOString(),
+          conflictBanner: null,
         });
         if (!opts?.silent) {
           showToast('ok', `Saved settings for "${res.workflow.name}"`);
@@ -1708,11 +1915,14 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
         showToast('ok', `Restored workflow to revision ${restored.revision ?? ''}`);
         return;
       }
+      await workflowSaver.waitForIdle();
       const res = await apiFetch<{ workflow: WorkflowGraph; summary: WorkflowSummary }>(
         `/api/workflows/${encodeURIComponent(workflowId)}/versions/${encodeURIComponent(versionId)}/restore`,
         { method: 'POST' },
         getAuth(),
       );
+      workflowSaver.markSynced(res.workflow);
+      broadcastWorkflowSynced(res.workflow);
       set({
         workflow: get().workflow?.id === workflowId ? res.workflow : get().workflow,
         workflows: [res.workflow, ...get().workflows.filter((w) => w.id !== workflowId)],
@@ -1725,7 +1935,7 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
       showToast('ok', `Restored workflow to revision ${res.workflow.revision ?? ''}`);
     },
 
-    runWorkflowById: async (workflowId) => {
+    runWorkflowById: async (workflowId, opts) => {
       const wfLocal = get().workflows.find((w) => w.id === workflowId);
       if (wfLocal) {
         const plan = validateAndPlanDag(wfLocal, {
@@ -1754,11 +1964,12 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
         const wf = get().workflows.find((w) => w.id === workflowId);
         const serverIds = wf ? wf.nodes.map((n) => n.data.serverId).filter((id): id is string => Boolean(id)) : get().servers.map((s) => s.id);
         const ephemeralServerSecrets = await decryptEphemeralSecretsForServers(serverIds);
-        const res = await apiFetch<{ run: RunRecord; summary: WorkflowSummary }>(
+        const skipNextScheduledRun = Boolean(opts?.skipNextScheduledRun);
+        const res = await apiFetch<{ run: RunRecord; summary: WorkflowSummary; skippedScheduledAt?: string | null }>(
           `/api/workflows/${encodeURIComponent(workflowId)}/run`,
           {
             method: 'POST',
-            body: JSON.stringify({ ephemeralServerSecrets }),
+            body: JSON.stringify({ ephemeralServerSecrets, skipNextScheduledRun }),
           },
           getAuth(),
         );
@@ -1770,7 +1981,11 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
           set({ activeRun: res.run });
           attachRunStream(res.run.id);
         }
-        showToast('ok', `Started "${res.summary.name}"`);
+        if (skipNextScheduledRun && res.skippedScheduledAt) {
+          showToast('ok', `Started "${res.summary.name}" (next scheduled run skipped)`);
+        } else {
+          showToast('ok', `Started "${res.summary.name}"`);
+        }
       } catch (err) {
         showToast('err', err instanceof Error ? err.message : 'Unable to start workflow');
       }
@@ -1786,10 +2001,15 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
       await apiFetch(`/api/runs/${encodeURIComponent(runId)}/resume`, { method: 'POST' }, getAuth());
     },
 
-    stopRunById: async (runId) => {
+    stopRunById: async (runId, opts) => {
       if (!get().backendAvailable) return;
-      await apiFetch(`/api/runs/${encodeURIComponent(runId)}/stop`, { method: 'POST' }, getAuth());
-      showToast('info', 'Stop signal sent (SIGTERM -> SIGKILL)');
+      const force = Boolean(opts?.force);
+      await apiFetch(
+        `/api/runs/${encodeURIComponent(runId)}/stop`,
+        { method: 'POST', body: JSON.stringify({ force }) },
+        getAuth(),
+      );
+      showToast('info', force ? 'Force stop sent (immediate SIGKILL)' : 'Stop signal sent (SIGTERM -> SIGKILL)');
     },
 
     retryRunFromFailedNode: async (runId) => {
@@ -1998,14 +2218,7 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
     },
 
     flushWorkflowAutosaveNow: async () => {
-      const wf = get().workflow;
-      if (!wf) return;
-      if (workflowSaveTimer) {
-        clearTimeout(workflowSaveTimer);
-        workflowSaveTimer = null;
-      }
-      localMutationSeq += 1;
-      await persistWorkflowToCloud(wf, localMutationSeq);
+      await workflowSaver.flushNow();
     },
 
     runWorkflow: async (opts) => {
@@ -2049,14 +2262,17 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
       }
 
       try {
-        const serverIds = wf.nodes.map((n) => n.data.serverId).filter((id): id is string => Boolean(id));
+        // Flush any pending local graph edits cleanly via the single-flight saver before launching the run
+        await workflowSaver.flushNow();
+        const latestWf = get().workflow ?? wf;
+        const serverIds = latestWf.nodes.map((n) => n.data.serverId).filter((id): id is string => Boolean(id));
         const ephemeralServerSecrets = await decryptEphemeralSecretsForServers(serverIds);
         const res = await apiFetch<{ run: RunRecord }>(
           '/api/runs',
           {
             method: 'POST',
             body: JSON.stringify({
-              graph: wf,
+              graph: latestWf,
               mode: opts?.mode ?? 'all',
               targetNodeId: opts?.targetNodeId,
               pinnedInput: opts?.pinnedInput,
@@ -2366,7 +2582,119 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
       showToast('info', 'Server removed');
     },
 
-    startOnboarding: async (serverId, fromStepIndex = 0) => {
+    openOnboardingWizard: (serverId, opts) => {
+      set({ onboardingWizardServerId: serverId, selectedServerId: serverId });
+      if (get().backendAvailable) {
+        void get().loadOnboardingStatus(serverId);
+        if (opts?.autoCheck) {
+          void get().runConnectionCheck(serverId, false);
+        }
+      }
+    },
+
+    closeOnboardingWizard: () => {
+      set({ onboardingWizardServerId: null });
+    },
+
+    loadOnboardingStatus: async (serverId) => {
+      if (!get().backendAvailable) return;
+      try {
+        const res = await apiFetch<{
+          session: OnboardingSession | null;
+          connectionReport: ConnectionProbeReport | null;
+          preflightReport: PreflightReport | null;
+        }>(`/api/servers/${encodeURIComponent(serverId)}/onboard/status`, {}, getAuth());
+        set((state) => ({
+          onboardingSessions: res.session
+            ? { ...state.onboardingSessions, [serverId]: res.session }
+            : state.onboardingSessions,
+          connectionReports: res.connectionReport
+            ? { ...state.connectionReports, [serverId]: res.connectionReport }
+            : state.connectionReports,
+          preflightReports: res.preflightReport
+            ? { ...state.preflightReports, [serverId]: res.preflightReport }
+            : state.preflightReports,
+        }));
+      } catch {
+        // Ignore status prefetch failures
+      }
+    },
+
+    runConnectionCheck: async (serverId, acceptNewHostKey = false) => {
+      if (!get().backendAvailable) {
+        showToast(
+          'info',
+          'Live SSH checks require a ReconFlow Node backend (VITE_API_BASE_URL). You can still copy the manual setup script below.',
+        );
+        return null;
+      }
+      set({ connectionCheckingId: serverId });
+      try {
+        const ephMap = await decryptEphemeralSecretsForServers([serverId]);
+        const res = await apiFetch<{ report: ConnectionProbeReport; server: ServerRecord | null }>(
+          `/api/servers/${encodeURIComponent(serverId)}/check-connection`,
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              acceptNewHostKey,
+              ephemeralSecrets: ephMap[serverId],
+            }),
+          },
+          getAuth(),
+        );
+        set((state) => ({
+          connectionReports: { ...state.connectionReports, [serverId]: res.report },
+          servers: res.server
+            ? state.servers.map((s) => (s.id === serverId ? res.server! : s))
+            : state.servers,
+        }));
+        void get().refreshWorkspaceSummary();
+        return res.report;
+      } catch (err) {
+        showToast('err', err instanceof Error ? err.message : 'Connection check failed');
+        return null;
+      } finally {
+        set((state) => (state.connectionCheckingId === serverId ? { connectionCheckingId: null } : {}));
+      }
+    },
+
+    runPreflightCheck: async (serverId, opts) => {
+      if (!get().backendAvailable) {
+        showToast('info', 'Preflight checks require a ReconFlow Node backend (VITE_API_BASE_URL).');
+        return null;
+      }
+      set({ preflightCheckingId: serverId });
+      try {
+        const ephMap = await decryptEphemeralSecretsForServers([serverId]);
+        const res = await apiFetch<{ report: PreflightReport; server: ServerRecord | null }>(
+          `/api/servers/${encodeURIComponent(serverId)}/preflight`,
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              mode: opts.mode,
+              selectedTools: opts.selectedTools,
+              upgradeTools: opts.upgradeTools,
+              ephemeralSecrets: ephMap[serverId],
+            }),
+          },
+          getAuth(),
+        );
+        set((state) => ({
+          preflightReports: { ...state.preflightReports, [serverId]: res.report },
+          servers: res.server
+            ? state.servers.map((s) => (s.id === serverId ? res.server! : s))
+            : state.servers,
+        }));
+        return res.report;
+      } catch (err) {
+        showToast('err', err instanceof Error ? err.message : 'Preflight check failed');
+        return null;
+      } finally {
+        set((state) => (state.preflightCheckingId === serverId ? { preflightCheckingId: null } : {}));
+      }
+    },
+
+    startGuidedOnboarding: async (serverId, opts = {}) => {
       if (!get().backendAvailable) {
         showToast(
           'info',
@@ -2375,14 +2703,24 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
         return;
       }
       const ephMap = await decryptEphemeralSecretsForServers([serverId]);
+      const eph = ephMap[serverId];
+      // Only reuse SSH password for sudo if the user explicitly checked the option.
+      const resolvedSudo = opts.useSshPasswordForSudo
+        ? eph?.secret || undefined
+        : opts.sudoPassword || undefined;
+
       await apiFetch(
         `/api/servers/${encodeURIComponent(serverId)}/onboard`,
         {
           method: 'POST',
           body: JSON.stringify({
-            acceptNewHostKey: true,
-            fromStepIndex,
-            ephemeralSecrets: ephMap[serverId],
+            acceptNewHostKey: opts.acceptNewHostKey ?? true,
+            mode: opts.mode,
+            selectedTools: opts.selectedTools,
+            upgradeTools: opts.upgradeTools,
+            sudoPassword: resolvedSudo,
+            fromStepIndex: opts.fromStepIndex ?? 0,
+            ephemeralSecrets: eph,
           }),
         },
         getAuth(),
@@ -2407,6 +2745,85 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
           }
         },
       );
+    },
+
+    submitOnboardingSudo: async (serverId, opts) => {
+      let pwd = opts.sudoPassword ?? '';
+      if (opts.useSshPassword && !pwd) {
+        const ephMap = await decryptEphemeralSecretsForServers([serverId]);
+        pwd = ephMap[serverId]?.secret ?? '';
+      }
+      if (!pwd) {
+        return {
+          ok: false,
+          status: 'rejected',
+          attemptsUsed: 0,
+          maxAttempts: 3,
+          message: 'Enter a sudo password to continue.',
+        };
+      }
+      const res = await apiFetch<{
+        ok: boolean;
+        status: 'verified' | 'rejected' | 'not_in_sudoers';
+        attemptsUsed: number;
+        maxAttempts: number;
+        message: string;
+        session: OnboardingSession;
+      }>(
+        `/api/servers/${encodeURIComponent(serverId)}/onboard/sudo`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ sudoPassword: pwd }),
+        },
+        getAuth(),
+      );
+      if (res.session) {
+        set((state) => ({
+          onboardingSessions: { ...state.onboardingSessions, [serverId]: res.session },
+        }));
+      }
+      return res;
+    },
+
+    skipOnboardingStep: async (serverId, stepId) => {
+      const res = await apiFetch<{ session: OnboardingSession }>(
+        `/api/servers/${encodeURIComponent(serverId)}/onboard/skip`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ stepId }),
+        },
+        getAuth(),
+      );
+      set((state) => ({
+        onboardingSessions: { ...state.onboardingSessions, [serverId]: res.session },
+      }));
+    },
+
+    fetchManualSetupScript: async (serverId, mode) => {
+      const srv = get().servers.find((s) => s.id === serverId);
+      const report = get().connectionReports[serverId];
+      if (!get().backendAvailable) {
+        return buildFullManualSetupScript({
+          mode: mode ?? (report?.privilegeLevel === 'no_sudo' ? 'user_only' : 'full'),
+          packageManager: report?.system?.packageManager ?? srv?.packageManager ?? 'apt',
+          selectedTools: [...DEFAULT_SELECTED_TOOL_IDS],
+        });
+      }
+      const qs = mode ? `?mode=${encodeURIComponent(mode)}` : '';
+      const res = await apiFetch<{ script: string }>(
+        `/api/servers/${encodeURIComponent(serverId)}/onboard/manual-script${qs}`,
+        {},
+        getAuth(),
+      );
+      return res.script;
+    },
+
+    startOnboarding: async (serverId, fromStepIndex = 0) => {
+      if (fromStepIndex > 0) {
+        await get().startGuidedOnboarding(serverId, { fromStepIndex });
+        return;
+      }
+      get().openOnboardingWizard(serverId, { autoCheck: true });
     },
 
     checkServerTools: async (serverId) => {

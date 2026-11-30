@@ -87,7 +87,14 @@ export function extractRootDomain(host: string): string {
   const parts = clean.split('.').filter(Boolean);
   if (parts.length <= 2) return clean;
   const lastTwo = parts.slice(-2).join('.');
-  const multiTlds = new Set(['co.uk', 'org.uk', 'gov.uk', 'ac.uk', 'com.au', 'net.au', 'co.jp', 'com.br', 'co.in']);
+  const multiTlds = new Set([
+    'co.uk', 'org.uk', 'gov.uk', 'ac.uk', 'net.uk', 'me.uk',
+    'com.au', 'net.au', 'org.au',
+    'co.jp', 'ne.jp', 'or.jp',
+    'com.br', 'org.br', 'net.br',
+    'co.in', 'org.in', 'net.in', 'gov.in', 'ac.in', 'edu.in', 'gen.in', 'ind.in',
+    'com.sg', 'co.nz', 'co.za', 'com.mx', 'com.tr', 'com.cn', 'co.kr', 'com.tw', 'com.hk',
+  ]);
   if (multiTlds.has(lastTwo) && parts.length >= 3) {
     return parts.slice(-3).join('.');
   }
@@ -235,16 +242,16 @@ export function filterItemsByScope(
     const check = checkTargetInScope(candidate, scope);
     if (check.allowed) {
       kept.push(item);
-    } else if (item.kind === 'ip' && item.rootDomain) {
+    } else if ((item.kind === 'ip' || item.kind === 'dns_record') && item.rootDomain) {
       const parentCheck = checkTargetInScope(item.rootDomain, scope);
-      const matchedIpOut = scope.outOfScope.find((r) => matchesScopeRule(item.value, r));
-      if (parentCheck.allowed && !matchedIpOut) {
+      const matchedOut = scope.outOfScope.find((r) => matchesScopeRule(item.value, r));
+      if (parentCheck.allowed && !matchedOut) {
         kept.push(item);
       } else {
         dropped.push({
           item,
-          reason: matchedIpOut ? `IP ${item.value} excluded by "${matchedIpOut}"` : check.reason,
-          matchedRule: matchedIpOut ?? check.matchedRule,
+          reason: matchedOut ? `${item.kind === 'ip' ? 'IP' : 'DNS target'} ${item.value} excluded by "${matchedOut}"` : check.reason,
+          matchedRule: matchedOut ?? check.matchedRule,
         });
       }
     } else {

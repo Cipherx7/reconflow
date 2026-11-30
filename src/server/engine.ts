@@ -6,9 +6,9 @@ import { getNodePlugin } from '../shared/nodes';
 import { parseTargetList } from '../shared/nodes/inputNodes';
 import { formatItemsExport } from '../shared/nodes/outputNodes';
 import { applyFilterConfig, applyMergeAndDedupe, applySortAndLimit } from '../shared/nodes/transformNodes';
-import { redactSecrets, renderCommandPreview } from '../shared/safeCommand';
+import { NoActionableTargetsError, redactSecrets, renderCommandPreview } from '../shared/safeCommand';
 import { ScopeEngine } from '../shared/scope';
-import { getNextCronDate } from '../shared/cron';
+import { getEffectiveNextCronDate } from '../shared/cron';
 import {
   computeDiffCounts,
   computeItemCounts,
@@ -214,7 +214,10 @@ export function buildWorkflowSummary(workspaceId: string, wf: WorkflowGraph): Wo
   }
 
   const schedule = normalized.settings?.schedule ?? 'manual';
-  const nextDate = schedule !== 'manual' ? getNextCronDate(schedule, new Date()) : null;
+  const nextDate =
+    schedule !== 'manual'
+      ? getEffectiveNextCronDate(schedule, new Date(), normalized.settings?.skipNextScheduledAt)
+      : null;
   const displayStatus = deriveWorkflowStatus(normalized, latest);
 
   let latestRunSummary: WorkflowSummary['latestRun'] = null;
@@ -346,9 +349,20 @@ export function subscribeWorkspace(
   return () => workspaceBus.off(channel, listener);
 }
 
+export function emitWorkspaceSnapshot(workspaceId: string): void {
+  workspaceBus.emit(`ws:${workspaceId}`, {
+    type: 'workspace_snapshot',
+    workspaceId,
+    payload: buildWorkspaceSnapshot(workspaceId),
+  } satisfies WorkspaceStreamEvent);
+}
+
 export function emitWorkspaceWorkflowUpdate(workspaceId: string, workflowId: string): void {
   const wf = db.getWorkflow(workspaceId, workflowId);
-  if (!wf) return;
+  if (!wf) {
+    emitWorkspaceSnapshot(workspaceId);
+    return;
+  }
   const summary = buildWorkflowSummary(workspaceId, wf);
   workspaceBus.emit(`ws:${workspaceId}`, {
     type: 'workflow_update',
@@ -425,31 +439,77 @@ export function resumeRun(runId: string): boolean {
   return true;
 }
 
-export function stopRun(runId: string): boolean {
+export function stopRun(runId: string, options?: { force?: boolean; workspaceId?: string }): boolean {
+  const force = Boolean(options?.force);
   const ctrl = activeRuns.get(runId);
-  if (!ctrl) return false;
+
+  if (!ctrl) {
+    // Handle orphaned/persisted active runs (e.g. after server restart)
+    if (!options?.workspaceId) return false;
+    const persisted = db.getRun(options.workspaceId, runId);
+    if (!persisted) return false;
+    if (persisted.status !== 'running' && persisted.status !== 'queued' && persisted.status !== 'paused') {
+      return false;
+    }
+    const nowIso = new Date().toISOString();
+    persisted.status = 'stopped';
+    persisted.finishedAt = nowIso;
+    persisted.durationMs = Date.now() - new Date(persisted.startedAt).getTime();
+    for (const nr of Object.values(persisted.nodeResults)) {
+      if (nr.status === 'running' || nr.status === 'queued' || nr.status === 'installing' || nr.status === 'reconnecting') {
+        nr.status = 'stopped';
+        nr.finishedAt = nowIso;
+        if (force && !nr.error) {
+          nr.error = 'Force-stopped by operator';
+        }
+      }
+    }
+    db.saveRun(persisted);
+    liveRunCache.delete(runId);
+    emitEvent(runId, 'run_status', { status: 'stopped' });
+    recordWorkspaceActivity({
+      workspaceId: persisted.workspaceId,
+      workflowId: persisted.workflowId,
+      workflowName: persisted.workflowName,
+      runId: persisted.id,
+      type: 'run_stopped',
+      message: `${force ? 'Force-stopped' : 'Stopped'} run ${persisted.id} on ${persisted.workflowName}`,
+    });
+    emitWorkspaceWorkflowUpdate(persisted.workspaceId, persisted.workflowId);
+    return true;
+  }
+
   ctrl.paused = false;
   while (ctrl.resumeResolvers.length > 0) {
     ctrl.resumeResolvers.shift()?.();
   }
   ctrl.abortController.abort();
 
-  // Terminate any detached remote process groups cleanly (SIGTERM -> SIGKILL)
+  // Terminate any detached remote process groups (SIGKILL immediately on force, SIGTERM -> SIGKILL otherwise)
   for (const { serverId, handle } of ctrl.detachedHandles.values()) {
     const server = db.getServer(ctrl.workspaceId, serverId);
     const secrets =
       ctrl.ephemeralServerSecrets?.[serverId] ??
       (server ? db.getServerDecryptedSecrets(ctrl.workspaceId, serverId) : null);
     if (server && secrets) {
-      void ctrl.transport.stopRemoteProcessGroup(server, secrets, handle.remotePid).catch(() => undefined);
+      void ctrl.transport.stopRemoteProcessGroup(server, secrets, handle.remotePid, { force }).catch(() => undefined);
     }
   }
 
   const run = liveRunCache.get(runId);
   if (run) {
+    const nowIso = new Date().toISOString();
     run.status = 'stopped';
-    run.finishedAt = new Date().toISOString();
+    run.finishedAt = nowIso;
     run.durationMs = Date.now() - new Date(run.startedAt).getTime();
+    if (force) {
+      for (const nr of Object.values(run.nodeResults)) {
+        if (nr.status === 'running' || nr.status === 'queued' || nr.status === 'installing' || nr.status === 'reconnecting') {
+          nr.status = 'stopped';
+          nr.finishedAt = nowIso;
+        }
+      }
+    }
     db.saveRun(run);
     emitEvent(runId, 'run_status', { status: 'stopped' });
     recordWorkspaceActivity({
@@ -458,11 +518,32 @@ export function stopRun(runId: string): boolean {
       workflowName: run.workflowName,
       runId: run.id,
       type: 'run_stopped',
-      message: `Stopped run ${run.id} on ${run.workflowName}`,
+      message: `${force ? 'Force-stopped' : 'Stopped'} run ${run.id} on ${run.workflowName}`,
     });
     emitWorkspaceWorkflowUpdate(run.workspaceId, run.workflowId);
   }
   return true;
+}
+
+export function stopActiveRunsForWorkflow(workspaceId: string, workflowId: string, force = true): number {
+  let stopped = 0;
+  for (const [runId, run] of liveRunCache.entries()) {
+    if (
+      run.workspaceId === workspaceId &&
+      run.workflowId === workflowId &&
+      (run.status === 'running' || run.status === 'queued' || run.status === 'paused')
+    ) {
+      if (stopRun(runId, { force, workspaceId })) stopped++;
+    }
+  }
+  const latest = db.getLatestRunForWorkflow(workspaceId, workflowId);
+  if (
+    latest &&
+    (latest.status === 'running' || latest.status === 'queued' || latest.status === 'paused')
+  ) {
+    if (stopRun(latest.id, { force, workspaceId })) stopped++;
+  }
+  return stopped;
 }
 
 async function waitIfPaused(ctrl: ActiveRunControl): Promise<void> {
@@ -981,101 +1062,143 @@ export async function startWorkflowRun(options: StartRunOptions): Promise<RunRec
                   pushLog(nodeId, 'sys', `No in-scope inputs arrived for ${plugin.label}; skipping remote execution.`);
                   produced = [];
                 } else {
-                  const maxConc = Math.min(
-                    server.maxConcurrency || wsSettings.rateLimits.perServerConcurrency,
-                    graph.settings?.concurrencyPerServer ?? wsSettings.rateLimits.perServerConcurrency,
-                  );
-
-                  nr.status = 'queued';
-                  const release = await globalServerPool.acquire(
-                    server.id,
-                    maxConc,
-                    (pos) => {
-                      nr.queuePosition = pos > 0 ? pos : null;
-                      if (pos > 0) {
-                        nr.progressNote = `queued (#${pos} on ${server.name})`;
-                      }
-                      emitNode(nodeId, true);
-                      emitWorkspaceServersHealth(workspaceId);
-                    },
-                    ctrl.abortController.signal,
-                  );
-                  emitWorkspaceServersHealth(workspaceId);
-
+                  let safeCmd: ReturnType<NonNullable<typeof plugin.buildCommand>> | null = null;
                   try {
-                    pushLog(nodeId, 'sys', `Connecting to ${server.name} (${server.host}:${server.port}) via ${transport.mode.toUpperCase()}...`);
-
-                    // Runtime tool auto-install check
-                    nr.status = 'installing';
-                    nr.progressNote = `checking ${plugin.tool.binary}`;
-                    emitNode(nodeId, true);
-                    const wasInstalled = Boolean(server.tools[plugin.tool.binary]?.installed);
-                    const toolInfo = await ensureToolInstalled({
-                      workspaceId,
-                      server,
-                      secrets,
-                      tool: plugin.tool,
-                      transport,
-                      onLog: (lvl, msg) => pushLog(nodeId, lvl, msg),
-                      signal: ctrl.abortController.signal,
-                    });
-                    if (!wasInstalled && toolInfo.installed) {
-                      recordWorkspaceActivity({
-                        workspaceId,
-                        workflowId: graph.id,
-                        workflowName: graph.name,
-                        runId,
-                        type: 'tool_installed',
-                        message: `${plugin.tool.binary} installed ${toolInfo.version ?? ''} on ${server.name}`.trim(),
-                      });
-                    }
-                    pushLog(nodeId, 'sys', `${plugin.tool.binary} ${toolInfo.version ?? 'ready'} confirmed on ${server.name}.`);
-
-                    nr.status = 'running';
-                    nr.progress = null; // null until the tool reports an explicit signal
-                    nr.progressNote = null;
-                    emitNode(nodeId, true);
-
-                    const safeCmd = plugin.buildCommand(cfg, scopedIn.kept, {
+                    safeCmd = plugin.buildCommand(cfg, scopedIn.kept, {
                       runDir: `~/reconflow/runs/${runId}`,
                       providerConfigPath: server.hasProviderConfig ? '~/reconflow/configs/providers.yaml' : undefined,
                     });
-                    const nodeTimeoutSec = Math.min(safeCmd.timeoutSec, Math.max(60, (graph.settings?.nodeTimeoutMin ?? 30) * 60));
-                    safeCmd.timeoutSec = nodeTimeoutSec;
+                  } catch (buildErr) {
+                    if (buildErr instanceof NoActionableTargetsError) {
+                      pushLog(
+                        nodeId,
+                        'sys',
+                        `${buildErr.message} Skipping remote execution so no out-of-scope host is scanned.`,
+                      );
+                      produced = [];
+                    } else {
+                      throw buildErr;
+                    }
+                  }
 
-                    const cmdPreview = renderCommandPreview(safeCmd);
-                    nr.commandPreview = cmdPreview;
-                    emitNode(nodeId);
-                    pushLog(nodeId, 'cmd', `$ ${cmdPreview}`);
-
-                    db.appendAuditLog({
-                      workspaceId,
-                      userId,
-                      userEmail,
-                      runId,
-                      nodeId,
-                      serverId: server.id,
-                      serverName: server.name,
-                      action: `node.exec.${plugin.type}`,
-                      commandRedacted: cmdPreview,
-                    });
-
-                    // Stream stdout lines into parser concurrently, counting malformed lines without throwing
-                    const stream = new LineStream();
-                    const parsedItems: ReconItem[] = [];
-                    let malformedLines = 0;
-                    const parseTask = (async () => {
-                      for await (const item of plugin.parseOutput!(stream, node.data.label, {
-                        onMalformedLine: () => {
-                          malformedLines += 1;
-                          nr.malformedLines = malformedLines;
-                        },
-                      })) {
-                        parsedItems.push(item);
-                        nr.items = parsedItems;
-                        nr.itemCount = parsedItems.length;
+                  // Hard defense-in-depth scope check on command stdin targets before opening SSH
+                  if (safeCmd && safeCmd.stdinLines && safeCmd.stdinLines.length > 0) {
+                    const allowedStdin: string[] = [];
+                    for (const line of safeCmd.stdinLines) {
+                      const check = scopeEngine.check(line);
+                      if (check.allowed) {
+                        allowedStdin.push(line);
+                      } else {
+                        nr.droppedOutOfScope += 1;
+                        run.totalDroppedOutOfScope += 1;
+                        pushLog(nodeId, 'scope', `Blocked out-of-scope target "${line}" before ${plugin.label}: ${check.reason}`);
                       }
-                    })();
+                    }
+                    if (allowedStdin.length === 0) {
+                      pushLog(nodeId, 'sys', `All candidate targets for ${plugin.label} were out of scope; skipping remote execution.`);
+                      safeCmd = null;
+                      produced = [];
+                    } else {
+                      safeCmd = { ...safeCmd, stdinLines: allowedStdin };
+                    }
+                  }
+
+                  if (safeCmd) {
+                    const maxConc = Math.min(
+                      server.maxConcurrency || wsSettings.rateLimits.perServerConcurrency,
+                      graph.settings?.concurrencyPerServer ?? wsSettings.rateLimits.perServerConcurrency,
+                    );
+
+                    nr.status = 'queued';
+                    const release = await globalServerPool.acquire(
+                      server.id,
+                      maxConc,
+                      (pos) => {
+                        nr.queuePosition = pos > 0 ? pos : null;
+                        if (pos > 0) {
+                          nr.progressNote = `queued (#${pos} on ${server.name})`;
+                        }
+                        emitNode(nodeId, true);
+                        emitWorkspaceServersHealth(workspaceId);
+                      },
+                      ctrl.abortController.signal,
+                    );
+                    emitWorkspaceServersHealth(workspaceId);
+
+                    try {
+                      pushLog(nodeId, 'sys', `Connecting to ${server.name} (${server.host}:${server.port}) via ${transport.mode.toUpperCase()}...`);
+
+                      // Runtime tool auto-install check
+                      nr.status = 'installing';
+                      nr.progressNote = `checking ${plugin.tool.binary}`;
+                      emitNode(nodeId, true);
+                      const wasInstalled = Boolean(server.tools[plugin.tool.binary]?.installed);
+                      const toolInfo = await ensureToolInstalled({
+                        workspaceId,
+                        server,
+                        secrets,
+                        tool: plugin.tool,
+                        transport,
+                        onLog: (lvl, msg) => pushLog(nodeId, lvl, msg),
+                        signal: ctrl.abortController.signal,
+                      });
+                      if (!wasInstalled && toolInfo.installed) {
+                        recordWorkspaceActivity({
+                          workspaceId,
+                          workflowId: graph.id,
+                          workflowName: graph.name,
+                          runId,
+                          type: 'tool_installed',
+                          message: `${plugin.tool.binary} installed ${toolInfo.version ?? ''} on ${server.name}`.trim(),
+                        });
+                      }
+                      pushLog(nodeId, 'sys', `${plugin.tool.binary} ${toolInfo.version ?? 'ready'} confirmed on ${server.name}.`);
+
+                      nr.status = 'running';
+                      nr.progress = null; // null until the tool reports an explicit signal
+                      nr.progressNote = null;
+                      emitNode(nodeId, true);
+
+                      const nodeTimeoutSec = Math.min(safeCmd.timeoutSec, Math.max(60, (graph.settings?.nodeTimeoutMin ?? 30) * 60));
+                      safeCmd.timeoutSec = nodeTimeoutSec;
+
+                      const cmdPreview = renderCommandPreview(safeCmd);
+                      nr.commandPreview = cmdPreview;
+                      emitNode(nodeId);
+                      pushLog(nodeId, 'cmd', `$ ${cmdPreview}`);
+
+                      db.appendAuditLog({
+                        workspaceId,
+                        userId,
+                        userEmail,
+                        runId,
+                        nodeId,
+                        serverId: server.id,
+                        serverName: server.name,
+                        action: `node.exec.${plugin.type}`,
+                        commandRedacted: cmdPreview,
+                      });
+
+                      // Stream stdout lines into parser concurrently, counting malformed lines without throwing
+                      const stream = new LineStream();
+                      const parsedItems: ReconItem[] = [];
+                      let malformedLines = 0;
+                      const malformedReasons: string[] = [];
+                      const parseTask = (async () => {
+                        for await (const item of plugin.parseOutput!(stream, node.data.label, {
+                          onMalformedLine: (_rawLine, reason) => {
+                            malformedLines += 1;
+                            nr.malformedLines = malformedLines;
+                            if (reason && malformedReasons.length < 2 && !malformedReasons.includes(reason)) {
+                              malformedReasons.push(reason);
+                            }
+                          },
+                        })) {
+                          parsedItems.push(item);
+                          nr.items = parsedItems;
+                          nr.itemCount = parsedItems.length;
+                        }
+                      })();
 
                     const handleRef: { current: DetachedLaunchInfo | null } = { current: null };
                     let deliveredLines = 0;
@@ -1216,10 +1339,11 @@ export async function startWorkflowRun(options: StartRunOptions): Promise<RunRec
                     }
 
                     if (malformedLines > 0) {
+                      const reasonSuffix = malformedReasons.length > 0 ? `: ${malformedReasons.join('; ')}` : '';
                       pushLog(
                         nodeId,
                         'stderr',
-                        `Warning: skipped ${malformedLines} malformed output line(s) from ${plugin.label} (strict JSON envelope validation).`,
+                        `Warning: skipped ${malformedLines} malformed output line(s) from ${plugin.label} (strict JSON envelope validation${reasonSuffix}).`,
                       );
                     }
 
@@ -1228,9 +1352,10 @@ export async function startWorkflowRun(options: StartRunOptions): Promise<RunRec
                       'ok',
                       `${plugin.label} completed in ${(execRes.durationMs / 1000).toFixed(2)}s — ${produced.length} in-scope item(s)${malformedLines > 0 ? ` (${malformedLines} malformed line(s) skipped)` : ''}${execRes.truncated ? ' (output capped)' : ''}.`,
                     );
-                  } finally {
-                    release();
-                    emitWorkspaceServersHealth(workspaceId);
+                    } finally {
+                      release();
+                      emitWorkspaceServersHealth(workspaceId);
+                    }
                   }
                 }
               }

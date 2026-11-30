@@ -1,0 +1,31 @@
+# Integration test target: fresh Ubuntu container with OpenSSH server and three test accounts:
+# - ubuntu (password sudo: "ubuntu-sudo-pass")
+# - nopass (passwordless sudo)
+# - nosudo (no sudo privileges, tests User-only mode)
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y \
+    openssh-server \
+    sudo \
+    ca-certificates \
+    curl \
+    git \
+    unzip \
+    jq \
+    python3 \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /var/run/sshd
+
+RUN useradd -m -s /bin/bash ubuntu && echo 'ubuntu:ubuntu-sudo-pass' | chpasswd && usermod -aG sudo ubuntu \
+    && useradd -m -s /bin/bash nopass && echo 'nopass:nopass-ssh-pass' | chpasswd && usermod -aG sudo nopass \
+    && echo 'nopass ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/nopass && chmod 440 /etc/sudoers.d/nopass \
+    && useradd -m -s /bin/bash nosudo && echo 'nosudo:nosudo-ssh-pass' | chpasswd
+
+RUN sed -i 's/#PasswordAuthentication yes/PasswordAuthentication yes/' /etc/ssh/sshd_config \
+    && sed -i 's/PasswordAuthentication no/PasswordAuthentication yes/' /etc/ssh/sshd_config \
+    && sed -i 's/#PermitRootLogin prohibit-password/PermitRootLogin no/' /etc/ssh/sshd_config
+
+EXPOSE 22
+CMD ["/usr/sbin/sshd", "-D", "-e"]

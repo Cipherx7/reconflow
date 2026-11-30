@@ -1,12 +1,14 @@
 import { NucleiConfigSchema } from '../schemas';
 import { NucleiEnvelopeSchema } from '../envelope';
 import {
+  NoActionableTargetsError,
   SAFE_DEFAULT_NUCLEI_EXCLUDE_TAGS,
   buildSafeCommand,
   validateNucleiTags,
   validateSafePath,
   validateSafeTokenList,
 } from '../safeCommand';
+import { extractProbeableHost } from '../dnsClassification';
 import { extractRootDomain } from '../scope';
 import type { FindingSeverity, ReconItem, ReconNodePlugin } from '../types';
 import type { z } from 'zod';
@@ -20,8 +22,13 @@ function extractTargetsForNuclei(input: ReconItem[]): string[] {
   for (const item of input) {
     if (item.kind === 'url') {
       targets.add(item.value);
-    } else if (item.kind === 'host' || item.kind === 'subdomain' || item.kind === 'domain') {
+    } else if (item.kind === 'host' || item.kind === 'subdomain' || item.kind === 'domain' || item.kind === 'ip') {
       targets.add(item.value.startsWith('http') ? item.value : `https://${item.value}`);
+    } else if (item.kind === 'dns_record') {
+      const host = extractProbeableHost(item);
+      if (host) {
+        targets.add(`https://${host}`);
+      }
     }
   }
   return Array.from(targets);
@@ -41,6 +48,8 @@ export const nucleiNode: ReconNodePlugin<NucleiCfg> = {
     binary: 'nuclei',
     versionArgs: ['-version'],
     versionRegex: 'v?([0-9]+\\.[0-9]+\\.[0-9]+)',
+    githubRepo: 'projectdiscovery/nuclei',
+    preferredAbsPath: '$HOME/go/bin/nuclei',
     recipes: [
       {
         id: 'go',
@@ -49,24 +58,14 @@ export const nucleiNode: ReconNodePlugin<NucleiCfg> = {
         command: buildSafeCommand({
           binary: 'go',
           args: ['install', '-v', 'github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest'],
-          timeoutSec: 360,
-        }),
-      },
-      {
-        id: 'binary',
-        method: 'binary',
-        label: 'GitHub release binary',
-        command: buildSafeCommand({
-          binary: 'reconflow-fetch-release',
-          args: ['projectdiscovery/nuclei', 'nuclei'],
-          timeoutSec: 180,
+          timeoutSec: 480,
         }),
       },
     ],
     postInstall: buildSafeCommand({
       binary: 'nuclei',
       args: ['-update-templates', '-silent'],
-      timeoutSec: 240,
+      timeoutSec: 300,
     }),
   },
   configSchema: NucleiConfigSchema,
@@ -102,6 +101,12 @@ export const nucleiNode: ReconNodePlugin<NucleiCfg> = {
     const severities = validateSafeTokenList(cfg.severity, 'severity').filter((s) =>
       VALID_SEVERITIES.has(s as FindingSeverity),
     );
+    if (targets.length === 0) {
+      throw new NoActionableTargetsError(
+        'nuclei',
+        'No probeable in-scope hosts or URLs received for nuclei (connect a Target, subfinder, httpx, gau, or DNS A/CNAME asset upstream).',
+      );
+    }
 
     const args = ['-jsonl', '-silent', '-no-interactsh', '-stats', '-stats-json'];
     if (cfg.templates.trim()) {
@@ -119,15 +124,18 @@ export const nucleiNode: ReconNodePlugin<NucleiCfg> = {
     return buildSafeCommand({
       binary: 'nuclei',
       args,
-      stdinLines: targets.length > 0 ? targets : ['https://example.com'],
+      stdinLines: targets,
       timeoutSec: cfg.timeoutSec,
     });
   },
   async *parseOutput(stdout, sourceNode, options) {
     const seen = new Set<string>();
+    const nucleiCliLogRe = /^\[(?:INF|WRN|ERR|FTL|VER|DBG)\]/i;
     for await (const rawLine of stdout) {
-      const line = rawLine.trim();
+      const line = rawLine.replace(/\u001b\[[0-9;]*m/g, '').trim();
       if (!line) continue;
+      // Ignore standard Nuclei CLI status/warning lines mixed in via 2>&1
+      if (nucleiCliLogRe.test(line)) continue;
       if (!line.startsWith('{')) {
         options?.onMalformedLine?.(line, 'Non-JSON line from nuclei');
         continue;
@@ -140,8 +148,12 @@ export const nucleiNode: ReconNodePlugin<NucleiCfg> = {
         continue;
       }
       // Ignore nuclei -stats-json progress objects cleanly
-      if ('percent' in obj || 'requests' in obj || 'rps' in obj) {
-        if (!obj['template-id'] && !obj.templateID) continue;
+      if (
+        !obj['template-id'] &&
+        !obj.templateID &&
+        ('percent' in obj || 'requests' in obj || 'rps' in obj || 'templates' in obj || 'duration' in obj)
+      ) {
+        continue;
       }
       if (!obj['template-id'] && !obj.templateID) {
         options?.onMalformedLine?.(line, 'Missing template-id in nuclei JSONL');
@@ -154,13 +166,16 @@ export const nucleiNode: ReconNodePlugin<NucleiCfg> = {
         ? (rawSeverity as FindingSeverity)
         : 'info';
       const templateName = String(info.name ?? templateId);
-      const matchedAt = String(obj['matched-at'] ?? obj.matched ?? obj.host ?? '');
+      const matchedAt = String(obj['matched-at'] ?? obj.matched ?? obj.url ?? obj.host ?? obj.ip ?? '').trim();
       if (!matchedAt) {
         options?.onMalformedLine?.(line, 'Missing matched-at in nuclei finding');
         continue;
       }
 
-      const key = `finding:${templateId}:${matchedAt}`;
+      const matcherName = typeof obj['matcher-name'] === 'string' ? obj['matcher-name'].trim() : '';
+      const key = matcherName
+        ? `finding:${templateId}:${matcherName}:${matchedAt}`
+        : `finding:${templateId}:${matchedAt}`;
       if (seen.has(key)) continue;
       seen.add(key);
 

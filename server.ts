@@ -32,6 +32,7 @@ import { db, isMockTransportAllowed, RevisionConflictError, type StoredServerSec
 import {
   buildWorkflowSummary,
   buildWorkspaceSnapshot,
+  emitWorkspaceSnapshot,
   emitWorkspaceWorkflowUpdate,
   pauseRun,
   recordWorkspaceActivity,
@@ -39,18 +40,28 @@ import {
   resumeRun,
   retryFromFailedNode,
   startWorkflowRun,
+  stopActiveRunsForWorkflow,
   stopRun,
   subscribeRun,
   subscribeWorkspace,
 } from './src/server/engine';
+import { getNextCronDate } from './src/shared/cron';
 import { startScheduler } from './src/server/scheduler';
 import {
   checkAllServerTools,
   ensureToolInstalled,
+  generateManualSetupScript,
+  getConnectionReport,
   getOnboardingSession,
+  getPreflightReport,
+  runConnectionProbe,
+  runPreflightCheck,
   runServerOnboarding,
+  skipFailedOnboardingStep,
+  submitOnboardingSudoPassword,
   subscribeOnboarding,
 } from './src/server/onboarding';
+import type { SelectableToolInfo } from './src/shared/onboardingLogic';
 import { createTransport } from './src/server/transport';
 
 const PORT = Number(process.env.PORT || 3000);
@@ -414,7 +425,9 @@ async function bootstrap() {
   });
 
   app.put('/api/workflows/:id', (req: AuthenticatedRequest, res) => {
-    const { expectedRevision, recordVersion, versionLabel, ...graphBody } = (req.body ?? {}) as Record<string, unknown>;
+    const { expectedRevision, recordVersion, versionLabel, clientTabId, ...graphBody } = (req.body ?? {}) as Record<string, unknown>;
+    const headerTabId = typeof req.headers['x-reconflow-tab-id'] === 'string' ? req.headers['x-reconflow-tab-id'] : undefined;
+    const resolvedTabId = typeof clientTabId === 'string' && clientTabId.trim() ? clientTabId.trim() : headerTabId;
     const parsed = WorkflowGraphSchema.safeParse({ ...graphBody, id: req.params.id });
     if (!parsed.success) {
       res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid workflow graph' });
@@ -423,6 +436,7 @@ async function bootstrap() {
     try {
       const saved = db.saveWorkflow(req.user!.workspaceId, parsed.data, {
         expectedRevision: typeof expectedRevision === 'number' ? expectedRevision : undefined,
+        clientTabId: resolvedTabId,
         recordVersion: recordVersion !== false,
         trigger: 'autosave',
         versionLabel: typeof versionLabel === 'string' && versionLabel.trim() ? versionLabel.trim() : 'Autosave',
@@ -474,6 +488,7 @@ async function bootstrap() {
       description: z.string().max(1000).optional(),
       targetLabel: z.string().max(120).optional(),
       settings: WorkflowSettingsSchema,
+      clientTabId: z.string().max(120).optional(),
     });
     const parsed = bodySchema.safeParse(req.body);
     if (!parsed.success) {
@@ -485,6 +500,7 @@ async function bootstrap() {
       res.status(400).json({ error: schedCheck.error ?? 'Invalid cron schedule expression' });
       return;
     }
+    const headerTabId = typeof req.headers['x-reconflow-tab-id'] === 'string' ? req.headers['x-reconflow-tab-id'] : undefined;
     const updated = db.updateWorkflowSettings(
       req.user!.workspaceId,
       String(req.params.id),
@@ -493,6 +509,7 @@ async function bootstrap() {
         name: parsed.data.name,
         description: parsed.data.description,
         targetLabel: parsed.data.targetLabel,
+        clientTabId: parsed.data.clientTabId ?? headerTabId,
       },
     );
     if (!updated) {
@@ -535,17 +552,66 @@ async function bootstrap() {
     res.json({ workflow: wf });
   });
 
+  app.delete('/api/workflows/:id', (req: AuthenticatedRequest, res) => {
+    const workflowId = String(req.params.id);
+    const existing = db.getWorkflow(req.user!.workspaceId, workflowId);
+    if (!existing) {
+      res.status(404).json({ error: 'Workflow not found' });
+      return;
+    }
+    stopActiveRunsForWorkflow(req.user!.workspaceId, workflowId, true);
+    const deleted = db.deleteWorkflow(req.user!.workspaceId, workflowId);
+    if (!deleted) {
+      res.status(404).json({ error: 'Workflow not found' });
+      return;
+    }
+    db.appendAuditLog({
+      workspaceId: req.user!.workspaceId,
+      userId: req.user!.id,
+      userEmail: req.user!.email,
+      runId: null,
+      nodeId: null,
+      serverId: null,
+      serverName: null,
+      action: 'workflow.delete',
+      commandRedacted: `permanently deleted workflow ${existing.name} (${workflowId})`,
+    });
+    emitWorkspaceSnapshot(req.user!.workspaceId);
+    res.json({ ok: true, id: workflowId });
+  });
+
   app.post('/api/workflows/:id/run', async (req: AuthenticatedRequest, res) => {
-    const wf = db.getWorkflow(req.user!.workspaceId, String(req.params.id));
+    let wf = db.getWorkflow(req.user!.workspaceId, String(req.params.id));
     if (!wf) {
       res.status(404).json({ error: 'Workflow not found' });
       return;
     }
+    const skipNextScheduledRun = req.body?.skipNextScheduledRun === true;
     const ephParsed = EphemeralSecretMapSchema.safeParse(req.body?.ephemeralServerSecrets);
     const ephemeralServerSecrets: Record<string, StoredServerSecrets> | undefined = ephParsed.success
       ? ephParsed.data
       : undefined;
     try {
+      let skippedScheduledAt: string | null = null;
+      if (skipNextScheduledRun && wf.settings?.schedule && wf.settings.schedule !== 'manual') {
+        const nextSlot = getNextCronDate(wf.settings.schedule, new Date());
+        if (nextSlot) {
+          skippedScheduledAt = nextSlot.toISOString();
+          wf = db.saveWorkflow(
+            req.user!.workspaceId,
+            {
+              ...wf,
+              settings: {
+                ...wf.settings,
+                skipNextScheduledAt: skippedScheduledAt,
+              },
+            },
+            { recordVersion: false },
+          );
+          emitWorkspaceWorkflowUpdate(req.user!.workspaceId, wf.id);
+        }
+      }
+
       const run = await startWorkflowRun({
         workspaceId: req.user!.workspaceId,
         userId: req.user!.id,
@@ -554,7 +620,11 @@ async function bootstrap() {
         trigger: 'manual',
         ephemeralServerSecrets,
       });
-      res.status(202).json({ run, summary: buildWorkflowSummary(req.user!.workspaceId, wf) });
+      res.status(202).json({
+        run,
+        skippedScheduledAt,
+        summary: buildWorkflowSummary(req.user!.workspaceId, wf),
+      });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to start workflow run' });
     }
@@ -668,7 +738,77 @@ async function bootstrap() {
     res.json({ ok: true });
   });
 
-  // ---- Onboarding & Tool Management ----
+  // ---- Guided Onboarding & Connection Checks (Stages A-H) ----
+  const ToolIdEnum = z.enum(['go', 'subfinder', 'amass', 'gau', 'nuclei', 'dnsrecon', 'httpx', 'theHarvester']);
+
+  app.post('/api/servers/:id/check-connection', async (req: AuthenticatedRequest, res) => {
+    const serverId = String(req.params.id);
+    const server = db.getServer(req.user!.workspaceId, serverId);
+    if (!server) {
+      res.status(404).json({ error: 'Server not found' });
+      return;
+    }
+    const parsed = z
+      .object({
+        acceptNewHostKey: z.boolean().optional().default(false),
+        ephemeralSecrets: EphemeralSecretSchema.optional(),
+      })
+      .safeParse(req.body ?? {});
+    const opts = parsed.success ? parsed.data : { acceptNewHostKey: false, ephemeralSecrets: undefined };
+    const settings = db.getSettings(req.user!.workspaceId);
+    const transport = createTransport(settings.transportMode);
+    try {
+      const report = await runConnectionProbe({
+        workspaceId: req.user!.workspaceId,
+        userId: req.user!.id,
+        userEmail: req.user!.email,
+        serverId,
+        transport,
+        acceptNewHostKey: opts.acceptNewHostKey,
+        ephemeralSecrets: opts.ephemeralSecrets,
+      });
+      const updatedServer = db.getServer(req.user!.workspaceId, serverId);
+      res.json({ report, server: updatedServer });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Connection check failed' });
+    }
+  });
+
+  app.post('/api/servers/:id/preflight', async (req: AuthenticatedRequest, res) => {
+    const serverId = String(req.params.id);
+    const server = db.getServer(req.user!.workspaceId, serverId);
+    if (!server) {
+      res.status(404).json({ error: 'Server not found' });
+      return;
+    }
+    const parsed = z
+      .object({
+        mode: z.enum(['full', 'user_only']).optional().default('full'),
+        selectedTools: z.array(ToolIdEnum).optional(),
+        upgradeTools: z.array(z.string()).optional(),
+        ephemeralSecrets: EphemeralSecretSchema.optional(),
+      })
+      .safeParse(req.body ?? {});
+    const opts = parsed.success ? parsed.data : { mode: 'full' as const };
+    const settings = db.getSettings(req.user!.workspaceId);
+    const transport = createTransport(settings.transportMode);
+    try {
+      const report = await runPreflightCheck({
+        workspaceId: req.user!.workspaceId,
+        serverId,
+        transport,
+        mode: opts.mode,
+        selectedTools: (opts.selectedTools ?? ['go', 'subfinder', 'amass', 'gau', 'nuclei', 'dnsrecon', 'httpx', 'theHarvester']) as SelectableToolInfo['id'][],
+        upgradeTools: opts.upgradeTools,
+        ephemeralSecrets: opts.ephemeralSecrets,
+      });
+      const updatedServer = db.getServer(req.user!.workspaceId, serverId);
+      res.json({ report, server: updatedServer });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Preflight check failed' });
+    }
+  });
+
   app.post('/api/servers/:id/onboard', (req: AuthenticatedRequest, res) => {
     const serverId = String(req.params.id);
     const server = db.getServer(req.user!.workspaceId, serverId);
@@ -678,11 +818,17 @@ async function bootstrap() {
     }
     const bodySchema = z.object({
       acceptNewHostKey: z.boolean().optional().default(true),
-      fromStepIndex: z.number().int().min(0).max(7).optional().default(0),
+      mode: z.enum(['full', 'user_only']).optional(),
+      selectedTools: z.array(ToolIdEnum).optional(),
+      upgradeTools: z.array(z.string()).optional(),
+      sudoPassword: z.string().max(4096).optional(),
+      fromStepIndex: z.number().int().min(0).max(20).optional().default(0),
       ephemeralSecrets: EphemeralSecretSchema.optional(),
     });
     const parsed = bodySchema.safeParse(req.body ?? {});
-    const opts = parsed.success ? parsed.data : { acceptNewHostKey: true, fromStepIndex: 0, ephemeralSecrets: undefined };
+    const opts = parsed.success
+      ? parsed.data
+      : { acceptNewHostKey: true, fromStepIndex: 0 };
     const settings = db.getSettings(req.user!.workspaceId);
     const transport = createTransport(settings.transportMode);
 
@@ -693,16 +839,94 @@ async function bootstrap() {
       serverId,
       transport,
       acceptNewHostKey: opts.acceptNewHostKey,
+      mode: opts.mode,
+      selectedTools: opts.selectedTools as SelectableToolInfo['id'][] | undefined,
+      upgradeTools: opts.upgradeTools,
+      sudoPassword: opts.sudoPassword,
       fromStepIndex: opts.fromStepIndex,
       ephemeralSecrets: opts.ephemeralSecrets,
+    }).catch((err) => {
+      console.error('[ReconFlow] onboarding error:', err instanceof Error ? err.message : 'unknown error');
     });
 
     res.status(202).json({ ok: true, serverId });
   });
 
+  app.post('/api/servers/:id/onboard/sudo', async (req: AuthenticatedRequest, res) => {
+    const serverId = String(req.params.id);
+    const server = db.getServer(req.user!.workspaceId, serverId);
+    if (!server) {
+      res.status(404).json({ error: 'Server not found' });
+      return;
+    }
+    const parsed = z
+      .object({
+        sudoPassword: z.string().min(1).max(4096),
+      })
+      .safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Sudo password is required' });
+      return;
+    }
+    try {
+      const result = await submitOnboardingSudoPassword({
+        workspaceId: req.user!.workspaceId,
+        serverId,
+        sudoPassword: parsed.data.sudoPassword,
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Sudo verification failed' });
+    }
+  });
+
+  app.post('/api/servers/:id/onboard/skip', async (req: AuthenticatedRequest, res) => {
+    const serverId = String(req.params.id);
+    const server = db.getServer(req.user!.workspaceId, serverId);
+    if (!server) {
+      res.status(404).json({ error: 'Server not found' });
+      return;
+    }
+    const parsed = z.object({ stepId: z.string().min(1) }).safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'stepId is required' });
+      return;
+    }
+    try {
+      const session = await skipFailedOnboardingStep({
+        workspaceId: req.user!.workspaceId,
+        serverId,
+        stepId: parsed.data.stepId,
+      });
+      res.json({ session });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Could not skip step' });
+    }
+  });
+
+  app.get('/api/servers/:id/onboard/manual-script', (req: AuthenticatedRequest, res) => {
+    const serverId = String(req.params.id);
+    const server = db.getServer(req.user!.workspaceId, serverId);
+    if (!server) {
+      res.status(404).json({ error: 'Server not found' });
+      return;
+    }
+    const mode = req.query.mode === 'user_only' ? 'user_only' : req.query.mode === 'full' ? 'full' : undefined;
+    const script = generateManualSetupScript({
+      workspaceId: req.user!.workspaceId,
+      serverId,
+      mode,
+    });
+    res.json({ script });
+  });
+
   app.get('/api/servers/:id/onboard/status', (req: AuthenticatedRequest, res) => {
-    const session = getOnboardingSession(String(req.params.id));
-    res.json({ session });
+    const serverId = String(req.params.id);
+    res.json({
+      session: getOnboardingSession(serverId),
+      connectionReport: getConnectionReport(serverId),
+      preflightReport: getPreflightReport(serverId),
+    });
   });
 
   app.get('/api/servers/:id/onboard/stream', (req: AuthenticatedRequest, res) => {
@@ -854,7 +1078,11 @@ async function bootstrap() {
       return;
     }
     try {
-      db.saveWorkflow(req.user!.workspaceId, parsed.data.graph, { recordVersion: false });
+      // Decouple execution from editor revision counter (n8n Save vs Execute model):
+      // only create the workflow record if it doesn't exist yet; never silently bump revision behind the editor.
+      if (!db.getWorkflow(req.user!.workspaceId, parsed.data.graph.id)) {
+        db.saveWorkflow(req.user!.workspaceId, parsed.data.graph, { recordVersion: false });
+      }
       const run = await startWorkflowRun({
         workspaceId: req.user!.workspaceId,
         userId: req.user!.id,
@@ -896,8 +1124,15 @@ async function bootstrap() {
     res.json({ ok: resumeRun(String(req.params.id)) });
   });
 
-  app.post('/api/runs/:id/stop', (req, res) => {
-    res.json({ ok: stopRun(String(req.params.id)) });
+  app.post('/api/runs/:id/stop', (req: AuthenticatedRequest, res) => {
+    const runId = String(req.params.id);
+    const run = db.getRun(req.user!.workspaceId, runId);
+    if (!run) {
+      res.status(404).json({ error: 'Run not found' });
+      return;
+    }
+    const force = req.body?.force === true;
+    res.json({ ok: stopRun(runId, { force, workspaceId: req.user!.workspaceId }), force });
   });
 
   app.get('/api/runs/:id/stream', (req: AuthenticatedRequest, res) => {

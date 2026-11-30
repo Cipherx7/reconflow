@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronDown, ChevronUp, Copy, Download, Search, ShieldAlert } from 'lucide-react';
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
+import { ChevronDown, ChevronRight, ChevronUp, Copy, Download, Search, ShieldAlert } from 'lucide-react';
 import { formatItemsExport } from '../shared/nodes/outputNodes';
+import { groupTableItems } from '../shared/tableGrouping';
 import type { FindingSeverity, LogEntry, ReconItem } from '../shared/types';
 import { useReconStore } from '../store/useReconStore';
 import { AssetGraph } from './AssetGraph';
@@ -25,6 +26,11 @@ export function RunConsole() {
   const [sortKey, setSortKey] = useState<'value' | 'kind' | 'sources'>('value');
   const [sortAsc, setSortAsc] = useState(true);
   const [selectedFindingKey, setSelectedFindingKey] = useState<string | null>(null);
+  const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
+
+  const toggleGroup = (groupKey: string) => {
+    setExpandedGroups((prev) => ({ ...prev, [groupKey]: !prev[groupKey] }));
+  };
 
   const logEndRef = useRef<HTMLDivElement>(null);
 
@@ -66,7 +72,9 @@ export function RunConsole() {
         item.value.toLowerCase().includes(q) ||
         item.kind.toLowerCase().includes(q) ||
         item.sources.some((s) => s.toLowerCase().includes(q)) ||
-        (item.metadata?.title ?? '').toLowerCase().includes(q)
+        (item.metadata?.title ?? '').toLowerCase().includes(q) ||
+        (item.metadata?.recordType ?? '').toLowerCase().includes(q) ||
+        (item.metadata?.recordValue ?? '').toLowerCase().includes(q)
       );
     });
     list.sort((a, b) => {
@@ -77,6 +85,8 @@ export function RunConsole() {
     });
     return list;
   }, [mergedItems, tableQuery, tableKind, sortKey, sortAsc]);
+
+  const groupedTableRows = useMemo(() => groupTableItems(filteredTableItems), [filteredTableItems]);
 
   const findings = useMemo(
     () => mergedItems.filter((i) => i.kind === 'finding'),
@@ -93,10 +103,21 @@ export function RunConsole() {
     for (const item of mergedItems) {
       const root = item.rootDomain || 'other';
       const g = groups.get(root) ?? { subdomains: [], ips: [], urls: [], findings: [] };
-      if (item.kind === 'subdomain' || item.kind === 'host' || item.kind === 'domain') g.subdomains.push(item);
-      else if (item.kind === 'ip' || item.kind === 'dns_record') g.ips.push(item);
-      else if (item.kind === 'url') g.urls.push(item);
-      else if (item.kind === 'finding') g.findings.push(item);
+      if (item.kind === 'subdomain' || item.kind === 'host' || item.kind === 'domain') {
+        g.subdomains.push(item);
+      } else if (item.kind === 'dns_record') {
+        g.ips.push(item);
+        const assetClass = item.metadata?.assetClass ?? item.meta?.assetClass;
+        if (assetClass === 'target_asset' && !g.subdomains.some((s) => s.value === item.value)) {
+          g.subdomains.push(item);
+        }
+      } else if (item.kind === 'ip') {
+        g.ips.push(item);
+      } else if (item.kind === 'url') {
+        g.urls.push(item);
+      } else if (item.kind === 'finding') {
+        g.findings.push(item);
+      }
       groups.set(root, g);
     }
     return Array.from(groups.entries());
@@ -179,7 +200,10 @@ export function RunConsole() {
     <section
       aria-label="Run console and results"
       className="relative z-20 shrink-0 overflow-hidden border-t border-[var(--rf-line)] bg-[var(--rf-panel)] flex flex-col"
-      style={{ height: consoleOpen ? `${consoleHeight}px` : '38px' }}
+      style={{
+        height: consoleOpen ? `${consoleHeight}px` : '38px',
+        maxHeight: consoleOpen ? 'calc(100vh - 230px)' : undefined,
+      }}
     >
       {/* Resize handle */}
       {consoleOpen && (
@@ -391,32 +415,133 @@ export function RunConsole() {
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[var(--rf-line)] font-mono">
-                      {filteredTableItems.slice(0, 250).map((item) => (
-                        <tr key={item.key} className="hover:bg-[var(--rf-panel)]/70">
-                          <td className="py-1.5 px-3 text-[var(--rf-mut)] whitespace-nowrap">{item.kind}</td>
-                          <td className="py-1.5 px-3 text-[var(--rf-fg)] break-all max-w-md">{item.value}</td>
-                          <td className="py-1.5 px-3 text-[var(--rf-mut)] text-[11.5px]">
-                            {item.metadata?.statusCode && <span>HTTP {item.metadata.statusCode}</span>}
-                            {item.metadata?.title && <span> · {item.metadata.title}</span>}
-                            {item.metadata?.tech && item.metadata.tech.length > 0 && (
-                              <span> · {item.metadata.tech.join(', ')}</span>
+                      {groupedTableRows.slice(0, 250).map((row) => {
+                        const item = row.primary;
+                        const isGrouped = row.extraCount > 0;
+                        const isExpanded = Boolean(expandedGroups[row.groupKey]);
+                        const renderDetails = (targetItem: ReconItem) => (
+                          <>
+                            {targetItem.metadata?.statusCode && <span>HTTP {targetItem.metadata.statusCode}</span>}
+                            {targetItem.metadata?.title && <span> · {targetItem.metadata.title}</span>}
+                            {targetItem.metadata?.tech && targetItem.metadata.tech.length > 0 && (
+                              <span> · {targetItem.metadata.tech.join(', ')}</span>
                             )}
-                            {item.metadata?.recordType && (
-                              <span>
-                                {item.metadata.recordType} → {item.metadata.recordValue}
+                            {targetItem.metadata?.recordType && (
+                              <span className="inline-flex items-center gap-1.5 flex-wrap">
+                                <span>
+                                  {targetItem.metadata.recordType} → {targetItem.metadata.recordValue}
+                                </span>
+                                {targetItem.metadata.assetClass && (
+                                  <span
+                                    title={targetItem.metadata.assetReason ?? targetItem.metadata.assetClass}
+                                    className={`px-1 py-0.5 rounded text-[10px] leading-none border ${
+                                      targetItem.metadata.assetClass === 'target_asset'
+                                        ? 'border-[var(--rf-ok)]/40 bg-[var(--rf-ok)]/10 text-[var(--rf-ok)]'
+                                        : targetItem.metadata.assetClass === 'dns_intel'
+                                          ? 'border-[var(--rf-warn)]/40 bg-[var(--rf-warn)]/10 text-[var(--rf-warn)]'
+                                          : 'border-[var(--rf-line)] bg-[var(--rf-panel2)] text-[var(--rf-mut)]'
+                                    }`}
+                                  >
+                                    {targetItem.metadata.assetClass === 'target_asset'
+                                      ? 'asset'
+                                      : targetItem.metadata.assetClass === 'dns_intel'
+                                        ? 'intel'
+                                        : '3rd-party'}
+                                  </span>
+                                )}
                               </span>
                             )}
-                            {item.metadata?.severity && (
-                              <span className={severityColor(item.metadata.severity)}>
-                                {item.metadata.severity.toUpperCase()}
+                            {targetItem.metadata?.severity && (
+                              <span className={severityColor(targetItem.metadata.severity)}>
+                                {targetItem.metadata.severity.toUpperCase()}
                               </span>
                             )}
-                          </td>
-                          <td className="py-1.5 px-3 text-[var(--rf-accent)] text-[11.5px] whitespace-nowrap">
-                            {item.sources.join(' · ')}
-                          </td>
-                        </tr>
-                      ))}
+                          </>
+                        );
+                        const renderSources = (srcs: string[]) => {
+                          if (srcs.length > 2) {
+                            return (
+                              <span className="inline-flex items-center gap-1.5" title={srcs.join(' · ')}>
+                                <span>{srcs[0]}</span>
+                                <span className="px-1.5 py-0.2 rounded border border-[var(--rf-accent)]/40 bg-[var(--rf-accent)]/12 text-[var(--rf-accent)] text-[10.5px] font-semibold tabular-nums">
+                                  +{srcs.length - 1}
+                                </span>
+                              </span>
+                            );
+                          }
+                          return <span>{srcs.join(' · ')}</span>;
+                        };
+                        return (
+                          <Fragment key={row.groupKey}>
+                            <tr
+                              className={`hover:bg-[var(--rf-panel)]/70 ${isGrouped ? 'cursor-pointer' : ''}`}
+                              onClick={isGrouped ? () => toggleGroup(row.groupKey) : undefined}
+                            >
+                              <td className="py-1.5 px-3 text-[var(--rf-mut)] whitespace-nowrap">{item.kind}</td>
+                              <td className="py-1.5 px-3 text-[var(--rf-fg)] break-all max-w-md">
+                                <span className="inline-flex items-center gap-1.5 flex-wrap">
+                                  {isGrouped && (
+                                    <span className="text-[var(--rf-mut)] inline-flex items-center">
+                                      {isExpanded ? (
+                                        <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
+                                      ) : (
+                                        <ChevronRight className="w-3.5 h-3.5" aria-hidden="true" />
+                                      )}
+                                    </span>
+                                  )}
+                                  <span>{item.value}</span>
+                                  {isGrouped && (
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        toggleGroup(row.groupKey);
+                                      }}
+                                      aria-expanded={isExpanded}
+                                      title={`Found ${row.totalCount} times — click to ${isExpanded ? 'collapse' : 'expand'} all ${row.totalCount} entries`}
+                                      className="px-1.5 py-0.5 rounded border border-[var(--rf-accent)]/45 bg-[var(--rf-accent)]/12 hover:bg-[var(--rf-accent)]/20 text-[var(--rf-accent)] text-[10.5px] font-semibold leading-none tabular-nums transition-colors"
+                                    >
+                                      +{row.extraCount}
+                                    </button>
+                                  )}
+                                </span>
+                              </td>
+                              <td className="py-1.5 px-3 text-[var(--rf-mut)] text-[11.5px]">
+                                {renderDetails(item)}
+                                {isGrouped && !isExpanded && (
+                                  <span className="ml-2 text-[10.5px] text-[var(--rf-mut)]/80">
+                                    ({row.totalCount} records)
+                                  </span>
+                                )}
+                              </td>
+                              <td className="py-1.5 px-3 text-[var(--rf-accent)] text-[11.5px] whitespace-nowrap">
+                                {renderSources(row.allSources)}
+                              </td>
+                            </tr>
+                            {isGrouped &&
+                              isExpanded &&
+                              row.items.slice(1).map((subItem) => (
+                                <tr
+                                  key={`${row.groupKey}::sub::${subItem.key}`}
+                                  className="bg-[var(--rf-panel)]/40 hover:bg-[var(--rf-panel)]/70"
+                                >
+                                  <td className="py-1 px-3 pl-7 text-[var(--rf-mut)]/75 text-[11px] whitespace-nowrap">
+                                    ↳ {subItem.kind}
+                                  </td>
+                                  <td className="py-1 px-3 text-[var(--rf-fg)]/80 text-[11.5px] break-all max-w-md">
+                                    {subItem.value}
+                                  </td>
+                                  <td className="py-1 px-3 text-[var(--rf-mut)] text-[11.5px]">
+                                    {renderDetails(subItem)}
+                                  </td>
+                                  <td className="py-1 px-3 text-[var(--rf-accent)]/85 text-[11px] whitespace-nowrap">
+                                    {renderSources(subItem.sources)}
+                                  </td>
+                                </tr>
+                              ))}
+                          </Fragment>
+                        );
+                      })}
                     </tbody>
                   </table>
                 )}

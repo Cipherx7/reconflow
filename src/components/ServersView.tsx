@@ -16,6 +16,7 @@ import {
 import { CORE_TOOL_BINARIES } from '../shared/nodes';
 import type { ServerRecord } from '../shared/types';
 import { useReconStore } from '../store/useReconStore';
+import { ServerOnboardingWizard } from './ServerOnboardingWizard';
 
 function ServerCredsModal({
   editingServer,
@@ -26,8 +27,7 @@ function ServerCredsModal({
 }) {
   const addServer = useReconStore((s) => s.addServer);
   const updateServer = useReconStore((s) => s.updateServer);
-  const startOnboarding = useReconStore((s) => s.startOnboarding);
-  const backendAvailable = useReconStore((s) => s.backendAvailable);
+  const openOnboardingWizard = useReconStore((s) => s.openOnboardingWizard);
   const setToast = useReconStore((s) => s.setToast);
 
   const [name, setName] = useState(editingServer?.name ?? '');
@@ -85,9 +85,8 @@ function ServerCredsModal({
           providerConfigYaml,
         });
         onClose();
-        if (backendAvailable) {
-          void startOnboarding(created.id, 0);
-        }
+        // Automatically launch Stage A connection check wizard after adding server creds
+        openOnboardingWizard(created.id, { autoCheck: true });
       }
     } catch (err) {
       setToast({ kind: 'err', message: err instanceof Error ? err.message : 'Failed to save server credentials' });
@@ -98,7 +97,7 @@ function ServerCredsModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/65 flex items-center justify-center p-4"
+      className="fixed inset-0 z-[60] bg-black/65 flex items-center justify-center p-4"
       onClick={() => {
         if (!submitting) onClose();
       }}
@@ -294,10 +293,13 @@ export function ServersView() {
   const serversHealth = useReconStore((s) => s.serversHealth);
   const workflows = useReconStore((s) => s.workflows);
   const onboardingSessions = useReconStore((s) => s.onboardingSessions);
+  const connectionReports = useReconStore((s) => s.connectionReports);
+  const onboardingWizardServerId = useReconStore((s) => s.onboardingWizardServerId);
+  const openOnboardingWizard = useReconStore((s) => s.openOnboardingWizard);
+  const closeOnboardingWizard = useReconStore((s) => s.closeOnboardingWizard);
   const selectedServerId = useReconStore((s) => s.selectedServerId);
   const setSelectedServerId = useReconStore((s) => s.setSelectedServerId);
   const deleteServer = useReconStore((s) => s.deleteServer);
-  const startOnboarding = useReconStore((s) => s.startOnboarding);
   const checkServerTools = useReconStore((s) => s.checkServerTools);
   const updateServerTool = useReconStore((s) => s.updateServerTool);
   const openWorkflow = useReconStore((s) => s.openWorkflow);
@@ -334,6 +336,11 @@ export function ServersView() {
   }, [workflows, selectedServer]);
 
   const activeOnboarding = selectedServer ? onboardingSessions[selectedServer.id] ?? null : null;
+  const activeConnectionReport = selectedServer ? connectionReports[selectedServer.id] ?? null : null;
+  const wizardServer = useMemo(
+    () => (onboardingWizardServerId ? servers.find((s) => s.id === onboardingWizardServerId) ?? null : null),
+    [onboardingWizardServerId, servers],
+  );
 
   const statusDotClass = (status: string) => {
     if (status === 'online') return 'bg-[var(--rf-ok)]';
@@ -387,10 +394,11 @@ export function ServersView() {
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={() => void startOnboarding(selectedServer.id, 0)}
+            onClick={() => openOnboardingWizard(selectedServer.id, { autoCheck: !activeConnectionReport?.ok })}
+            data-testid="open-setup-wizard-btn"
             className="px-3 py-1.5 rounded-md bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] text-[12.5px] font-medium whitespace-nowrap hover:brightness-105"
           >
-            {selectedServer.onboarded ? 'Re-run onboarding' : 'Run onboarding'}
+            {selectedServer.onboarded ? 'Setup wizard / re-check' : 'Check connection & setup'}
           </button>
           <button
             type="button"
@@ -499,54 +507,35 @@ export function ServersView() {
         </div>
       </div>
 
-      {/* Inline Onboarding Checklist & Live Logs */}
-      {activeOnboarding && (
-        <div className="rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] p-4 space-y-3">
-          <div className="flex items-center justify-between gap-2">
+      {/* Guided Setup Status Summary Card (opens full wizard instead of dumping raw logs) */}
+      {(activeOnboarding || activeConnectionReport) && (
+        <div className="rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] p-4 flex flex-wrap items-center justify-between gap-3">
+          <div className="min-w-0 space-y-1">
             <div className="font-mono text-[11px] uppercase tracking-wider text-[var(--rf-mut)]">
-              Onboarding checklist ({activeOnboarding.status})
+              Guided setup status
             </div>
-            {activeOnboarding.status === 'failed' && (
-              <button
-                type="button"
-                onClick={() => {
-                  const failIdx = activeOnboarding.steps.findIndex((s) => s.status === 'failed');
-                  void startOnboarding(selectedServer.id, failIdx >= 0 ? failIdx : 0);
-                }}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-[var(--rf-accent)] text-[11.5px] text-[var(--rf-accent)]"
-              >
-                <RotateCcw className="w-3 h-3" />
-                Retry from failed step
-              </button>
-            )}
+            <div className="text-[12.5px] text-[var(--rf-fg)]">
+              {activeOnboarding
+                ? activeOnboarding.status === 'done'
+                  ? `Setup complete (${activeOnboarding.mode === 'user_only' ? 'User-only' : 'Full setup'}) — ${activeOnboarding.steps.filter((s) => s.status === 'done').length} steps verified.`
+                  : activeOnboarding.status === 'waiting_sudo'
+                    ? 'Waiting for administrator sudo password verification in Stage C.'
+                    : activeOnboarding.status === 'failed'
+                      ? `Setup paused on failed step: ${activeOnboarding.steps.find((s) => s.status === 'failed')?.title ?? 'unknown'}`
+                      : `Setup running (Stage ${activeOnboarding.activeStage})...`
+                : activeConnectionReport?.ok
+                  ? activeConnectionReport.successSummary
+                  : activeConnectionReport?.failureReason ?? 'Connection check requires attention.'}
+            </div>
           </div>
-          <div className="space-y-1.5">
-            {activeOnboarding.steps.map((step) => (
-              <div key={step.id} className="rounded border border-[var(--rf-line)] bg-[var(--rf-panel)] p-2.5">
-                <div className="flex items-center justify-between text-[12px]">
-                  <span className="font-medium text-[var(--rf-fg)]">{step.title}</span>
-                  <span
-                    className={`font-mono text-[11px] ${
-                      step.status === 'done'
-                        ? 'text-[var(--rf-ok)]'
-                        : step.status === 'failed'
-                          ? 'text-[var(--rf-bad)]'
-                          : step.status === 'running'
-                            ? 'text-[var(--rf-accent)]'
-                            : 'text-[var(--rf-mut)]'
-                    }`}
-                  >
-                    {step.status}
-                  </span>
-                </div>
-                {step.logs.length > 0 && (
-                  <pre className="mt-1.5 max-h-24 overflow-y-auto rounded bg-[var(--rf-code)] text-[var(--rf-code-fg)] p-2 font-mono text-[11px] whitespace-pre-wrap">
-                    {step.logs.join('\n')}
-                  </pre>
-                )}
-              </div>
-            ))}
-          </div>
+          <button
+            type="button"
+            onClick={() => openOnboardingWizard(selectedServer.id, { autoCheck: false })}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-[var(--rf-accent)] text-[12px] font-medium text-[var(--rf-accent)] hover:bg-[var(--rf-accent)]/10 shrink-0"
+          >
+            <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+            Open setup wizard
+          </button>
         </div>
       )}
 
@@ -750,6 +739,17 @@ export function ServersView() {
             </div>
           )}
         </div>
+      )}
+
+      {wizardServer && (
+        <ServerOnboardingWizard
+          server={wizardServer}
+          onClose={closeOnboardingWizard}
+          onEditCreds={(srv) => {
+            setEditingServer(srv);
+            setCredsModalOpen(true);
+          }}
+        />
       )}
 
       {credsModalOpen && (

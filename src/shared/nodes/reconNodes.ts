@@ -13,6 +13,7 @@ import {
   TheHarvesterEnvelopeSchema,
 } from '../envelope';
 import {
+  NoActionableTargetsError,
   buildSafeCommand,
   isValidAsn,
   isValidDomain,
@@ -23,6 +24,7 @@ import {
   validateSafePath,
   validateSafeTokenList,
 } from '../safeCommand';
+import { classifyDnsRecord, extractProbeableHost } from '../dnsClassification';
 import { extractHostFromValue, extractRootDomain } from '../scope';
 import type { ReconItem, ReconNodePlugin } from '../types';
 import type { z } from 'zod';
@@ -36,7 +38,7 @@ type GauCfg = z.infer<typeof GauConfigSchema>;
 function extractUniqueDomains(input: ReconItem[]): string[] {
   const set = new Set<string>();
   for (const item of input) {
-    const host = extractHostFromValue(item.value);
+    const host = extractProbeableHost(item);
     if (host && isValidDomain(host)) {
       set.add(normalizeAndValidateDomain(host));
     }
@@ -58,6 +60,8 @@ export const subfinderNode: ReconNodePlugin<SubfinderCfg> = {
     binary: 'subfinder',
     versionArgs: ['-version'],
     versionRegex: 'v?([0-9]+\\.[0-9]+\\.[0-9]+)',
+    githubRepo: 'projectdiscovery/subfinder',
+    preferredAbsPath: '$HOME/go/bin/subfinder',
     recipes: [
       {
         id: 'go',
@@ -66,17 +70,7 @@ export const subfinderNode: ReconNodePlugin<SubfinderCfg> = {
         command: buildSafeCommand({
           binary: 'go',
           args: ['install', '-v', 'github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest'],
-          timeoutSec: 300,
-        }),
-      },
-      {
-        id: 'binary',
-        method: 'binary',
-        label: 'GitHub release binary',
-        command: buildSafeCommand({
-          binary: 'reconflow-fetch-release',
-          args: ['projectdiscovery/subfinder', 'subfinder'],
-          timeoutSec: 180,
+          timeoutSec: 360,
         }),
       },
     ],
@@ -105,6 +99,9 @@ export const subfinderNode: ReconNodePlugin<SubfinderCfg> = {
   },
   buildCommand(cfg, input, ctx) {
     const domains = extractUniqueDomains(input);
+    if (domains.length === 0) {
+      throw new NoActionableTargetsError('subfinder', 'No valid in-scope domains received for subfinder.');
+    }
     const args = ['-silent', '-json', '-rl', String(cfg.rateLimit), '-timeout', String(Math.min(cfg.timeoutSec, 120))];
     if (domains.length === 1 && domains[0]) {
       args.push('-d', domains[0]);
@@ -211,7 +208,7 @@ export const amassNode: ReconNodePlugin<AmassCfg> = {
   label: 'amass',
   description: 'Subdomain discovery and asset relationship mapping (passive by default, brute off).',
   docs: {
-    man: 'https://github.com/owasp-amass/amass',
+    man: 'https://owasp-amass.github.io/docs',
     isExternal: true,
   },
   requiresServer: true,
@@ -219,25 +216,18 @@ export const amassNode: ReconNodePlugin<AmassCfg> = {
     binary: 'amass',
     versionArgs: ['-version'],
     versionRegex: 'v?([0-9]+\\.[0-9]+\\.[0-9]+)',
+    githubRepo: 'owasp-amass/amass',
+    preferredAbsPath: '$HOME/go/bin/amass',
     recipes: [
       {
         id: 'go',
         method: 'go',
-        label: 'go install',
+        label: 'go install (Amass v5)',
         command: buildSafeCommand({
           binary: 'go',
-          args: ['install', '-v', 'github.com/owasp-amass/amass/v4/...@latest'],
-          timeoutSec: 420,
-        }),
-      },
-      {
-        id: 'apt',
-        method: 'apt',
-        label: 'apt install amass',
-        command: buildSafeCommand({
-          binary: 'apt-get',
-          args: ['install', '-y', 'amass'],
-          timeoutSec: 240,
+          args: ['install', '-v', 'github.com/owasp-amass/amass/v5/cmd/amass@main'],
+          env: { CGO_ENABLED: '0' },
+          timeoutSec: 600,
         }),
       },
     ],
@@ -252,8 +242,8 @@ export const amassNode: ReconNodePlugin<AmassCfg> = {
     timeoutMin: 10,
   },
   fields: [
-    { key: 'mode', label: 'Enumeration mode', type: 'select', options: ['passive', 'active'] },
-    { key: 'brute', label: 'Enable brute-forcing (off by default)', type: 'boolean' },
+    { key: 'mode', label: 'Enumeration mode (v5 passive default)', type: 'select', options: ['passive', 'active'] },
+    { key: 'brute', label: 'Enable brute-forcing (active mode only)', type: 'boolean' },
     { key: 'asn', label: 'ASN filter (optional)', type: 'text', placeholder: 'AS15133' },
     { key: 'cidr', label: 'CIDR range (optional)', type: 'text', placeholder: '93.184.216.0/24' },
     { key: 'emitGraph', label: 'Emit asset relationship edges for Graph view', type: 'boolean' },
@@ -265,14 +255,16 @@ export const amassNode: ReconNodePlugin<AmassCfg> = {
     { id: 'graph', label: 'graph', type: 'graph' },
   ],
   summarizeConfig(cfg) {
-    return `${cfg.mode}${cfg.brute ? ' · brute' : ''} · ${cfg.timeoutMin}m`;
+    return `v5 ${cfg.mode}${cfg.mode === 'active' && cfg.brute ? ' · brute' : ''} · ${cfg.timeoutMin}m`;
   },
-  buildCommand(cfg, input) {
+  buildCommand(cfg, input, ctx) {
     const domains = extractUniqueDomains(input);
+    if (domains.length === 0 && !cfg.asn.trim() && !cfg.cidr.trim()) {
+      throw new NoActionableTargetsError('amass', 'No valid in-scope domains, ASN, or CIDR received for amass.');
+    }
+    // Amass v5 runs passively by default; legacy -passive flag was removed in v5.
     const args = ['enum'];
-    if (cfg.mode === 'passive') {
-      args.push('-passive');
-    } else {
+    if (cfg.mode === 'active') {
       args.push('-active');
       if (cfg.brute) args.push('-brute');
     }
@@ -287,6 +279,9 @@ export const amassNode: ReconNodePlugin<AmassCfg> = {
       if (!isValidIpOrCidr(cfg.cidr)) throw new Error(`Invalid CIDR "${cfg.cidr}"`);
       args.push('-cidr', cfg.cidr.trim());
     }
+    if (ctx?.runDir) {
+      args.push('-dir', validateSafePath(ctx.runDir));
+    }
     args.push('-timeout', String(cfg.timeoutMin), '-nocolor');
     return buildSafeCommand({
       binary: 'amass',
@@ -297,19 +292,27 @@ export const amassNode: ReconNodePlugin<AmassCfg> = {
   async *parseOutput(stdout, sourceNode, options) {
     const seen = new Set<string>();
     const edgeRe = /^([^\s]+)\s+\(([^)]+)\)\s+-->\s+([a-z0-9_]+)\s+-->\s+([^\s]+)\s+\(([^)]+)\)$/i;
+    const subsLineRe = /^(?:\[([^\]]+)\]\s+)?([a-z0-9.-]+\.[a-z]{2,})(?:\s+([0-9a-fA-F:.,]+))?$/i;
 
     for await (const rawLine of stdout) {
       const line = rawLine.trim();
-      if (!line || line.startsWith('The enumeration') || line.startsWith('OWASP Amass')) continue;
+      if (!line || line.startsWith('The enumeration') || line.startsWith('OWASP Amass') || line.startsWith('Querying')) continue;
 
       if (line.startsWith('{')) {
         try {
           const parsed = JSON.parse(line) as {
             name?: unknown;
+            asset?: { name?: unknown };
             sources?: unknown;
             addresses?: Array<{ ip?: unknown }>;
           };
-          const host = typeof parsed.name === 'string' ? parsed.name.trim().toLowerCase() : '';
+          const rawName =
+            typeof parsed.name === 'string'
+              ? parsed.name
+              : typeof parsed.asset?.name === 'string'
+                ? parsed.asset.name
+                : '';
+          const host = rawName.trim().toLowerCase();
           if (!host || !isValidDomain(host)) {
             options?.onMalformedLine?.(line, 'Missing valid hostname in amass JSON');
             continue;
@@ -392,28 +395,34 @@ export const amassNode: ReconNodePlugin<AmassCfg> = {
         continue;
       }
 
-      const host = line.toLowerCase();
-      if (isValidDomain(host)) {
-        if (seen.has(`subdomain:${host}`)) continue;
-        seen.add(`subdomain:${host}`);
+      const subsMatch = subsLineRe.exec(line);
+      const hostCandidate = (subsMatch?.[2] ?? line).toLowerCase();
+      if (isValidDomain(hostCandidate)) {
+        if (seen.has(`subdomain:${hostCandidate}`)) continue;
+        seen.add(`subdomain:${hostCandidate}`);
+        const srcTag = subsMatch?.[1]?.trim();
+        const ipPart = subsMatch?.[3]?.split(',')[0]?.trim();
+        const ip = ipPart && isValidIpOrCidr(ipPart) ? ipPart : undefined;
+        const sources = srcTag ? [srcTag] : [sourceNode];
         const env = AmassEnvelopeSchema.safeParse({
           type: 'subdomain',
-          value: host,
+          value: hostCandidate,
           source: sourceNode,
           firstSeen: new Date().toISOString(),
-          meta: { sources: [sourceNode] },
+          meta: { sources, ...(ip ? { ip } : {}) },
         });
         if (env.success) {
           yield {
-            key: `subdomain:${host}`,
+            key: `subdomain:${hostCandidate}`,
             kind: 'subdomain',
             type: 'subdomain',
             value: env.data.value,
-            rootDomain: extractRootDomain(host),
+            rootDomain: extractRootDomain(hostCandidate),
             source: env.data.source,
-            sources: [sourceNode],
+            sources: srcTag ? [sourceNode, `${sourceNode}:${srcTag}`] : [sourceNode],
             firstSeen: env.data.firstSeen,
             meta: env.data.meta,
+            metadata: ip ? { ip } : undefined,
           };
         }
       } else {
@@ -437,25 +446,16 @@ export const dnsreconNode: ReconNodePlugin<DnsreconCfg> = {
     binary: 'dnsrecon',
     versionArgs: ['--version'],
     versionRegex: '([0-9]+\\.[0-9]+\\.[0-9]+)',
+    preferredAbsPath: '$HOME/reconflow/bin/dnsrecon',
     recipes: [
       {
-        id: 'pipx',
-        method: 'pipx',
-        label: 'pipx install dnsrecon',
+        id: 'uv',
+        method: 'uv',
+        label: 'uv sync (official darkoperator/dnsrecon)',
         command: buildSafeCommand({
-          binary: 'pipx',
-          args: ['install', 'dnsrecon'],
-          timeoutSec: 240,
-        }),
-      },
-      {
-        id: 'apt',
-        method: 'apt',
-        label: 'apt install dnsrecon',
-        command: buildSafeCommand({
-          binary: 'apt-get',
-          args: ['install', '-y', 'dnsrecon'],
-          timeoutSec: 180,
+          binary: 'uv',
+          args: ['run', '--project', '~/reconflow/tools/dnsrecon', 'dnsrecon', '--version'],
+          timeoutSec: 300,
         }),
       },
     ],
@@ -478,7 +478,10 @@ export const dnsreconNode: ReconNodePlugin<DnsreconCfg> = {
   },
   buildCommand(cfg, input) {
     const domains = extractUniqueDomains(input);
-    const target = domains[0] ?? 'example.com';
+    const target = domains[0];
+    if (!target) {
+      throw new NoActionableTargetsError('dnsrecon', 'No valid in-scope domain received for dnsrecon.');
+    }
     return buildSafeCommand({
       binary: 'dnsrecon',
       args: ['-d', target, '-t', cfg.scanType, '--threads', String(cfg.threads), '-j', '-'],
@@ -487,9 +490,15 @@ export const dnsreconNode: ReconNodePlugin<DnsreconCfg> = {
   },
   async *parseOutput(stdout, sourceNode, options) {
     const seen = new Set<string>();
-    const recRe = /\[\*\]\s+(A|AAAA|MX|NS|TXT|SOA|SRV|CNAME)\s+([^\s]+)\s+(.+)$/i;
+    const logLineRe =
+      /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\s+(INFO|WARNING|WARN|ERROR|DEBUG|CRITICAL)\s+(.+)$/i;
+    const plainRecRe =
+      /^(?:\[\*\]\s+|\[\+\]\s+)?(A|AAAA|MX|NS|TXT|SOA|SRV|CNAME|PTR|CAA|SPF)\s+([^\s]+)\s+(.+)$/i;
+    const queriedDomainRe =
+      /(?:Starting enumeration for domain:|Performing General Enumeration (?:against|of Domain):)\s*([a-z0-9._-]+\.[a-z]{2,})/i;
     const jsonBuffer: string[] = [];
-    const allowedRecordTypes = new Set(['A', 'AAAA', 'MX', 'NS', 'TXT', 'SOA', 'SRV', 'CNAME']);
+    const allowedRecordTypes = new Set(['A', 'AAAA', 'MX', 'NS', 'TXT', 'SOA', 'SRV', 'CNAME', 'PTR', 'CAA', 'SPF']);
+    let queriedDomain = '';
 
     const emitRecord = (
       recordType: string,
@@ -500,6 +509,12 @@ export const dnsreconNode: ReconNodePlugin<DnsreconCfg> = {
       const key = `dns:${recordType}:${host}:${target}`;
       if (seen.has(key)) return null;
       seen.add(key);
+      const classification = classifyDnsRecord({
+        recordType,
+        host,
+        target,
+        queriedDomain: queriedDomain || undefined,
+      });
       const env = DnsreconEnvelopeSchema.safeParse({
         type: 'dns_record',
         value: host,
@@ -508,6 +523,10 @@ export const dnsreconNode: ReconNodePlugin<DnsreconCfg> = {
         meta: {
           recordType,
           target,
+          assetClass: classification.assetClass,
+          assetReason: classification.assetReason,
+          ...(classification.probeableHost ? { probeableHost: classification.probeableHost } : {}),
+          ...(queriedDomain ? { queriedDomain } : {}),
           ...(typeof ttl === 'number' && Number.isFinite(ttl) ? { ttl } : {}),
         },
       });
@@ -515,12 +534,13 @@ export const dnsreconNode: ReconNodePlugin<DnsreconCfg> = {
         options?.onMalformedLine?.(`${recordType} ${host} ${target}`, env.error.issues[0]?.message);
         return null;
       }
+      const rootDomain = queriedDomain ? extractRootDomain(queriedDomain) : extractRootDomain(host);
       return {
         key,
         kind: 'dns_record',
         type: 'dns_record',
         value: env.data.value,
-        rootDomain: extractRootDomain(host),
+        rootDomain,
         source: env.data.source,
         sources: [sourceNode],
         firstSeen: env.data.firstSeen,
@@ -528,15 +548,45 @@ export const dnsreconNode: ReconNodePlugin<DnsreconCfg> = {
         metadata: {
           recordType,
           recordValue: target,
-          ip: recordType === 'A' || recordType === 'AAAA' ? target : undefined,
+          assetClass: classification.assetClass,
+          assetReason: classification.assetReason,
+          probeableHost: classification.probeableHost,
+          ip: classification.resolvedIp ?? (recordType === 'A' || recordType === 'AAAA' ? target : undefined),
         },
       };
     };
 
     for await (const rawLine of stdout) {
-      const line = rawLine.trim();
+      const line = rawLine.replace(/\u001b\[[0-9;]*m/g, '').trim();
       if (!line) continue;
-      if (line.startsWith('[') && !line.startsWith('[*]') && !line.startsWith('[-]')) {
+
+      // Capture queried domain from dnsrecon banner/status lines
+      const qm = queriedDomainRe.exec(line);
+      if (qm && qm[1]) {
+        queriedDomain = qm[1].toLowerCase().replace(/\.+$/, '');
+      }
+
+      // Handle dnsrecon v1.6.x structured timestamped log lines:
+      // e.g. "2026-11-30T18:43:27.876690+0000 INFO A cyberx.org.in 216.198.79.1"
+      const logMatch = logLineRe.exec(line);
+      if (logMatch) {
+        const level = (logMatch[1] ?? '').toUpperCase();
+        const body = (logMatch[2] ?? '').trim();
+        if (level === 'INFO' || level === 'DEBUG') {
+          const recMatch = plainRecRe.exec(body);
+          if (recMatch && recMatch[1] && recMatch[2] && recMatch[3]) {
+            const recordType = recMatch[1].toUpperCase();
+            const host = recMatch[2].toLowerCase().replace(/\.$/, '');
+            const val = recMatch[3].trim();
+            const item = emitRecord(recordType, host, val);
+            if (item) yield item;
+          }
+        }
+        // Status/progress/Bind Version/No SRV/DNSSEC log lines are expected and not malformed
+        continue;
+      }
+
+      if (line.startsWith('[') && !line.startsWith('[*]') && !line.startsWith('[-]') && !line.startsWith('[+]')) {
         jsonBuffer.push(line);
         continue;
       }
@@ -567,14 +617,14 @@ export const dnsreconNode: ReconNodePlugin<DnsreconCfg> = {
         }
         continue;
       }
-      const m = recRe.exec(line);
+      const m = plainRecRe.exec(line);
       if (m && m[1] && m[2] && m[3]) {
         const recordType = m[1].toUpperCase();
         const host = m[2].toLowerCase().replace(/\.$/, '');
         const val = m[3].trim();
         const item = emitRecord(recordType, host, val);
         if (item) yield item;
-      } else if (!line.startsWith('[*]') && !line.startsWith('[-]')) {
+      } else if (!line.startsWith('[*]') && !line.startsWith('[-]') && !line.startsWith('[+]')) {
         options?.onMalformedLine?.(line, 'Unrecognized line from dnsrecon');
       }
     }
@@ -622,27 +672,18 @@ export const theHarvesterNode: ReconNodePlugin<TheHarvesterCfg> = {
   requiresServer: true,
   tool: {
     binary: 'theHarvester',
-    versionArgs: ['--version'],
+    versionArgs: ['-h'],
     versionRegex: '([0-9]+\\.[0-9]+\\.[0-9]+)',
+    preferredAbsPath: '$HOME/reconflow/bin/theHarvester',
     recipes: [
       {
-        id: 'pipx',
-        method: 'pipx',
-        label: 'pipx install theHarvester',
+        id: 'uv',
+        method: 'uv',
+        label: 'uv sync (official laramies/theHarvester)',
         command: buildSafeCommand({
-          binary: 'pipx',
-          args: ['install', 'git+https://github.com/laramies/theHarvester'],
-          timeoutSec: 300,
-        }),
-      },
-      {
-        id: 'apt',
-        method: 'apt',
-        label: 'apt install theharvester',
-        command: buildSafeCommand({
-          binary: 'apt-get',
-          args: ['install', '-y', 'theharvester'],
-          timeoutSec: 180,
+          binary: 'uv',
+          args: ['run', '--project', '~/reconflow/tools/theHarvester', 'theHarvester', '-h'],
+          timeoutSec: 360,
         }),
       },
     ],
@@ -667,7 +708,10 @@ export const theHarvesterNode: ReconNodePlugin<TheHarvesterCfg> = {
   },
   buildCommand(cfg, input) {
     const domains = extractUniqueDomains(input);
-    const target = domains[0] ?? 'example.com';
+    const target = domains[0];
+    if (!target) {
+      throw new NoActionableTargetsError('theHarvester', 'No valid in-scope domain received for theHarvester.');
+    }
     const sources = validateSafeTokenList(cfg.sources, 'sources');
     const args = ['-d', target, '-b', sources.join(','), '-l', String(cfg.limit)];
     if (cfg.dnsLookup) args.push('-n');
@@ -883,6 +927,8 @@ export const gauNode: ReconNodePlugin<GauCfg> = {
     binary: 'gau',
     versionArgs: ['--version'],
     versionRegex: 'v?([0-9]+\\.[0-9]+\\.[0-9]+)',
+    githubRepo: 'lc/gau',
+    preferredAbsPath: '$HOME/go/bin/gau',
     recipes: [
       {
         id: 'go',
@@ -891,17 +937,7 @@ export const gauNode: ReconNodePlugin<GauCfg> = {
         command: buildSafeCommand({
           binary: 'go',
           args: ['install', 'github.com/lc/gau/v2/cmd/gau@latest'],
-          timeoutSec: 300,
-        }),
-      },
-      {
-        id: 'binary',
-        method: 'binary',
-        label: 'GitHub release binary',
-        command: buildSafeCommand({
-          binary: 'reconflow-fetch-release',
-          args: ['lc/gau', 'gau'],
-          timeoutSec: 180,
+          timeoutSec: 360,
         }),
       },
     ],
@@ -933,6 +969,9 @@ export const gauNode: ReconNodePlugin<GauCfg> = {
   },
   buildCommand(cfg, input) {
     const domains = extractUniqueDomains(input);
+    if (domains.length === 0) {
+      throw new NoActionableTargetsError('gau', 'No valid in-scope domains received for gau.');
+    }
     const providers = validateSafeTokenList(cfg.providers, 'providers');
     const blacklist = validateSafeExtensions(cfg.blacklistExt);
     const args = ['--threads', String(cfg.threads)];
@@ -944,22 +983,38 @@ export const gauNode: ReconNodePlugin<GauCfg> = {
     return buildSafeCommand({
       binary: 'gau',
       args,
-      stdinLines: domains.length > 0 ? domains : ['example.com'],
+      stdinLines: domains,
       timeoutSec: cfg.timeoutSec,
       maxOutputBytes: Math.min(cfg.maxUrls * 256, 80 * 1024 * 1024),
     });
   },
   async *parseOutput(stdout, sourceNode, options) {
     const seen = new Set<string>();
+    // eslint-disable-next-line no-control-regex
+    const ANSI_RE = /\u001b\[[0-9;]*[a-zA-Z]/g;
+    // lc/gau uses logrus for stderr diagnostics (e.g. missing ~/.gau.toml warning or provider errors)
+    // which are merged into output.log via 2>&1 in detached SSH runs.
+    const GAU_DIAGNOSTIC_LINE_RE =
+      /^(?:time="[^"]+"\s+level=(?:debug|info|warn|warning|error|fatal|panic)\b|(?:DEBU|INFO|WARN|ERRO|FATA|PANI)\[\d{4,}\]|\[(?:INF|WRN|ERR|FTL|DBG|VER|WARN|ERROR|INFO)\]|(?:error|warning|fatal|failed|skipping|unable to)\b[:\s])/i;
+    const NON_HTTP_ARCHIVE_SCHEME_RE = /^(?:mailto|javascript|data|tel|ftp|ftps|ws|wss|blob|about|file):/i;
+
     for await (const rawLine of stdout) {
-      const line = rawLine.trim();
+      const line = rawLine.replace(ANSI_RE, '').replace(/\r/g, '').trim();
       if (!line) continue;
+
+      if (GAU_DIAGNOSTIC_LINE_RE.test(line) || /\.gau\.toml\b/i.test(line)) {
+        continue;
+      }
 
       let candidateUrl = line;
       let provider: string | undefined;
       if (line.startsWith('{')) {
         try {
-          const obj = JSON.parse(line) as { url?: unknown; provider?: unknown };
+          const obj = JSON.parse(line) as { url?: unknown; provider?: unknown; level?: unknown; msg?: unknown };
+          // Logrus JSON-formatted stderr line ({"level":"warning","msg":"error reading config..."})
+          if (typeof obj.url !== 'string' && typeof obj.level === 'string' && typeof obj.msg === 'string') {
+            continue;
+          }
           candidateUrl = typeof obj.url === 'string' ? obj.url.trim() : '';
           if (typeof obj.provider === 'string' && obj.provider.trim()) {
             provider = obj.provider.trim();
@@ -970,14 +1025,25 @@ export const gauNode: ReconNodePlugin<GauCfg> = {
         }
       }
 
-      if (!candidateUrl.startsWith('http://') && !candidateUrl.startsWith('https://')) {
+      if (!candidateUrl || NON_HTTP_ARCHIVE_SCHEME_RE.test(candidateUrl)) {
+        continue;
+      }
+
+      if (candidateUrl.startsWith('//') && candidateUrl.length > 2) {
+        candidateUrl = `https:${candidateUrl}`;
+      }
+
+      if (!/^https?:\/\//i.test(candidateUrl)) {
         options?.onMalformedLine?.(line, 'Non-URL line from gau');
         continue;
       }
 
+      // Archive providers (Wayback / CommonCrawl) occasionally emit unencoded spaces in paths/queries
+      const sanitizedUrl = candidateUrl.includes(' ') ? candidateUrl.replace(/ /g, '%20') : candidateUrl;
+
       let parsed: URL;
       try {
-        parsed = new URL(candidateUrl);
+        parsed = new URL(sanitizedUrl);
       } catch {
         options?.onMalformedLine?.(line, 'Malformed URL from gau');
         continue;

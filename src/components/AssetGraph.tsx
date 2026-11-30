@@ -82,6 +82,43 @@ export function AssetGraph({ items }: { items: ReconItem[] }) {
         const fid = item.metadata.templateId ?? item.key;
         addNode(fid, 'finding');
         addEdge(host, fid, item.metadata.severity ?? 'finding');
+      } else if (item.kind === 'dns_record') {
+        const rt = String(item.metadata?.recordType ?? item.meta?.recordType ?? '').toUpperCase();
+        const rv = String(item.metadata?.recordValue ?? item.meta?.target ?? '').trim();
+        const host = item.value.toLowerCase().replace(/\.$/, '');
+        if (rt === 'A' || rt === 'AAAA') {
+          const isRoot = !item.rootDomain || item.rootDomain === host;
+          addNode(host, isRoot ? 'domain' : 'subdomain');
+          if (item.rootDomain && item.rootDomain !== host) {
+            addNode(item.rootDomain, 'domain');
+            addEdge(item.rootDomain, host, 'subdomain');
+          }
+          if (rv) {
+            addNode(rv, 'ip');
+            addEdge(host, rv, rt);
+          }
+        } else if (rt === 'CNAME') {
+          addNode(host, 'subdomain');
+          if (item.rootDomain && item.rootDomain !== host) {
+            addNode(item.rootDomain, 'domain');
+            addEdge(item.rootDomain, host, 'subdomain');
+          }
+          if (rv) {
+            const alias = rv.toLowerCase().replace(/\.$/, '');
+            addNode(alias, 'host');
+            addEdge(host, alias, 'CNAME');
+          }
+        } else if (rt === 'NS' || rt === 'MX') {
+          if (item.rootDomain) {
+            addNode(item.rootDomain, 'domain');
+            addNode(host, 'host');
+            addEdge(item.rootDomain, host, rt);
+          }
+        } else if (rt === 'SRV' && item.rootDomain) {
+          addNode(item.rootDomain, 'domain');
+          addNode(host, 'host');
+          addEdge(item.rootDomain, host, 'SRV');
+        }
       } else if (item.kind === 'domain') {
         addNode(item.value, 'domain');
       }

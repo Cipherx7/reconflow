@@ -1,18 +1,9 @@
-import { matchesCronMinute } from '../shared/cron';
+import { formatUtcMinuteKey, matchesCronMinute } from '../shared/cron';
 import { db, DEFAULT_USER_EMAIL, DEFAULT_USER_ID } from './db';
-import { startWorkflowRun } from './engine';
+import { emitWorkspaceWorkflowUpdate, recordWorkspaceActivity, startWorkflowRun } from './engine';
 import type { ExecutionTransport } from './transport';
 
 let schedulerTimer: ReturnType<typeof setInterval> | null = null;
-
-function formatMinuteKey(d: Date): string {
-  const yyyy = d.getFullYear();
-  const mm = String(d.getMonth() + 1).padStart(2, '0');
-  const dd = String(d.getDate()).padStart(2, '0');
-  const hh = String(d.getHours()).padStart(2, '0');
-  const min = String(d.getMinutes()).padStart(2, '0');
-  return `${yyyy}-${mm}-${dd}T${hh}:${min}`;
-}
 
 /**
  * Evaluates all persisted scheduled workflows against `now` and fires due runs with `trigger = 'schedule'`.
@@ -23,7 +14,7 @@ export async function tickScheduler(
   options?: { transport?: ExecutionTransport; waitForCompletion?: boolean },
 ): Promise<string[]> {
   const scheduled = db.listAllScheduledWorkflows();
-  const minuteKey = formatMinuteKey(now);
+  const minuteKey = formatUtcMinuteKey(now);
   const triggeredRunIds: string[] = [];
 
   for (const wf of scheduled) {
@@ -35,8 +26,38 @@ export async function tickScheduler(
     const lastMinute = db.getLastScheduledMinute(wf.id);
     if (lastMinute === minuteKey) continue;
 
-    // Skip if already running
     const wsId = wf.workspaceId ?? 'ws-default';
+
+    // Honor one-shot "Run (skip next scheduled run)" marker
+    if (wf.settings?.skipNextScheduledAt) {
+      const skipDate = new Date(wf.settings.skipNextScheduledAt);
+      if (!Number.isNaN(skipDate.getTime()) && formatUtcMinuteKey(skipDate) === minuteKey) {
+        db.markScheduledMinute(wf.id, minuteKey);
+        db.saveWorkflow(
+          wsId,
+          {
+            ...wf,
+            settings: {
+              ...wf.settings,
+              skipNextScheduledAt: null,
+            },
+          },
+          { recordVersion: false },
+        );
+        recordWorkspaceActivity({
+          workspaceId: wsId,
+          workflowId: wf.id,
+          workflowName: wf.name,
+          runId: null,
+          type: 'schedule_triggered',
+          message: `Skipped scheduled run on ${wf.name} (manual run already completed)`,
+        });
+        emitWorkspaceWorkflowUpdate(wsId, wf.id);
+        continue;
+      }
+    }
+
+    // Skip if already running
     const latest = db.getLatestRunForWorkflow(wsId, wf.id);
     if (latest && (latest.status === 'running' || latest.status === 'queued' || latest.status === 'paused')) {
       continue;

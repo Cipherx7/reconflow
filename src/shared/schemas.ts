@@ -229,6 +229,7 @@ export const WorkflowSettingsSchema = z.object({
   nodeTimeoutMin: z.coerce.number().int().min(1).max(720).default(15),
   runTimeoutMin: z.coerce.number().int().min(5).max(2880).default(180),
   schedule: z.string().min(1).max(64).default('manual'),
+  skipNextScheduledAt: z.string().nullable().optional().default(null),
   notifyOnNew: z.boolean().default(true),
   notifyChannels: z.array(NotifyChannelSchema).max(8).default([]),
   authorizedAckAt: z.string().nullable().default(null),

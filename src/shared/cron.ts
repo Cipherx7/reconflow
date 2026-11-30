@@ -146,6 +146,30 @@ export function getNextCronDate(expr: string, fromDate: Date = new Date()): Date
   return null;
 }
 
+export function formatUtcMinuteKey(date: Date): string {
+  return date.toISOString().slice(0, 16);
+}
+
+/**
+ * Computes the next scheduled UTC Date taking an optional one-shot `skipNextScheduledAt` marker into account.
+ * If the immediate next cron occurrence matches the skipped minute, returns the occurrence strictly after it.
+ */
+export function getEffectiveNextCronDate(
+  expr: string,
+  fromDate: Date = new Date(),
+  skipNextScheduledAt?: string | null,
+): Date | null {
+  const first = getNextCronDate(expr, fromDate);
+  if (!first) return null;
+  if (!skipNextScheduledAt) return first;
+  const skipDate = new Date(skipNextScheduledAt);
+  if (Number.isNaN(skipDate.getTime())) return first;
+  if (formatUtcMinuteKey(first) === formatUtcMinuteKey(skipDate)) {
+    return getNextCronDate(expr, first);
+  }
+  return first;
+}
+
 export function describeSchedule(expr: string): string {
   const clean = expr.trim();
   if (!clean || clean === 'manual') return 'Manual';

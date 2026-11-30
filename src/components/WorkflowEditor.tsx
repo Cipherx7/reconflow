@@ -211,7 +211,6 @@ function WorkflowRunsTab() {
 
 export function WorkflowEditor() {
   const workflow = useReconStore((s) => s.workflow);
-  const workflowSummaries = useReconStore((s) => s.workflowSummaries);
   const workflowTab = useReconStore((s) => s.workflowTab);
   const setWorkflowTab = useReconStore((s) => s.setWorkflowTab);
   const selectedNodeId = useReconStore((s) => s.selectedNodeId);
@@ -242,6 +241,29 @@ export function WorkflowEditor() {
   const [measuredMap, setMeasuredMap] = useState<Record<string, { width?: number; height?: number }>>({});
   const [layoutSeq, setLayoutSeq] = useState(0);
   const [jsDocsPlugin, setJsDocsPlugin] = useState<ReconNodePlugin | null>(null);
+  const canvasContainerRef = useRef<HTMLElement>(null);
+  const [canvasReady, setCanvasReady] = useState(false);
+
+  // Measure the React Flow canvas host so ReactFlow never mounts into a 0x0 container (prevents error#004).
+  useEffect(() => {
+    if (workflowTab !== 'graph') {
+      setCanvasReady(false);
+      return;
+    }
+    const el = canvasContainerRef.current;
+    if (!el) return;
+
+    const updateSize = () => {
+      const rect = el.getBoundingClientRect();
+      const ready = rect.width >= 16 && rect.height >= 16;
+      setCanvasReady((prev) => (prev === ready ? prev : ready));
+    };
+
+    updateSize();
+    const ro = new ResizeObserver(updateSize);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [workflowTab]);
 
   const activeJsEditorNode = useMemo(
     () =>
@@ -383,11 +405,6 @@ export function WorkflowEditor() {
   );
 
   const [logicMenuOpen, setLogicMenuOpen] = useState(false);
-
-  const currentSummary = useMemo(
-    () => (workflow ? workflowSummaries.find((w) => w.id === workflow.id) ?? null : null),
-    [workflow, workflowSummaries],
-  );
 
   const dagValidation = useMemo(() => {
     if (!workflow) return null;
@@ -591,7 +608,6 @@ export function WorkflowEditor() {
 
   const isRunning = activeRun?.workflowId === workflow?.id && activeRun?.status === 'running';
   const isPaused = activeRun?.workflowId === workflow?.id && activeRun?.status === 'paused';
-  const displayStatus = currentSummary?.displayStatus ?? 'idle';
 
   return (
     <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
@@ -606,21 +622,11 @@ export function WorkflowEditor() {
             Workspace
           </button>
           <ChevronRight className="w-3.5 h-3.5 text-[var(--rf-mut)] shrink-0" aria-hidden="true" />
-          <span className="text-[13px] font-semibold text-[var(--rf-fg)] truncate max-w-[190px]">
-            {workflow?.name ?? 'Untitled workflow'}
-          </span>
           <span
-            className={`px-2 py-0.5 rounded-full border font-mono text-[10.5px] whitespace-nowrap ${
-              displayStatus === 'running'
-                ? 'border-[var(--rf-accent)]/60 text-[var(--rf-accent)]'
-                : displayStatus === 'completed'
-                  ? 'border-[var(--rf-ok)]/50 text-[var(--rf-ok)]'
-                  : displayStatus === 'failed'
-                    ? 'border-[var(--rf-bad)]/60 text-[var(--rf-bad)]'
-                    : 'border-[var(--rf-line)] text-[var(--rf-mut)]'
-            }`}
+            data-testid="editor-workflow-name"
+            className="text-[13px] font-semibold text-[var(--rf-fg)] truncate max-w-[220px]"
           >
-            {displayStatus}
+            {workflow?.name ?? 'Untitled workflow'}
           </span>
 
           <button
@@ -789,7 +795,7 @@ export function WorkflowEditor() {
       ) : (
         <>
           {/* Main Resizable 3-pane Editor Split */}
-          <div className="relative flex-1 min-h-0 overflow-hidden flex">
+          <div className="relative flex-1 min-h-[140px] overflow-hidden flex">
             {/* Left Node Palette (Docked) */}
             {!paletteCollapsed && (
               <>
@@ -980,48 +986,56 @@ export function WorkflowEditor() {
             )}
 
             {/* Center React Flow Canvas */}
-            <main className="relative flex-1 min-w-0 min-h-0 h-full overflow-hidden bg-[var(--rf-bg)]" data-testid="workflow-canvas">
-              <ReactFlow
-                nodes={rfNodes}
-                edges={rfEdges}
-                nodeTypes={nodeTypes}
-                onNodesChange={onNodesChange}
-                onEdgesChange={onEdgesChange}
-                onConnect={onConnect}
-                onNodeClick={(_e, node) => {
-                  setSelectedNodeId(node.id);
-                  if (inspectorCollapsed) openInspectorPeek();
-                }}
-                onNodeDoubleClick={(_e, node) => {
-                  const wfNode = workflow?.nodes.find((n) => n.id === node.id);
-                  if (wfNode?.data.type === 'javascript') {
-                    setSelectedNodeId(wfNode.id);
-                    setJsEditorNodeId(wfNode.id);
-                  }
-                }}
-                onPaneClick={() => {
-                  setSelectedNodeId(null);
-                  setLogicMenuOpen(false);
-                }}
-                snapToGrid
-                snapGrid={[20, 20]}
-                minZoom={0.2}
-                maxZoom={2}
-                defaultViewport={{ x: 60, y: 60, zoom: DEFAULT_CANVAS_ZOOM }}
-                fitView={Boolean(workflow && workflow.nodes.length > 0)}
-                fitViewOptions={{ padding: 0.2, minZoom: 0.25, maxZoom: DEFAULT_CANVAS_ZOOM }}
-              >
-                <Background variant={BackgroundVariant.Dots} gap={20} size={2.5} color="var(--grid-dot)" />
-                <Controls showInteractive={false} />
-                <CanvasZoomBadge />
-                <CanvasAutoFit fitKey={fitKey} />
-                <MiniMap
-                  pannable
-                  zoomable
-                  nodeColor="var(--rf-line)"
-                  maskColor="rgba(12, 18, 24, 0.55)"
-                />
-              </ReactFlow>
+            <main
+              ref={canvasContainerRef}
+              className="relative flex-1 min-w-0 min-h-[140px] w-full h-full overflow-hidden bg-[var(--rf-bg)]"
+              data-testid="workflow-canvas"
+            >
+              {canvasReady && (
+                <div className="absolute inset-0 w-full h-full">
+                  <ReactFlow
+                    nodes={rfNodes}
+                    edges={rfEdges}
+                    nodeTypes={nodeTypes}
+                    onNodesChange={onNodesChange}
+                    onEdgesChange={onEdgesChange}
+                    onConnect={onConnect}
+                    onNodeClick={(_e, node) => {
+                      setSelectedNodeId(node.id);
+                      if (inspectorCollapsed) openInspectorPeek();
+                    }}
+                    onNodeDoubleClick={(_e, node) => {
+                      const wfNode = workflow?.nodes.find((n) => n.id === node.id);
+                      if (wfNode?.data.type === 'javascript') {
+                        setSelectedNodeId(wfNode.id);
+                        setJsEditorNodeId(wfNode.id);
+                      }
+                    }}
+                    onPaneClick={() => {
+                      setSelectedNodeId(null);
+                      setLogicMenuOpen(false);
+                    }}
+                    snapToGrid
+                    snapGrid={[20, 20]}
+                    minZoom={0.2}
+                    maxZoom={2}
+                    defaultViewport={{ x: 60, y: 60, zoom: DEFAULT_CANVAS_ZOOM }}
+                    fitView={Boolean(workflow && workflow.nodes.length > 0)}
+                    fitViewOptions={{ padding: 0.2, minZoom: 0.25, maxZoom: DEFAULT_CANVAS_ZOOM }}
+                  >
+                    <Background variant={BackgroundVariant.Dots} gap={20} size={2.5} color="var(--grid-dot)" />
+                    <Controls showInteractive={false} />
+                    <CanvasZoomBadge />
+                    <CanvasAutoFit fitKey={fitKey} />
+                    <MiniMap
+                      pannable
+                      zoomable
+                      nodeColor="var(--rf-line)"
+                      maskColor="rgba(12, 18, 24, 0.55)"
+                    />
+                  </ReactFlow>
+                </div>
+              )}
 
               {workflow && workflow.nodes.length === 0 && (
                 <div

@@ -45,6 +45,9 @@ export interface ReconItem {
     ip?: string;
     recordType?: string;
     recordValue?: string;
+    assetClass?: 'target_asset' | 'dns_intel' | 'third_party_infra';
+    assetReason?: string;
+    probeableHost?: string;
     severity?: FindingSeverity;
     templateId?: string;
     templateName?: string;
@@ -76,7 +79,7 @@ export interface PortSpec {
 
 export interface InstallRecipe {
   id: string;
-  method: 'go' | 'pipx' | 'apt' | 'binary';
+  method: 'go' | 'uv' | 'binary';
   label: string;
   command: SafeCommand;
 }
@@ -85,6 +88,9 @@ export interface ToolSpec {
   binary: string;
   versionArgs: string[];
   versionRegex: string;
+  githubRepo?: string;
+  verifyContains?: string;
+  preferredAbsPath?: string;
   recipes: InstallRecipe[];
   postInstall?: SafeCommand;
 }
@@ -169,6 +175,7 @@ export interface WorkflowSettings {
   nodeTimeoutMin: number;
   runTimeoutMin: number;
   schedule: string; // 'manual' or 5-field cron string
+  skipNextScheduledAt?: string | null; // ISO UTC timestamp of next scheduled occurrence to skip once
   notifyOnNew: boolean;
   notifyChannels: NotifyChannelConfig[];
   authorizedAckAt: string | null;
@@ -247,6 +254,98 @@ export interface ToolVersionInfo {
   path?: string;
 }
 
+export type PrivilegeLevel = 'root' | 'passwordless_sudo' | 'password_sudo' | 'no_sudo' | 'unknown';
+export type LatencyRating = 'good' | 'slow_but_fine' | 'high';
+export type OnboardingMode = 'full' | 'user_only';
+export type OnboardingStageId = 'A' | 'B' | 'C' | 'D' | 'E' | 'F' | 'G' | 'H';
+export type OnboardingToolPhase = 'idle' | 'downloading' | 'compiling' | 'installing' | 'verifying' | 'done' | 'failed' | 'skipped';
+
+export interface ConnectionCheckItem {
+  id:
+    | 'reachability'
+    | 'ssh_handshake'
+    | 'host_key'
+    | 'authentication'
+    | 'shell_access'
+    | 'privileges'
+    | 'latency'
+    | 'system_info';
+  label: string;
+  description: string;
+  status: 'pending' | 'running' | 'passed' | 'failed' | 'waiting_confirm';
+  summary: string;
+  detail?: string;
+  reason?: string;
+  fixHint?: string;
+  durationMs?: number;
+}
+
+export interface OutboundCheckResult {
+  host: string;
+  ok: boolean;
+  detail?: string;
+}
+
+export interface ConnectionProbeReport {
+  serverId: string;
+  ok: boolean;
+  checkedAt: string;
+  checks: ConnectionCheckItem[];
+  requiresHostKeyTrust?: boolean;
+  hostKeyChanged?: boolean;
+  hostKeyFingerprint?: string;
+  expectedHostKeyFingerprint?: string | null;
+  sshBanner?: string;
+  username?: string;
+  uid?: number;
+  groups?: string[];
+  shell?: string;
+  restrictedShell?: boolean;
+  privilegeLevel: PrivilegeLevel;
+  latency?: {
+    minMs: number;
+    avgMs: number;
+    maxMs: number;
+    samplesMs: number[];
+    rating: LatencyRating;
+    label: string;
+  };
+  system?: {
+    osInfo: string;
+    arch: string;
+    goArch: string;
+    packageManager: string;
+    diskFreeMb: number;
+    ramMb: number;
+    outbound: OutboundCheckResult[];
+  };
+  successSummary?: string;
+  failedCheckId?: ConnectionCheckItem['id'];
+  failureReason?: string;
+  failureFixHint?: string;
+}
+
+export interface PreflightItem {
+  id: string;
+  label: string;
+  category: 'prerequisite' | 'toolchain' | 'tool' | 'resource';
+  installed: boolean;
+  currentVersion: string | null;
+  path?: string | null;
+  action: 'already_installed' | 'will_install' | 'will_skip' | 'warning';
+  detail?: string;
+}
+
+export interface PreflightReport {
+  serverId: string;
+  checkedAt: string;
+  mode: OnboardingMode;
+  diskFreeMb: number;
+  diskOk: boolean;
+  items: PreflightItem[];
+  missingSystemPackages: string[];
+}
+
 export interface ServerRecord {
   id: string;
   workspaceId: string;
@@ -266,6 +365,7 @@ export interface ServerRecord {
   arch: string | null;
   packageManager: string | null;
   hasSudo: boolean | null;
+  privilegeLevel?: PrivilegeLevel;
   latencyMs: number | null;
   onboarded: boolean;
   maxConcurrency: number;
@@ -287,24 +387,75 @@ export interface ServerHealthSummary {
   loadLabel: string;
 }
 
-export type OnboardingStepStatus = 'pending' | 'running' | 'done' | 'failed' | 'skipped';
+export type OnboardingStepStatus = 'pending' | 'running' | 'done' | 'failed' | 'blocked' | 'skipped' | 'waiting_sudo';
 
 export interface OnboardingStepState {
   id: string;
+  stage: OnboardingStageId;
   index: number;
   title: string;
+  why: string;
+  toolId?: string;
+  dependsOn?: string[];
   status: OnboardingStepStatus;
+  phase?: OnboardingToolPhase;
   durationMs: number | null;
+  startedAt?: string | null;
   summary: string;
+  exitCode?: number | null;
+  verified?: boolean;
   logs: string[];
+  stderrTail?: string[];
+  reason?: string;
   fixHint?: string;
+  manualCommand?: string;
+  canSkip?: boolean;
+}
+
+export interface SudoPromptState {
+  required: boolean;
+  status: 'idle' | 'awaiting_password' | 'verifying' | 'verified' | 'rejected' | 'not_in_sudoers';
+  attemptsUsed: number;
+  maxAttempts: number;
+  message?: string;
+  canOfferSshPassword?: boolean;
+}
+
+export interface OnboardingManifest {
+  schemaVersion: 2;
+  serverName: string;
+  host: string;
+  username: string;
+  mode: OnboardingMode;
+  os: string;
+  arch: string;
+  goVersion: string | null;
+  onboardedAt: string;
+  tools: Record<
+    string,
+    {
+      installed: boolean;
+      version: string | null;
+      path: string | null;
+      installedAt: string;
+      method: string;
+    }
+  >;
 }
 
 export interface OnboardingSession {
   serverId: string;
-  status: 'idle' | 'running' | 'done' | 'failed';
+  mode: OnboardingMode;
+  selectedTools: string[];
+  status: 'idle' | 'running' | 'waiting_sudo' | 'done' | 'failed';
+  activeStage: OnboardingStageId;
   startedAt: string;
   completedAt: string | null;
+  privilegeLevel: PrivilegeLevel;
+  sudoPrompt?: SudoPromptState;
+  connectionReport?: ConnectionProbeReport | null;
+  preflightReport?: PreflightReport | null;
+  manifest?: OnboardingManifest | null;
   steps: OnboardingStepState[];
 }
 

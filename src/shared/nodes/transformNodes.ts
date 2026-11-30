@@ -6,7 +6,8 @@ import {
   HttpxConfigSchema,
 } from '../schemas';
 import { HttpxEnvelopeSchema } from '../envelope';
-import { buildSafeCommand } from '../safeCommand';
+import { NoActionableTargetsError, buildSafeCommand } from '../safeCommand';
+import { extractProbeableHost } from '../dnsClassification';
 import { extractHostFromValue, extractRootDomain } from '../scope';
 import type { FindingSeverity, ReconItem, ReconNodePlugin } from '../types';
 import type { z } from 'zod';
@@ -370,6 +371,9 @@ export const httpxNode: ReconNodePlugin<HttpxCfg> = {
     binary: 'httpx',
     versionArgs: ['-version'],
     versionRegex: 'v?([0-9]+\\.[0-9]+\\.[0-9]+)',
+    githubRepo: 'projectdiscovery/httpx',
+    preferredAbsPath: '$HOME/go/bin/httpx',
+    verifyContains: 'projectdiscovery',
     recipes: [
       {
         id: 'go',
@@ -378,17 +382,7 @@ export const httpxNode: ReconNodePlugin<HttpxCfg> = {
         command: buildSafeCommand({
           binary: 'go',
           args: ['install', '-v', 'github.com/projectdiscovery/httpx/cmd/httpx@latest'],
-          timeoutSec: 300,
-        }),
-      },
-      {
-        id: 'binary',
-        method: 'binary',
-        label: 'GitHub release binary',
-        command: buildSafeCommand({
-          binary: 'reconflow-fetch-release',
-          args: ['projectdiscovery/httpx', 'httpx'],
-          timeoutSec: 180,
+          timeoutSec: 360,
         }),
       },
     ],
@@ -422,10 +416,16 @@ export const httpxNode: ReconNodePlugin<HttpxCfg> = {
     const hosts = Array.from(
       new Set(
         input
-          .map((i) => extractHostFromValue(i.value))
-          .filter(Boolean),
+          .map((i) => extractProbeableHost(i))
+          .filter((h): h is string => Boolean(h)),
       ),
     );
+    if (hosts.length === 0) {
+      throw new NoActionableTargetsError(
+        'httpx',
+        'No probeable in-scope hosts received for httpx.',
+      );
+    }
     const portsClean = cfg.ports
       .split(',')
       .map((p) => p.trim())
@@ -442,7 +442,7 @@ export const httpxNode: ReconNodePlugin<HttpxCfg> = {
     return buildSafeCommand({
       binary: 'httpx',
       args,
-      stdinLines: hosts.length > 0 ? hosts : ['example.com'],
+      stdinLines: hosts,
       timeoutSec: cfg.timeoutSec,
     });
   },

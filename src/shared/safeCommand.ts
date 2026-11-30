@@ -33,6 +33,21 @@ export const SAFE_DEFAULT_NUCLEI_EXCLUDE_TAGS = [
 ];
 
 /**
+ * Thrown by a tool node's `buildCommand` when upstream items contain zero valid,
+ * actionable targets for that tool. The execution engine catches this error and
+ * cleanly skips remote execution instead of ever scanning a placeholder host.
+ */
+export class NoActionableTargetsError extends Error {
+  constructor(
+    public readonly tool: string,
+    message?: string,
+  ) {
+    super(message ?? `No actionable in-scope targets extracted for ${tool}.`);
+    this.name = 'NoActionableTargetsError';
+  }
+}
+
+/**
  * POSIX single-quote shell escaper. Wraps any string in single quotes and escapes
  * embedded single quotes safely (`' -> '\''`), preventing command substitution,
  * variable expansion, globbing, and pipeline injection.
