@@ -6,6 +6,7 @@ import {
   CloudOff,
   Command,
   FileCode2,
+  HardDrive,
   History,
   LayoutGrid,
   Loader2,
@@ -30,6 +31,7 @@ const WORKFLOW_TABS: Array<{ id: WorkflowEditorTab; label: string }> = [
   { id: 'graph', label: 'The Editor' },
   { id: 'settings', label: 'Settings' },
   { id: 'runs', label: 'Runs' },
+  { id: 'versions', label: 'Versions' },
 ];
 
 function formatRelativeSeconds(iso: string | null, nowMs: number): string {
@@ -55,10 +57,12 @@ export function TopBar() {
   const setCommandPaletteOpen = useReconStore((s) => s.setCommandPaletteOpen);
 
   const backendAvailable = useReconStore((s) => s.backendAvailable);
+  const deploymentMode = useReconStore((s) => s.deploymentMode);
   const syncStatus = useReconStore((s) => s.syncStatus);
   const lastSavedAt = useReconStore((s) => s.lastSavedAt);
   const pendingOfflineCount = useReconStore((s) => s.pendingOfflineCount);
   const flushOfflineQueue = useReconStore((s) => s.flushOfflineQueue);
+  const isSelfHosted = backendAvailable && deploymentMode === 'self-hosted';
 
   const [menuOpen, setMenuOpen] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -100,11 +104,11 @@ export function TopBar() {
 
   return (
     <header
-      className="h-12 shrink-0 flex items-center justify-between gap-4 px-4 border-b border-[var(--rf-line)] bg-[var(--rf-panel)] relative z-40"
+      className="h-12 shrink-0 grid grid-cols-[1fr_auto_1fr] items-center gap-3 px-4 border-b border-[var(--rf-line)] bg-[var(--rf-panel)] relative z-40"
       role="banner"
     >
       {/* Zone 1: Hamburger (when workflow is open) + Brand Wordmark */}
-      <div className="flex items-center gap-2 shrink-0 relative" ref={menuRef}>
+      <div className="flex items-center gap-2 shrink-0 relative justify-self-start min-w-0" ref={menuRef}>
         {inWorkflow && (
           <button
             type="button"
@@ -166,7 +170,12 @@ export function TopBar() {
 
       {/* Zone 2: Workflow Tabs (when workflow is open) OR Primary Global Navigation */}
       {inWorkflow ? (
-        <nav className="flex items-center gap-1 overflow-x-auto" role="tablist" aria-label="Workflow views">
+        <nav
+          data-testid="workflow-center-nav"
+          className="flex items-center gap-1 overflow-x-auto justify-self-center"
+          role="tablist"
+          aria-label="Workflow views"
+        >
           {WORKFLOW_TABS.map((t) => {
             const active = workflowTab === t.id;
             return (
@@ -188,7 +197,12 @@ export function TopBar() {
           })}
         </nav>
       ) : (
-        <nav className="flex items-center gap-1 overflow-x-auto" role="tablist" aria-label="Primary navigation">
+        <nav
+          data-testid="primary-center-nav"
+          className="flex items-center gap-1 overflow-x-auto justify-self-center"
+          role="tablist"
+          aria-label="Primary navigation"
+        >
           {NAV_ITEMS.map((item) => {
             const active = view === item.id;
             return (
@@ -212,7 +226,7 @@ export function TopBar() {
       )}
 
       {/* Zone 3: Cloud Autosave Indicator + Contextual Action (NO "New workflow" in TopBar) */}
-      <div className="flex items-center gap-2.5 shrink-0">
+      <div className="flex items-center gap-2.5 shrink-0 justify-self-end min-w-0">
         {/* Cloud autosave status indicator */}
         <div
           data-testid="cloud-sync-status"
@@ -227,15 +241,26 @@ export function TopBar() {
           )}
           {syncStatus === 'saved' && (
             <>
-              <Cloud className="w-3.5 h-3.5 text-[var(--rf-ok)]" aria-hidden="true" />
+              {isSelfHosted ? (
+                <HardDrive className="w-3.5 h-3.5 text-[var(--rf-ok)]" aria-hidden="true" />
+              ) : (
+                <Cloud className="w-3.5 h-3.5 text-[var(--rf-ok)]" aria-hidden="true" />
+              )}
               <span
                 title={
-                  backendAvailable
-                    ? 'Automatically synced to ReconFlow cloud storage'
-                    : 'Saved locally in your browser (connect VITE_API_BASE_URL for cloud sync & live SSH)'
+                  isSelfHosted
+                    ? 'Draft automatically saved to your self-hosted server volume (versions are created on run or checkpoint)'
+                    : backendAvailable
+                      ? 'Draft automatically synced to ReconFlow cloud (versions are created on run or checkpoint)'
+                      : 'Draft saved locally in your browser (versions are created on run or checkpoint)'
                 }
               >
-                {backendAvailable ? 'Saved to cloud' : 'Saved locally'} · {formatRelativeSeconds(lastSavedAt, nowMs)}
+                {isSelfHosted
+                  ? 'Draft saved to server'
+                  : backendAvailable
+                    ? 'Draft saved to cloud'
+                    : 'Draft saved locally'}
+                {lastSavedAt ? ` · ${formatRelativeSeconds(lastSavedAt, nowMs)}` : ''}
               </span>
             </>
           )}
@@ -261,7 +286,13 @@ export function TopBar() {
           {syncStatus === 'idle' && (
             <>
               <Check className="w-3 h-3 text-[var(--rf-ok)]" aria-hidden="true" />
-              <span>{backendAvailable ? 'Cloud sync ready' : 'Local autosave ready'}</span>
+              <span>
+                {isSelfHosted
+                  ? 'Draft saved to server'
+                  : backendAvailable
+                    ? 'Draft saved to cloud'
+                    : 'Draft saved locally'}
+              </span>
             </>
           )}
         </div>

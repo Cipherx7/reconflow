@@ -32,11 +32,7 @@ export function AuthAckModal() {
 
         <div className="rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] p-3 font-mono text-[12px] space-y-1.5">
           <div>
-            <span className="text-[var(--rf-mut)]">In-scope: </span>
-            <span className="text-[var(--rf-fg)]">{workflow.scope.inScope.join(', ') || '(none)'}</span>
-          </div>
-          <div>
-            <span className="text-[var(--rf-mut)]">Excluded: </span>
+            <span className="text-[var(--rf-mut)]">Out-of-scope exclusions: </span>
             <span className="text-[var(--rf-warn)]">{workflow.scope.outOfScope.join(', ') || '(none)'}</span>
           </div>
         </div>

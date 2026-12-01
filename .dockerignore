@@ -1,0 +1,35 @@
+# Secrets & environment files (never bake into image)
+.env
+.env.*
+!.env.example
+!.env.docker.example
+.master.key
+*.pem
+*.key
+
+# Local database & runtime state (mounted at /data in container)
+data/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+
+# Dependencies & build artifacts (rebuilt cleanly in builder stage)
+node_modules/
+dist/
+server.js
+
+# Git, IDE, AI Studio & test artifacts
+.git/
+.gitignore
+.aistudio/
+.playwright-cli/
+.vscode/
+.idea/
+coverage/
+*.log
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+.DS_Store
+Thumbs.db

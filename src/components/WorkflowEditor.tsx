@@ -32,7 +32,6 @@ import {
   PanelLeftOpen,
   PanelRightClose,
   PanelRightOpen,
-  History,
   AlertTriangle,
   X,
 } from 'lucide-react';
@@ -41,15 +40,17 @@ import { ALL_NODE_PLUGINS, NODE_CATEGORIES, arePortTypesCompatible, getNodePlugi
 import { formatDurationCompact } from '../shared/progress';
 import type { ReconNodePlugin, WorkflowEdgeInstance, WorkflowNodeInstance } from '../shared/types';
 import { useReconStore } from '../store/useReconStore';
+import { DeletableEdge } from './DeletableEdge';
 import { ReconNodeCard } from './ReconNodeCard';
 import { NodeInspector } from './NodeInspector';
 import { RunConsole } from './RunConsole';
 import { WorkflowSettingsPanel } from './WorkflowSettingsPanel';
-import { CloudVersionHistoryModal } from './CloudVersionHistoryModal';
+import { WorkflowVersionsTab } from './WorkflowVersionsTab';
 import { JavaScriptInspectorModal } from './JavaScriptInspectorModal';
 import { NodeDocsModal } from './NodeDocsModal';
 
 const nodeTypes = { reconNode: ReconNodeCard };
+const edgeTypes = { deletable: DeletableEdge };
 const DEFAULT_CANVAS_ZOOM = 0.8;
 
 function CanvasAutoFit({ fitKey }: { fitKey: string }) {
@@ -92,6 +93,7 @@ function WorkflowRunsTab() {
   const selectRun = useReconStore((s) => s.selectRun);
   const retryRunFromFailedNode = useReconStore((s) => s.retryRunFromFailedNode);
   const runWorkflow = useReconStore((s) => s.runWorkflow);
+  const openWorkflowVersion = useReconStore((s) => s.openWorkflowVersion);
 
   const workflowRuns = useMemo(
     () => (workflow ? runs.filter((r) => r.workflowId === workflow.id) : []),
@@ -143,7 +145,20 @@ function WorkflowRunsTab() {
                   return (
                     <tr key={run.id} className="hover:bg-[var(--rf-panel2)]/40">
                       <td className="py-3 px-4 font-mono">
-                        <div className="text-[var(--rf-fg)]">{run.id}</div>
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="text-[var(--rf-fg)]">{run.id}</span>
+                          {run.versionNumber != null && (
+                            <button
+                              type="button"
+                              onClick={() => void openWorkflowVersion(run.workflowId, run.versionId)}
+                              data-testid={`workflow-run-version-link-${run.id}`}
+                              className="px-1.5 py-0.5 rounded border border-[var(--rf-line)] bg-[var(--rf-bg)] text-[10.5px] text-[var(--rf-accent)] hover:border-[var(--rf-accent)] transition-colors"
+                              title={`Inspect immutable version v${run.versionNumber}`}
+                            >
+                              Ran on v{run.versionNumber}
+                            </button>
+                          )}
+                        </div>
                         <div className="text-[11px] text-[var(--rf-mut)]">
                           {new Date(run.startedAt).toLocaleString()}
                         </div>
@@ -215,7 +230,8 @@ export function WorkflowEditor() {
   const setWorkflowTab = useReconStore((s) => s.setWorkflowTab);
   const selectedNodeId = useReconStore((s) => s.selectedNodeId);
   const activeRun = useReconStore((s) => s.activeRun);
-  const edgeStyle = useReconStore((s) => s.edgeStyle);
+  const dotIntensity = useReconStore((s) => s.dotIntensity);
+  const theme = useReconStore((s) => s.theme);
   const past = useReconStore((s) => s.past);
   const future = useReconStore((s) => s.future);
   const servers = useReconStore((s) => s.servers);
@@ -227,10 +243,10 @@ export function WorkflowEditor() {
   const autoLayout = useReconStore((s) => s.autoLayout);
   const setCommandPaletteOpen = useReconStore((s) => s.setCommandPaletteOpen);
   const requestWorkflowExit = useReconStore((s) => s.requestWorkflowExit);
-  const setCloudHistoryOpen = useReconStore((s) => s.setCloudHistoryOpen);
+  const openWorkflowVersion = useReconStore((s) => s.openWorkflowVersion);
   const conflictBanner = useReconStore((s) => s.conflictBanner);
   const dismissConflictBanner = useReconStore((s) => s.dismissConflictBanner);
-  const restoreWorkflowVersion = useReconStore((s) => s.restoreWorkflowVersion);
+  const keepLocalDraftAfterConflict = useReconStore((s) => s.keepLocalDraftAfterConflict);
   const pauseActiveRun = useReconStore((s) => s.pauseActiveRun);
   const resumeActiveRun = useReconStore((s) => s.resumeActiveRun);
   const setToast = useReconStore((s) => s.setToast);
@@ -420,22 +436,41 @@ export function WorkflowEditor() {
     ? `${workflow?.id}:${workflow?.nodes.map((n) => n.id).join(',')}:${layoutSeq}`
     : '';
 
-  const rfNodes = useMemo<Node[]>(() => {
-    if (!workflow) return [];
-    return workflow.nodes.map((n) => ({
+  const [localNodes, setLocalNodes] = useState<Node[]>([]);
+  const localNodesRef = useRef<Node[]>([]);
+  const isDraggingRef = useRef(false);
+  const measuredMapRef = useRef<Record<string, { width?: number; height?: number }>>({});
+  const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (isDraggingRef.current) return;
+    if (!workflow) {
+      localNodesRef.current = [];
+      setLocalNodes([]);
+      return;
+    }
+    const next: Node[] = workflow.nodes.map((n) => ({
       id: n.id,
       type: 'reconNode',
       position: n.position,
       data: n.data as unknown as Record<string, unknown>,
       selected: n.id === selectedNodeId,
-      ...(measuredMap[n.id] ? { measured: measuredMap[n.id] } : {}),
+      ...(measuredMapRef.current[n.id] ? { measured: measuredMapRef.current[n.id] } : {}),
     }));
-  }, [workflow, selectedNodeId, measuredMap]);
+    localNodesRef.current = next;
+    setLocalNodes(next);
+  }, [workflow, selectedNodeId]);
+
+  useEffect(() => {
+    if (!workflow || !selectedEdgeId) return;
+    if (!workflow.edges.some((e) => e.id === selectedEdgeId)) {
+      setSelectedEdgeId(null);
+    }
+  }, [workflow, selectedEdgeId]);
 
   const rfEdges = useMemo<Edge[]>(() => {
     if (!workflow) return [];
     const isRunning = activeRun?.workflowId === workflow.id && activeRun?.status === 'running';
-    const edgeType = edgeStyle === 'curved' ? 'default' : 'smoothstep';
     return workflow.edges.map((e) => {
       const srcStatus = activeRun?.nodeResults[e.source]?.status;
       const dstStatus = activeRun?.nodeResults[e.target]?.status;
@@ -449,18 +484,30 @@ export function WorkflowEditor() {
         target: e.target,
         targetHandle: e.targetHandle ?? 'in',
         animated: flowing,
-        type: edgeType,
+        type: 'deletable',
+        selected: e.id === selectedEdgeId,
       };
     });
-  }, [workflow, activeRun, edgeStyle]);
+  }, [workflow, activeRun, selectedEdgeId]);
+
+  const dotStyle = useMemo(() => {
+    if (dotIntensity <= 0) return null;
+    const t = Math.max(0, Math.min(100, dotIntensity)) / 100;
+    const alpha = (theme === 'dark' ? 0.1 + t * 0.72 : 0.12 + t * 0.7).toFixed(2);
+    const color = theme === 'dark' ? `rgba(110, 145, 178, ${alpha})` : `rgba(90, 110, 130, ${alpha})`;
+    const size = Number((1.4 + t * 1.8).toFixed(2));
+    return { color, size };
+  }, [dotIntensity, theme]);
 
   const onNodesChange: OnNodesChange<Node> = useCallback(
     (changes) => {
       if (!workflow) return;
-      const nextRfNodes = changes.applyTo(rfNodes);
+      const nextRfNodes = changes.applyTo(localNodesRef.current);
+      localNodesRef.current = nextRfNodes;
+      setLocalNodes(nextRfNodes);
 
       let measuredChanged = false;
-      const nextMeasured: Record<string, { width?: number; height?: number }> = { ...measuredMap };
+      const nextMeasured = { ...measuredMapRef.current };
       for (const n of nextRfNodes) {
         if (
           n.measured &&
@@ -471,43 +518,69 @@ export function WorkflowEditor() {
         }
       }
       if (measuredChanged) {
+        measuredMapRef.current = nextMeasured;
         setMeasuredMap(nextMeasured);
       }
 
-      const positionOrListChanged =
-        nextRfNodes.length !== workflow.nodes.length ||
-        nextRfNodes.some((n, idx) => {
-          const orig = workflow.nodes[idx];
-          return !orig || orig.id !== n.id || orig.position.x !== n.position.x || orig.position.y !== n.position.y;
-        });
-
-      if (positionOrListChanged) {
+      if (nextRfNodes.length !== workflow.nodes.length) {
         const nextNodes: WorkflowNodeInstance[] = nextRfNodes.map((n: Node) => ({
           id: n.id,
           type: 'reconNode',
           position: n.position,
           data: n.data as unknown as WorkflowNodeInstance['data'],
         }));
-        const meaningful = nextNodes.length !== workflow.nodes.length;
-        setNodesAndEdges(nextNodes, workflow.edges, meaningful);
+        setNodesAndEdges(nextNodes, workflow.edges, true);
       }
     },
-    [workflow, rfNodes, measuredMap, setNodesAndEdges],
+    [workflow, setNodesAndEdges],
   );
+
+  const onNodeDragStart = useCallback(() => {
+    isDraggingRef.current = true;
+  }, []);
+
+  const onNodeDragStop = useCallback(() => {
+    isDraggingRef.current = false;
+    if (!workflow) return;
+    const currentNodes = localNodesRef.current;
+    const moved = currentNodes.some((n) => {
+      const orig = workflow.nodes.find((wn) => wn.id === n.id);
+      return (
+        !orig ||
+        Math.abs(orig.position.x - n.position.x) > 0.01 ||
+        Math.abs(orig.position.y - n.position.y) > 0.01
+      );
+    });
+    if (!moved) return;
+    const nextNodes: WorkflowNodeInstance[] = currentNodes.map((n: Node) => ({
+      id: n.id,
+      type: 'reconNode',
+      position: {
+        x: Math.round(n.position.x * 10) / 10,
+        y: Math.round(n.position.y * 10) / 10,
+      },
+      data: n.data as unknown as WorkflowNodeInstance['data'],
+    }));
+    setNodesAndEdges(nextNodes, workflow.edges, true);
+  }, [workflow, setNodesAndEdges]);
 
   const onEdgesChange: OnEdgesChange<Edge> = useCallback(
     (changes) => {
       if (!workflow) return;
       const nextRfEdges = changes.applyTo(rfEdges);
-      const nextEdges: WorkflowEdgeInstance[] = nextRfEdges.map((e: Edge) => ({
-        id: e.id,
-        source: e.source,
-        sourceHandle: e.sourceHandle ?? undefined,
-        target: e.target,
-        targetHandle: e.targetHandle ?? undefined,
-      }));
-      const meaningful = nextEdges.length !== workflow.edges.length;
-      setNodesAndEdges(workflow.nodes, nextEdges, meaningful);
+      const nextSelected = nextRfEdges.find((e) => e.selected)?.id ?? null;
+      setSelectedEdgeId((prev) => (prev === nextSelected ? prev : nextSelected));
+      if (nextRfEdges.length !== workflow.edges.length) {
+        const nextEdges: WorkflowEdgeInstance[] = nextRfEdges.map((e: Edge) => ({
+          id: e.id,
+          source: e.source,
+          sourceHandle: e.sourceHandle ?? undefined,
+          target: e.target,
+          targetHandle: e.targetHandle ?? undefined,
+        }));
+        setSelectedEdgeId(null);
+        setNodesAndEdges(workflow.nodes, nextEdges, true);
+      }
     },
     [workflow, rfEdges, setNodesAndEdges],
   );
@@ -633,13 +706,17 @@ export function WorkflowEditor() {
             type="button"
             onClick={() => setWorkflowTab('settings')}
             className="hidden xl:inline-flex items-center gap-1.5 ml-1 text-[11.5px] font-mono text-[var(--rf-mut)] hover:text-[var(--rf-accent)] whitespace-nowrap transition-colors"
-            title="Configure workflow scope & authorization"
+            title="Configure out-of-scope exclusions & authorization"
           >
             <ShieldCheck
               className={`w-3.5 h-3.5 ${workflow?.scope.authorized ? 'text-[var(--rf-ok)]' : 'text-[var(--rf-warn)]'}`}
               aria-hidden="true"
             />
-            <span>{workflow?.scope.inScope.slice(0, 2).join(', ') || 'scope unset'}</span>
+            <span>
+              {workflow?.scope.outOfScope.length
+                ? `${workflow.scope.outOfScope.length} excluded`
+                : 'No exclusions'}
+            </span>
           </button>
         </div>
 
@@ -734,17 +811,6 @@ export function WorkflowEditor() {
 
           <button
             type="button"
-            onClick={() => setCloudHistoryOpen(true)}
-            title="Cloud revision history (last 20 versions)"
-            data-testid="open-cloud-history-btn"
-            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded border border-[var(--rf-line)] bg-[var(--rf-bg)] text-[12px] text-[var(--rf-fg)] hover:border-[var(--rf-accent)]/70 hover:text-[var(--rf-accent)] whitespace-nowrap transition-colors"
-          >
-            <History className="w-3.5 h-3.5 text-[var(--rf-accent)]" aria-hidden="true" />
-            <span>Versions</span>
-          </button>
-
-          <button
-            type="button"
             onClick={() => setCommandPaletteOpen(true)}
             title="Open command palette (Ctrl+K)"
             className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[var(--rf-line)] bg-[var(--rf-bg)] text-[11.5px] font-mono text-[var(--rf-mut)] hover:text-[var(--rf-fg)] whitespace-nowrap"
@@ -754,6 +820,32 @@ export function WorkflowEditor() {
           </button>
         </div>
       </div>
+
+      {/* Active-run Draft Isolation Banner */}
+      {workflow &&
+        workflowTab !== 'versions' &&
+        activeRun &&
+        activeRun.workflowId === workflow.id &&
+        (activeRun.status === 'running' || activeRun.status === 'paused' || activeRun.status === 'queued') &&
+        activeRun.versionNumber != null && (
+          <div
+            data-testid="editor-active-run-banner"
+            className="shrink-0 px-4 py-2 border-b border-[var(--rf-accent)]/40 bg-[var(--rf-accent)]/10 flex flex-wrap items-center justify-between gap-2 text-[12px]"
+          >
+            <span className="text-[var(--rf-fg)]">
+              You are editing the draft. The running version is{' '}
+              <strong className="font-mono text-[var(--rf-accent)]">v{activeRun.versionNumber}</strong> and will not
+              change.
+            </span>
+            <button
+              type="button"
+              onClick={() => void openWorkflowVersion(workflow.id, activeRun.versionId)}
+              className="px-2.5 py-1 rounded border border-[var(--rf-accent)]/50 bg-[var(--rf-panel)] text-[11.5px] font-mono text-[var(--rf-accent)] hover:bg-[var(--rf-panel2)] transition-colors"
+            >
+              Inspect v{activeRun.versionNumber}
+            </button>
+          </div>
+        )}
 
       {/* Multi-tab Conflict Resolution Banner */}
       {conflictBanner && workflow && (
@@ -766,13 +858,13 @@ export function WorkflowEditor() {
             <span>{conflictBanner.message}</span>
           </div>
           <div className="flex items-center gap-2">
-            {conflictBanner.previousVersionId && (
+            {conflictBanner.overwrittenDraft && (
               <button
                 type="button"
-                onClick={() => void restoreWorkflowVersion(workflow.id, conflictBanner.previousVersionId!)}
+                onClick={() => void keepLocalDraftAfterConflict()}
                 className="px-2.5 py-1 rounded border border-[var(--rf-warn)]/60 bg-[var(--rf-panel)] text-[var(--rf-fg)] hover:border-[var(--rf-accent)] text-[11.5px] font-medium"
               >
-                Restore previous version
+                Keep my draft
               </button>
             )}
             <button
@@ -792,6 +884,8 @@ export function WorkflowEditor() {
         <WorkflowSettingsPanel />
       ) : workflowTab === 'runs' ? (
         <WorkflowRunsTab />
+      ) : workflowTab === 'versions' ? (
+        <WorkflowVersionsTab />
       ) : (
         <>
           {/* Main Resizable 3-pane Editor Split */}
@@ -994,15 +1088,23 @@ export function WorkflowEditor() {
               {canvasReady && (
                 <div className="absolute inset-0 w-full h-full">
                   <ReactFlow
-                    nodes={rfNodes}
+                    nodes={localNodes}
                     edges={rfEdges}
                     nodeTypes={nodeTypes}
+                    edgeTypes={edgeTypes}
                     onNodesChange={onNodesChange}
+                    onNodeDragStart={onNodeDragStart}
+                    onNodeDragStop={onNodeDragStop}
                     onEdgesChange={onEdgesChange}
                     onConnect={onConnect}
                     onNodeClick={(_e, node) => {
+                      setSelectedEdgeId(null);
                       setSelectedNodeId(node.id);
                       if (inspectorCollapsed) openInspectorPeek();
+                    }}
+                    onEdgeClick={(_e, edge) => {
+                      setSelectedNodeId(null);
+                      setSelectedEdgeId(edge.id);
                     }}
                     onNodeDoubleClick={(_e, node) => {
                       const wfNode = workflow?.nodes.find((n) => n.id === node.id);
@@ -1013,17 +1115,25 @@ export function WorkflowEditor() {
                     }}
                     onPaneClick={() => {
                       setSelectedNodeId(null);
+                      setSelectedEdgeId(null);
                       setLogicMenuOpen(false);
                     }}
-                    snapToGrid
-                    snapGrid={[20, 20]}
+                    deleteKeyCode={['Backspace', 'Delete']}
+                    edgesFocusable
                     minZoom={0.2}
                     maxZoom={2}
                     defaultViewport={{ x: 60, y: 60, zoom: DEFAULT_CANVAS_ZOOM }}
                     fitView={Boolean(workflow && workflow.nodes.length > 0)}
                     fitViewOptions={{ padding: 0.2, minZoom: 0.25, maxZoom: DEFAULT_CANVAS_ZOOM }}
                   >
-                    <Background variant={BackgroundVariant.Dots} gap={20} size={2.5} color="var(--grid-dot)" />
+                    {dotStyle && (
+                      <Background
+                        variant={BackgroundVariant.Dots}
+                        gap={20}
+                        size={dotStyle.size}
+                        color={dotStyle.color}
+                      />
+                    )}
                     <Controls showInteractive={false} />
                     <CanvasZoomBadge />
                     <CanvasAutoFit fitKey={fitKey} />
@@ -1241,9 +1351,6 @@ export function WorkflowEditor() {
           <RunConsole />
         </>
       )}
-
-      {/* Cloud Version History Drawer */}
-      <CloudVersionHistoryModal />
 
       {/* Floating JavaScript Advanced Editor Window (portaled over the canvas) */}
       {activeJsEditorNode && (

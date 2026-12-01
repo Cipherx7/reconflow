@@ -8,6 +8,7 @@ export function RunsView() {
   const selectRun = useReconStore((s) => s.selectRun);
   const runWorkflow = useReconStore((s) => s.runWorkflow);
   const runWorkflowById = useReconStore((s) => s.runWorkflowById);
+  const openWorkflowVersion = useReconStore((s) => s.openWorkflowVersion);
 
   const [expandedRunId, setExpandedRunId] = useState<string | null>(runs[0]?.id ?? null);
 
@@ -59,19 +60,36 @@ export function RunsView() {
                   className="rounded-lg border border-[var(--rf-line)] bg-[var(--rf-panel)] overflow-hidden"
                 >
                   <div className="px-4 py-3 flex flex-wrap items-center justify-between gap-3">
-                    <button
-                      type="button"
-                      onClick={() => setExpandedRunId(isOpen ? null : run.id)}
-                      className="text-left min-w-0 flex-1"
-                    >
+                    <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-2.5 flex-wrap">
-                        <span className="font-mono text-[13px] font-semibold text-[var(--rf-fg)]">
-                          {run.workflowName}
-                        </span>
-                        <span className={`font-mono text-[11.5px] ${statusColor}`}>{run.status}</span>
-                        <span className="font-mono text-[11.5px] text-[var(--rf-mut)]">{run.id}</span>
+                        <button
+                          type="button"
+                          onClick={() => setExpandedRunId(isOpen ? null : run.id)}
+                          className="text-left inline-flex items-center gap-2.5 flex-wrap hover:opacity-90"
+                        >
+                          <span className="font-mono text-[13px] font-semibold text-[var(--rf-fg)]">
+                            {run.workflowName}
+                          </span>
+                          <span className={`font-mono text-[11.5px] ${statusColor}`}>{run.status}</span>
+                          <span className="font-mono text-[11.5px] text-[var(--rf-mut)]">{run.id}</span>
+                        </button>
+                        {run.versionNumber != null && (
+                          <button
+                            type="button"
+                            onClick={() => void openWorkflowVersion(run.workflowId, run.versionId)}
+                            data-testid={`run-version-link-${run.id}`}
+                            className="px-1.5 py-0.5 rounded border border-[var(--rf-line)] bg-[var(--rf-bg)] font-mono text-[10.5px] text-[var(--rf-accent)] hover:border-[var(--rf-accent)] transition-colors"
+                            title={`Inspect immutable version v${run.versionNumber}`}
+                          >
+                            Ran on v{run.versionNumber}
+                          </button>
+                        )}
                       </div>
-                      <div className="mt-1 font-mono text-[11.5px] text-[var(--rf-mut)] flex flex-wrap gap-x-3 gap-y-0.5 tabular-nums">
+                      <button
+                        type="button"
+                        onClick={() => setExpandedRunId(isOpen ? null : run.id)}
+                        className="mt-1 font-mono text-[11.5px] text-[var(--rf-mut)] flex flex-wrap gap-x-3 gap-y-0.5 tabular-nums text-left"
+                      >
                         <span>{new Date(run.startedAt).toLocaleString()}</span>
                         <span>·</span>
                         <span>{run.durationMs !== null ? `${(run.durationMs / 1000).toFixed(2)}s` : 'running'}</span>
@@ -91,8 +109,8 @@ export function RunsView() {
                             <span className="text-[var(--rf-ok)]">+{run.diff.added.length} new</span>
                           </>
                         )}
-                      </div>
-                    </button>
+                      </button>
+                    </div>
                     <div className="flex items-center gap-2 shrink-0">
                       <button
                         type="button"

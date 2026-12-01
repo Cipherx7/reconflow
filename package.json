@@ -10,7 +10,12 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "RECONFLOW_DB_PATH=:memory: tsx --test src/shared/tests/commandAndParsers.test.ts src/shared/tests/dagRunner.test.ts src/shared/tests/workspaceLayer.test.ts src/shared/tests/onboardingLogic.test.ts src/shared/tests/workflowSync.test.ts src/shared/tests/detachedExecution.test.ts"
+    "migrate:versions": "tsx src/server/migrateVersionsCli.ts",
+    "migrate:versions:dry-run": "tsx src/server/migrateVersionsCli.ts --dry-run",
+    "docker:up": "docker compose up -d --build",
+    "docker:down": "docker compose down",
+    "docker:logs": "docker compose logs -f reconflow",
+    "test": "RECONFLOW_DB_PATH=:memory: tsx --test src/shared/tests/commandAndParsers.test.ts src/shared/tests/dagRunner.test.ts src/shared/tests/workspaceLayer.test.ts src/shared/tests/onboardingLogic.test.ts src/shared/tests/workflowSync.test.ts src/shared/tests/detachedExecution.test.ts src/shared/tests/versioning.test.ts src/shared/tests/selfHostedDocker.test.ts"
   },
   "dependencies": {
     "@firebase/eslint-plugin-security-rules": "^0.0.2",

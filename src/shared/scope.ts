@@ -149,15 +149,16 @@ export function matchesScopeRule(hostRaw: string, ruleRaw: string): boolean {
 
 /**
  * Shared ScopeEngine enforced before and after every recon/scan node.
- * Out-of-scope rules ALWAYS take precedence over in-scope wildcards.
+ * Enforces out-of-scope exclusions only — any valid host not matching an
+ * out-of-scope rule is allowed.
  */
 export class ScopeEngine {
   private readonly scope: ScopeConfig;
 
-  constructor(scope: ScopeConfig | Pick<WorkflowSettings, 'scopeIn' | 'scopeOut'>) {
-    if ('scopeIn' in scope) {
+  constructor(scope: ScopeConfig | Pick<WorkflowSettings, 'scopeIn' | 'scopeOut'> | Pick<WorkflowSettings, 'scopeOut'>) {
+    if ('scopeOut' in scope) {
       this.scope = {
-        inScope: scope.scopeIn,
+        inScope: 'scopeIn' in scope ? scope.scopeIn : [],
         outOfScope: scope.scopeOut,
         notes: '',
         authorized: true,
@@ -182,8 +183,8 @@ export class ScopeEngine {
 }
 
 /**
- * Evaluates a single target string against a mandatory ScopeConfig.
- * Out-of-scope rules ALWAYS take precedence over in-scope rules.
+ * Evaluates a single target string against out-of-scope exclusion rules.
+ * Any valid host is allowed unless it matches an entry in `scope.outOfScope`.
  */
 export function checkTargetInScope(target: string, scope: ScopeConfig): ScopeCheckResult {
   const host = extractHostFromValue(target);
@@ -191,44 +192,29 @@ export function checkTargetInScope(target: string, scope: ScopeConfig): ScopeChe
     return { allowed: false, host: '', reason: 'Target could not be normalized to a valid host' };
   }
 
-  if (scope.inScope.length === 0) {
-    return { allowed: false, host, reason: 'No in-scope rules defined; all targets are denied by default' };
-  }
-
   for (const outRule of scope.outOfScope) {
     if (matchesScopeRule(host, outRule)) {
       return {
         allowed: false,
         host,
-        reason: `Explicitly excluded by out-of-scope rule "${outRule}"`,
+        reason: `Excluded by out-of-scope rule "${outRule}"`,
         matchedRule: outRule,
       };
     }
   }
 
-  const exactInRules = scope.inScope.filter((r) => !r.trim().startsWith('*.') && !r.includes('/'));
-  const wildcardOrCidrInRules = scope.inScope.filter((r) => r.trim().startsWith('*.') || r.includes('/'));
-
-  for (const inRule of [...exactInRules, ...wildcardOrCidrInRules]) {
-    if (matchesScopeRule(host, inRule)) {
-      return {
-        allowed: true,
-        host,
-        reason: `Matched in-scope rule "${inRule}"`,
-        matchedRule: inRule,
-      };
-    }
-  }
-
   return {
-    allowed: false,
+    allowed: true,
     host,
-    reason: `Host "${host}" does not match any in-scope rule`,
+    reason:
+      scope.outOfScope.length > 0
+        ? 'Allowed (not matched by any out-of-scope exclusion)'
+        : 'Allowed (no out-of-scope exclusions configured)',
   };
 }
 
 /**
- * Filters ReconItems against the workflow ScopeConfig.
+ * Filters ReconItems against the workflow out-of-scope exclusion rules.
  */
 export function filterItemsByScope(
   items: ReconItem[],
@@ -240,23 +226,25 @@ export function filterItemsByScope(
   for (const item of items) {
     const candidate = item.metadata?.matchedAt || item.value;
     const check = checkTargetInScope(candidate, scope);
-    if (check.allowed) {
-      kept.push(item);
-    } else if ((item.kind === 'ip' || item.kind === 'dns_record') && item.rootDomain) {
+    if (!check.allowed) {
+      dropped.push({ item, reason: check.reason, matchedRule: check.matchedRule });
+      continue;
+    }
+
+    // For IPs / DNS records tied to a rootDomain, also honor exclusions on the parent domain
+    if ((item.kind === 'ip' || item.kind === 'dns_record') && item.rootDomain) {
       const parentCheck = checkTargetInScope(item.rootDomain, scope);
-      const matchedOut = scope.outOfScope.find((r) => matchesScopeRule(item.value, r));
-      if (parentCheck.allowed && !matchedOut) {
-        kept.push(item);
-      } else {
+      if (!parentCheck.allowed) {
         dropped.push({
           item,
-          reason: matchedOut ? `${item.kind === 'ip' ? 'IP' : 'DNS target'} ${item.value} excluded by "${matchedOut}"` : check.reason,
-          matchedRule: matchedOut ?? check.matchedRule,
+          reason: parentCheck.reason,
+          matchedRule: parentCheck.matchedRule,
         });
+        continue;
       }
-    } else {
-      dropped.push({ item, reason: check.reason, matchedRule: check.matchedRule });
     }
+
+    kept.push(item);
   }
 
   return { kept, dropped };

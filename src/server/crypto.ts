@@ -5,17 +5,48 @@ import os from 'node:os';
 import path from 'node:path';
 
 let cachedMasterKey: Buffer | null = null;
+let cachedMasterKeySource: 'env' | 'file' | 'ephemeral' = 'ephemeral';
+
+function resolveMasterKeyDir(): string {
+  const dbPath = process.env.RECONFLOW_DB_PATH?.trim();
+  if (dbPath && dbPath !== ':memory:') {
+    return path.dirname(path.resolve(dbPath));
+  }
+  const dataDir = process.env.RECONFLOW_DATA_DIR?.trim();
+  if (dataDir) {
+    return path.resolve(dataDir);
+  }
+  return path.resolve(process.cwd(), 'data');
+}
+
+/**
+ * Reports where the active master key came from without exposing key material.
+ */
+export function getMasterKeySource(): 'env' | 'file' | 'ephemeral' {
+  if (process.env.RECONFLOW_MASTER_KEY?.trim()) {
+    return 'env';
+  }
+  if (cachedMasterKey) {
+    return cachedMasterKeySource;
+  }
+  const primaryKeyPath = path.join(resolveMasterKeyDir(), '.master.key');
+  if (fs.existsSync(primaryKeyPath)) {
+    return 'file';
+  }
+  return process.env.RECONFLOW_DB_PATH?.trim() === ':memory:' ? 'ephemeral' : 'file';
+}
 
 /**
  * Loads the 32-byte master Key Encryption Key (KEK) from RECONFLOW_MASTER_KEY.
- * When unset (local zero-config / preview mode), generates a CSPRNG 32-byte key
+ * When unset (zero-config local / Docker self-hosted mode), generates a CSPRNG 32-byte key
  * once and stores it in `<dataDir>/.master.key` with 0600 permissions so encrypted
- * credentials remain decryptable across server restarts.
+ * credentials remain decryptable across container/server restarts.
  */
 function getMasterKey(): Buffer {
   if (cachedMasterKey) return cachedMasterKey;
   const raw = process.env.RECONFLOW_MASTER_KEY?.trim();
   if (raw) {
+    cachedMasterKeySource = 'env';
     if (/^[0-9a-fA-F]{64}$/.test(raw)) {
       cachedMasterKey = Buffer.from(raw, 'hex');
       return cachedMasterKey;
@@ -25,11 +56,11 @@ function getMasterKey(): Buffer {
     return cachedMasterKey;
   }
 
-  const dbPath = process.env.RECONFLOW_DB_PATH || path.resolve(process.cwd(), 'data', 'reconflow.sqlite');
-  const candidateKeyPaths = [
-    path.join(path.dirname(dbPath), '.master.key'),
-    path.join(os.tmpdir(), 'reconflow', '.master.key'),
-  ];
+  const selfHosted = process.env.RECONFLOW_SELF_HOSTED?.trim().toLowerCase() === 'true';
+  const primaryKeyPath = path.join(resolveMasterKeyDir(), '.master.key');
+  const candidateKeyPaths = selfHosted
+    ? [primaryKeyPath]
+    : [primaryKeyPath, path.join(os.tmpdir(), 'reconflow', '.master.key')];
 
   for (const keyFilePath of candidateKeyPaths) {
     try {
@@ -38,19 +69,28 @@ function getMasterKey(): Buffer {
         const hex = fs.readFileSync(keyFilePath, 'utf8').trim();
         if (/^[0-9a-fA-F]{64}$/.test(hex)) {
           cachedMasterKey = Buffer.from(hex, 'hex');
+          cachedMasterKeySource = 'file';
           return cachedMasterKey;
         }
       }
       const generated = crypto.randomBytes(32);
       fs.writeFileSync(keyFilePath, generated.toString('hex') + '\n', { mode: 0o600 });
       cachedMasterKey = generated;
+      cachedMasterKeySource = 'file';
       return cachedMasterKey;
     } catch {
-      // Try next writable location
+      // Try next writable location (none in strict self-hosted mode)
     }
   }
 
+  if (selfHosted && process.env.RECONFLOW_DB_PATH?.trim() !== ':memory:') {
+    throw new Error(
+      `[ReconFlow] Self-hosted mode requires a writable data directory for ${primaryKeyPath} (or set RECONFLOW_MASTER_KEY in environment).`,
+    );
+  }
+
   cachedMasterKey = crypto.randomBytes(32);
+  cachedMasterKeySource = 'ephemeral';
   return cachedMasterKey;
 }
 

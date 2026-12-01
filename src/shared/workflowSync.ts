@@ -228,6 +228,7 @@ export class SingleFlightWorkflowSaver {
       return this.inFlightPromise;
     }
 
+    let finished = false;
     const drainPromise = (async () => {
       try {
         while (true) {
@@ -281,11 +282,14 @@ export class SingleFlightWorkflowSaver {
           }
         }
       } finally {
+        finished = true;
         this.inFlightPromise = null;
       }
     })();
 
-    this.inFlightPromise = drainPromise;
+    if (!finished) {
+      this.inFlightPromise = drainPromise;
+    }
     return drainPromise;
   }
 }

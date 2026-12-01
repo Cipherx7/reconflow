@@ -300,19 +300,24 @@ export function RunConsole() {
                   All nodes
                 </button>
                 {activeRun &&
-                  Object.values(activeRun.nodeResults).map((nr) => (
-                    <button
-                      key={nr.nodeId}
-                      type="button"
-                      onClick={() => setSelectedLogNodeId(nr.nodeId)}
-                      className={`px-2 py-0.5 rounded font-mono text-[11px] whitespace-nowrap flex items-center gap-1.5 ${
-                        selectedLogNodeId === nr.nodeId ? 'bg-white/15 text-white' : 'text-[#8ea3b3] hover:text-white'
-                      }`}
-                    >
-                      <span>{nr.nodeLabel}</span>
-                      <span className="opacity-65 tabular-nums">({nr.logs.length})</span>
-                    </button>
-                  ))}
+                  Object.values(activeRun.nodeResults).map((nr) => {
+                    const itemCount = nr.itemCount ?? nr.items.length;
+                    return (
+                      <button
+                        key={nr.nodeId}
+                        type="button"
+                        onClick={() => setSelectedLogNodeId(nr.nodeId)}
+                        title={`${nr.nodeLabel}: ${itemCount} item(s) · ${nr.logs.length} log line(s)`}
+                        data-testid={`console-node-tab-${nr.nodeId}`}
+                        className={`px-2 py-0.5 rounded font-mono text-[11px] whitespace-nowrap flex items-center gap-1.5 ${
+                          selectedLogNodeId === nr.nodeId ? 'bg-white/15 text-white' : 'text-[#8ea3b3] hover:text-white'
+                        }`}
+                      >
+                        <span>{nr.nodeLabel}</span>
+                        <span className="opacity-65 tabular-nums">({itemCount})</span>
+                      </button>
+                    );
+                  })}
               </div>
               <div className="flex-1 overflow-y-auto px-3 py-2 font-mono text-[12px] leading-[1.55]">
                 {allLogs.length === 0 ? (

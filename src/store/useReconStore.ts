@@ -18,10 +18,10 @@ import {
   removeOfflineMutation,
 } from '../client/offlineQueue';
 import {
-  appendLocalWorkflowVersion,
   buildLocalWorkspaceSummary,
   createDefaultWorkflowSettings,
   createLocalWorkflowRecord,
+  createLocalWorkflowVersion,
   importLocalWorkflowRecord,
   loadLocalWorkspaceBlob,
   saveLocalWorkspaceBlob,
@@ -30,11 +30,13 @@ import { computeAutoLayout, getDownstreamSubgraph, validateAndPlanDag } from '..
 import { getNodePlugin } from '../shared/nodes';
 import { buildTemplates } from '../shared/templates';
 import { buildFullManualSetupScript, DEFAULT_SELECTED_TOOL_IDS, type SelectableToolInfo } from '../shared/onboardingLogic';
-import { SingleFlightWorkflowSaver, type SingleFlightSaveResult } from '../shared/workflowSync';
+import { SingleFlightWorkflowSaver, type SaveExecutionResult } from '../shared/workflowSync';
+import { computeCanonicalVersionHash, diffWorkflowSnapshots } from '../shared/versioning';
 import type {
   ActivityEntry,
   AuditEntry,
   ConnectionProbeReport,
+  DeploymentMode,
   LogEntry,
   OnboardingMode,
   OnboardingSession,
@@ -45,6 +47,7 @@ import type {
   ScopeConfig,
   ServerHealthSummary,
   ServerRecord,
+  StorageDiagnostics,
   WorkflowEdgeInstance,
   WorkflowGraph,
   WorkflowNodeInstance,
@@ -58,7 +61,7 @@ import type {
 } from '../shared/types';
 
 export type AppView = 'workspace' | 'workflow' | 'servers' | 'runs' | 'templates' | 'settings';
-export type WorkflowEditorTab = 'graph' | 'settings' | 'runs';
+export type WorkflowEditorTab = 'graph' | 'settings' | 'runs' | 'versions';
 export type EdgeLineStyle = 'straight' | 'curved';
 export type CloudSyncStatus = 'idle' | 'saving' | 'saved' | 'offline' | 'conflict';
 
@@ -70,6 +73,19 @@ function loadInitialEdgeStyle(): EdgeLineStyle {
     // Ignore storage unavailability
   }
   return 'straight';
+}
+
+function loadInitialDotIntensity(): number {
+  try {
+    const raw = window.localStorage.getItem('reconflow-dot-intensity');
+    if (raw !== null) {
+      const n = Number(raw);
+      if (Number.isFinite(n) && n >= 0 && n <= 100) return Math.round(n);
+    }
+  } catch {
+    // Ignore storage unavailability
+  }
+  return 50;
 }
 
 function loadInitialTheme(): 'dark' | 'light' {
@@ -121,6 +137,7 @@ export interface ConflictBannerState {
   message: string;
   previousVersionId: string | null;
   latestRevision: number;
+  overwrittenDraft?: WorkflowGraph | null;
 }
 
 class ApiError extends Error {
@@ -156,6 +173,7 @@ interface ReconStoreState {
   workflowTab: WorkflowEditorTab;
   theme: 'dark' | 'light';
   edgeStyle: EdgeLineStyle;
+  dotIntensity: number;
   commandPaletteOpen: boolean;
   newWorkflowModalOpen: boolean;
   importWorkflowModalOpen: boolean;
@@ -172,8 +190,10 @@ interface ReconStoreState {
   allowMockTransport: boolean;
   user: WorkspaceUser | null;
 
-  // Automatic Cloud Sync Status
+  // Automatic Cloud / Self-Hosted Sync Status
   backendAvailable: boolean;
+  deploymentMode: DeploymentMode;
+  storageInfo: StorageDiagnostics | null;
   syncStatus: CloudSyncStatus;
   lastSavedAt: string | null;
   pendingOfflineCount: number;
@@ -200,11 +220,12 @@ interface ReconStoreState {
   transportMode: 'mock' | 'ssh';
   rateLimits: RateLimitDefaults;
 
-  // Undo / Redo & Version History (last 20 revisions per workflow)
+  // Undo / Redo & Immutable Version History
   past: HistoryEntry[];
   future: HistoryEntry[];
   clipboardNode: WorkflowNodeInstance | null;
   cloudHistoryOpen: boolean;
+  focusedVersionId: string | null;
   workflowVersions: WorkflowVersionRecord[];
   workflowVersionsLoading: boolean;
 
@@ -226,8 +247,10 @@ interface ReconStoreState {
   // Actions
   setView: (v: AppView) => void;
   setWorkflowTab: (tab: WorkflowEditorTab) => void;
+  setFocusedVersionId: (versionId: string | null) => void;
   setTheme: (t: 'dark' | 'light') => void;
   setEdgeStyle: (style: EdgeLineStyle) => void;
+  setDotIntensity: (intensity: number) => void;
   setCommandPaletteOpen: (open: boolean) => void;
   setNewWorkflowModalOpen: (open: boolean) => void;
   setImportWorkflowModalOpen: (open: boolean) => void;
@@ -235,6 +258,7 @@ interface ReconStoreState {
   setCloudHistoryOpen: (open: boolean) => void;
   dismissRecoveryBanner: () => void;
   dismissConflictBanner: () => void;
+  keepLocalDraftAfterConflict: () => Promise<void>;
   requestWorkflowExit: (target: AppView) => void;
   setToast: (toast: { kind: 'ok' | 'err' | 'info'; message: string } | null) => void;
   setConsoleOpen: (open: boolean) => void;
@@ -252,14 +276,16 @@ interface ReconStoreState {
   refreshWorkspaceSummary: () => Promise<void>;
   getRecoveryLink: () => string | null;
   rotateRecoveryKey: () => Promise<string>;
+  downloadWorkspaceBackup: () => Promise<void>;
   flushOfflineQueue: () => Promise<void>;
 
   // Multi-Workflow Workspace Actions
   openWorkflow: (
     workflowId: string,
     tab?: WorkflowEditorTab,
-    opts?: { openVersions?: boolean },
+    opts?: { openVersions?: boolean; focusVersionId?: string | null },
   ) => Promise<void>;
+  openWorkflowVersion: (workflowId: string, versionId?: string | null) => Promise<void>;
   createWorkflow: (input: {
     name: string;
     description?: string;
@@ -275,11 +301,20 @@ interface ReconStoreState {
   deleteWorkflow: (workflowId: string) => Promise<void>;
   saveWorkflowSettings: (
     workflowId: string,
-    payload: { name?: string; description?: string; targetLabel?: string; settings: WorkflowSettings },
+    payload: {
+      name?: string;
+      description?: string;
+      targetLabel?: string;
+      settings: WorkflowSettings;
+      applyDefaultServerToNodes?: boolean;
+    },
     opts?: { silent?: boolean },
   ) => Promise<void>;
   loadWorkflowVersions: (workflowId: string) => Promise<void>;
+  createWorkflowCheckpoint: (workflowId: string, label?: string | null) => Promise<WorkflowVersionRecord | null>;
+  renameWorkflowVersion: (workflowId: string, versionId: string, label: string | null) => Promise<void>;
   restoreWorkflowVersion: (workflowId: string, versionId: string) => Promise<void>;
+  duplicateWorkflowFromVersion: (workflowId: string, versionId: string) => Promise<WorkflowGraph | null>;
   runWorkflowById: (workflowId: string, opts?: { skipNextScheduledRun?: boolean }) => Promise<void>;
   pauseRunById: (runId: string) => Promise<void>;
   resumeRunById: (runId: string) => Promise<void>;
@@ -293,6 +328,7 @@ interface ReconStoreState {
   updateNodeServer: (nodeId: string, serverId: string | null) => void;
   updateNodeLabel: (nodeId: string, label: string) => void;
   deleteNode: (nodeId: string) => void;
+  deleteEdge: (edgeId: string) => void;
   copySelectedNode: () => void;
   pasteNode: () => void;
   undo: () => void;
@@ -566,16 +602,13 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
     return queued;
   };
 
-  const syncCurrentStateToLocalStorage = (versionWf?: WorkflowGraph) => {
+  const syncCurrentStateToLocalStorage = (overrideVersionsByWf?: Record<string, WorkflowVersionRecord[]>) => {
     const st = get();
     const wsId = st.workspaceId;
     if (!wsId) return;
     const createdAt = st.workspace?.createdAt ?? new Date().toISOString();
     const prevBlob = loadLocalWorkspaceBlob(wsId, createdAt);
-    const nextVersions = { ...prevBlob.workflowVersions };
-    if (versionWf) {
-      nextVersions[versionWf.id] = appendLocalWorkflowVersion(nextVersions[versionWf.id] ?? [], versionWf);
-    }
+    const nextVersions = overrideVersionsByWf ?? prevBlob.workflowVersions;
     saveLocalWorkspaceBlob(wsId, {
       workspace: st.workspace ?? { id: wsId, name: 'Recon workspace', ownerId: wsId, createdAt },
       workflows: st.workflows,
@@ -620,8 +653,6 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
         const incoming = data.workflow;
         const cur = get().workflow;
         const nextWorkflows = [incoming, ...get().workflows.filter((w) => w.id !== incoming.id)];
-        // Like n8n live session sync: if this tab has NO unsaved local edits for this workflow,
-        // silently fast-forward to the newest revision so switching tabs never triggers a 409!
         if (cur && cur.id === incoming.id && !workflowSaver.isDirty(incoming.id)) {
           workflowSaver.markSynced(incoming);
           set({
@@ -640,21 +671,28 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
     }
   };
 
-  const persistWorkflowToCloud = async (wf: WorkflowGraph, seqAtStart: number): Promise<SingleFlightSaveResult> => {
+  const persistWorkflowToCloud = async (wf: WorkflowGraph, seqAtStart: number): Promise<SaveExecutionResult> => {
     const wsId = get().workspaceId;
     if (!wsId) return {};
     const queueKey = `workflow:${wf.id}`;
+    const draftRev = wf.draftRevision ?? wf.revision ?? 1;
+    // Draft save ONLY — never requests or creates a WorkflowVersion row
     const body = {
       ...wf,
-      expectedRevision: wf.revision ?? 1,
+      expectedRevision: draftRev,
       clientTabId: CLIENT_TAB_ID,
-      recordVersion: true,
-      versionLabel: 'Autosave',
     };
 
     if (!get().backendAvailable) {
       const now = new Date().toISOString();
-      const updatedWf: WorkflowGraph = { ...wf, revision: (wf.revision ?? 1) + 1, updatedAt: now };
+      const nextRev = draftRev + 1;
+      const updatedWf: WorkflowGraph = {
+        ...wf,
+        revision: nextRev,
+        draftRevision: nextRev,
+        updatedAt: now,
+        draftUpdatedAt: now,
+      };
       const nextWorkflows = [updatedWf, ...get().workflows.filter((w) => w.id !== updatedWf.id)];
       const computed = buildLocalWorkspaceSummary(nextWorkflows, get().servers, get().runs);
       const cur = get().workflow;
@@ -663,7 +701,7 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
           cur && cur.id === updatedWf.id
             ? seqAtStart === workflowSaver.getMutationSeq()
               ? updatedWf
-              : { ...cur, revision: updatedWf.revision, updatedAt: now }
+              : { ...cur, revision: nextRev, draftRevision: nextRev, updatedAt: now, draftUpdatedAt: now }
             : cur,
         workflows: nextWorkflows,
         workspaceSummary: computed.summary,
@@ -672,7 +710,7 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
         lastSavedAt: now,
         conflictBanner: null,
       });
-      syncCurrentStateToLocalStorage(updatedWf);
+      syncCurrentStateToLocalStorage();
       broadcastWorkflowSynced(updatedWf);
       return { savedWorkflow: updatedWf };
     }
@@ -693,12 +731,14 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
       return { offline: true };
     }
 
-    set({ syncStatus: 'saving' });
     try {
       const res = await apiFetch<{ workflow: WorkflowGraph; summary: WorkflowSummary }>(
         `/api/workflows/${encodeURIComponent(wf.id)}`,
         {
           method: 'PUT',
+          headers: {
+            'If-Match': String(draftRev),
+          },
           body: JSON.stringify(body),
         },
         getAuth(),
@@ -708,13 +748,18 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
       const remaining = await refreshPendingOfflineCount();
 
       const cur = get().workflow;
-      // Preserve newer local edits if user kept typing while request was in flight,
-      // while adopting the fresh server revision so the follow-up drain matches cleanly.
+      const savedRev = res.workflow.draftRevision ?? res.workflow.revision ?? 1;
       const updatedCurrent =
         cur && cur.id === res.workflow.id
           ? seqAtStart === workflowSaver.getMutationSeq()
             ? res.workflow
-            : { ...cur, revision: res.workflow.revision, updatedAt: res.workflow.updatedAt }
+            : {
+                ...cur,
+                revision: savedRev,
+                draftRevision: savedRev,
+                updatedAt: res.workflow.updatedAt,
+                draftUpdatedAt: res.workflow.draftUpdatedAt ?? res.workflow.updatedAt,
+              }
           : cur;
 
       set({
@@ -732,19 +777,19 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) {
         const latest = err.payload.latestWorkflow as WorkflowGraph | undefined;
-        const previousVersionId =
-          typeof err.payload.previousVersionId === 'string' ? err.payload.previousVersionId : null;
         await removeOfflineMutation(queueKey);
         await refreshPendingOfflineCount();
         if (latest) {
+          const latestRev = latest.draftRevision ?? latest.revision ?? 1;
           set({
             workflow: latest,
             workflows: [latest, ...get().workflows.filter((w) => w.id !== latest.id)],
             syncStatus: 'conflict',
             conflictBanner: {
-              message: `Updated in another tab (Rev ${latest.revision ?? 1}) — keeping newest version.`,
-              previousVersionId,
-              latestRevision: latest.revision ?? 1,
+              message: `Draft updated in another tab — loaded the newest draft (no version was created).`,
+              previousVersionId: null,
+              latestRevision: latestRev,
+              overwrittenDraft: structuredClone(wf),
             },
           });
         }
@@ -768,18 +813,57 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
     }
   };
 
+  // Calmer autosave: 2s debounce after last edit, 15s maxWait during continuous editing,
+  // and "Saving…" indicator ONLY if request takes > 400ms (zero flicker).
   const workflowSaver = new SingleFlightWorkflowSaver({
-    debounceMs: 800,
+    debounceMs: 2000,
+    maxWaitMs: 15_000,
+    savingIndicatorDelayMs: 400,
     getCurrentWorkflow: () => get().workflow,
     performSave: persistWorkflowToCloud,
+    onSavingIndicatorChange: (visible) => {
+      if (visible) {
+        set({ syncStatus: 'saving' });
+      }
+    },
   });
 
   const scheduleWorkflowAutosave = () => {
     const wf = get().workflow;
     if (!wf) return;
     workflowSaver.schedule();
-    if (workflowSaver.isDirty(wf.id)) {
-      set({ syncStatus: 'saving' });
+  };
+
+  const flushDraftOnPageUnload = () => {
+    const wf = get().workflow;
+    if (!wf || !workflowSaver.isDirty(wf.id)) return;
+    if (!get().backendAvailable) {
+      syncCurrentStateToLocalStorage();
+      return;
+    }
+    const auth = getAuth();
+    const draftRev = wf.draftRevision ?? wf.revision ?? 1;
+    const payload = JSON.stringify({
+      ...wf,
+      expectedRevision: draftRev,
+      clientTabId: CLIENT_TAB_ID,
+    });
+    try {
+      void fetch(apiUrl(`/api/workflows/${encodeURIComponent(wf.id)}`), {
+        method: 'PUT',
+        keepalive: true,
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'ReconFlow',
+          'X-ReconFlow-Tab-Id': CLIENT_TAB_ID,
+          'If-Match': String(draftRev),
+          ...(auth.workspaceId ? { 'X-ReconFlow-Workspace': auth.workspaceId } : {}),
+          ...(auth.authVerifier ? { Authorization: `Bearer ${auth.authVerifier}` } : {}),
+        },
+        body: payload,
+      });
+    } catch {
+      // ignore unload network errors
     }
   };
 
@@ -929,6 +1013,7 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
     workflowTab: 'graph',
     theme: initialTheme,
     edgeStyle: loadInitialEdgeStyle(),
+    dotIntensity: loadInitialDotIntensity(),
     commandPaletteOpen: false,
     newWorkflowModalOpen: false,
     importWorkflowModalOpen: false,
@@ -945,6 +1030,8 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
     user: null,
 
     backendAvailable: true,
+    deploymentMode: 'cloud',
+    storageInfo: null,
     syncStatus: 'idle',
     lastSavedAt: null,
     pendingOfflineCount: 0,
@@ -983,6 +1070,7 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
     future: [],
     clipboardNode: null,
     cloudHistoryOpen: false,
+    focusedVersionId: null,
     workflowVersions: [],
     workflowVersionsLoading: false,
 
@@ -1000,6 +1088,9 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
     selectedLogNodeId: 'all',
 
     setView: (view) => {
+      if (get().view === 'workflow' && view !== 'workflow') {
+        void get().flushWorkflowAutosaveNow();
+      }
       set({ view });
       if (view === 'workflow' && get().workflow) {
         const tab = get().workflowTab;
@@ -1009,12 +1100,20 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
       }
     },
     setWorkflowTab: (workflowTab) => {
+      const prevTab = get().workflowTab;
+      if (prevTab === 'graph' && workflowTab !== 'graph') {
+        void get().flushWorkflowAutosaveNow();
+      }
       set({ workflowTab });
       const wf = get().workflow;
       if (wf && get().view === 'workflow') {
         updateUrlHash(workflowTab === 'graph' ? `#workflow/${wf.id}` : `#workflow/${wf.id}/${workflowTab}`);
+        if (workflowTab === 'versions' || workflowTab === 'settings') {
+          void get().loadWorkflowVersions(wf.id);
+        }
       }
     },
+    setFocusedVersionId: (focusedVersionId) => set({ focusedVersionId }),
     setTheme: (theme) => {
       applyThemeToDom(theme);
       try {
@@ -1033,16 +1132,25 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
       set({ edgeStyle });
       showToast('info', `Connector style switched to ${edgeStyle === 'curved' ? 'curved' : 'straight'} lines`);
     },
+    setDotIntensity: (intensity) => {
+      const clamped = Math.max(0, Math.min(100, Math.round(intensity)));
+      try {
+        window.localStorage.setItem('reconflow-dot-intensity', String(clamped));
+      } catch {
+        // Ignore storage unavailability
+      }
+      set({ dotIntensity: clamped });
+    },
     setCommandPaletteOpen: (commandPaletteOpen) => set({ commandPaletteOpen }),
     setNewWorkflowModalOpen: (newWorkflowModalOpen) => set({ newWorkflowModalOpen }),
     setImportWorkflowModalOpen: (importWorkflowModalOpen) => set({ importWorkflowModalOpen }),
     setJsEditorNodeId: (jsEditorNodeId) => set({ jsEditorNodeId }),
     setCloudHistoryOpen: (cloudHistoryOpen) => {
-      set({ cloudHistoryOpen });
-      const wf = get().workflow;
-      if (cloudHistoryOpen && wf) {
-        void get().loadWorkflowVersions(wf.id);
+      // Legacy trigger now navigates directly to the dedicated Versions tab
+      if (cloudHistoryOpen && get().workflow) {
+        get().setWorkflowTab('versions');
       }
+      set({ cloudHistoryOpen: false });
     },
     dismissRecoveryBanner: () => {
       const { workspaceId, recoveryKey } = get();
@@ -1061,8 +1169,24 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
         conflictBanner: null,
         syncStatus: state.syncStatus === 'conflict' ? 'saved' : state.syncStatus,
       })),
+    keepLocalDraftAfterConflict: async () => {
+      const banner = get().conflictBanner;
+      const current = get().workflow;
+      if (!banner?.overwrittenDraft || !current) return;
+      const mergedDraft: WorkflowGraph = {
+        ...structuredClone(banner.overwrittenDraft),
+        revision: current.draftRevision ?? current.revision ?? banner.latestRevision,
+        draftRevision: current.draftRevision ?? current.revision ?? banner.latestRevision,
+      };
+      set({
+        workflow: mergedDraft,
+        conflictBanner: null,
+      });
+      workflowSaver.schedule();
+      await workflowSaver.flushNow();
+      showToast('ok', 'Kept your local draft and synced to cloud');
+    },
     requestWorkflowExit: (target) => {
-      // Automatic cloud save flushes silently — no save/discard prompt required
       void get().flushWorkflowAutosaveNow();
       get().setView(target);
     },
@@ -1189,9 +1313,11 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
       if (hash.startsWith('workflow/')) {
         const parts = hash.split('/');
         const wfId = parts[1];
-        const subTab = parts[2] === 'settings' || parts[2] === 'runs' ? parts[2] : 'graph';
+        const subTab: WorkflowEditorTab =
+          parts[2] === 'settings' || parts[2] === 'runs' || parts[2] === 'versions' ? parts[2] : 'graph';
+        const focusVer = parts[2] === 'versions' && parts[3] ? parts[3] : null;
         if (wfId) {
-          await get().openWorkflow(wfId, subTab);
+          await get().openWorkflow(wfId, subTab, { focusVersionId: focusVer });
         }
         return;
       }
@@ -1234,6 +1360,17 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
             void get().flushOfflineQueue();
           }
         });
+        window.addEventListener('blur', () => {
+          void get().flushWorkflowAutosaveNow();
+        });
+        document.addEventListener('visibilitychange', () => {
+          if (document.visibilityState === 'hidden') {
+            void get().flushWorkflowAutosaveNow();
+          }
+        });
+        window.addEventListener('pagehide', () => {
+          flushDraftOnPageUnload();
+        });
       }
 
       const fetchBootstrapFor = async (workspaceId: string, authVerifier: string) =>
@@ -1248,6 +1385,8 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
           auditLogs: AuditEntry[];
           templates: WorkflowTemplate[];
           allowMockTransport?: boolean;
+          deploymentMode?: DeploymentMode;
+          storage?: StorageDiagnostics;
         }>('/api/bootstrap', {}, { workspaceId, authVerifier });
 
       // Step 0: Always guarantee a valid local recovery key & workspace ID first
@@ -1340,6 +1479,8 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
         const wf = bootstrapData.workflows[0] ?? null;
         set({
           backendAvailable: true,
+          deploymentMode: bootstrapData.deploymentMode ?? 'cloud',
+          storageInfo: bootstrapData.storage ?? null,
           workspaceId: ensuredWsId,
           recoveryKey: ensuredKey,
           authVerifier: ensuredVerifier,
@@ -1381,6 +1522,8 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
         const wf = localBlob.workflows[0] ?? null;
         set({
           backendAvailable: false,
+          deploymentMode: 'cloud',
+          storageInfo: null,
           workspaceId: ensuredWsId,
           recoveryKey: ensuredKey,
           authVerifier: ensuredVerifier,
@@ -1494,7 +1637,35 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
       return newKey;
     },
 
+    downloadWorkspaceBackup: async () => {
+      if (!get().backendAvailable) {
+        showToast('err', 'Workspace backup export requires a running ReconFlow server.');
+        return;
+      }
+      try {
+        const backup = await apiFetch<Record<string, unknown>>(
+          '/api/workspace/backup',
+          {},
+          getAuth(),
+        );
+        const dateStamp = new Date().toISOString().slice(0, 10);
+        const blob = new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `reconflow-workspace-backup-${dateStamp}.json`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+        showToast('ok', 'Downloaded workspace JSON backup from server.');
+      } catch (err) {
+        showToast('err', err instanceof Error ? err.message : 'Failed to export workspace backup.');
+      }
+    },
+
     openWorkflow: async (workflowId, tab = 'graph', opts) => {
+      const targetTab: WorkflowEditorTab = opts?.openVersions ? 'versions' : tab;
       if (!get().backendAvailable) {
         const found = get().workflows.find((w) => w.id === workflowId);
         if (!found) {
@@ -1511,16 +1682,16 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
           conflictBanner: null,
           activeRun: wfRuns[0] ?? null,
           view: 'workflow',
-          workflowTab: tab,
+          workflowTab: targetTab,
+          focusedVersionId: opts?.focusVersionId ?? null,
         });
-        updateUrlHash(tab === 'graph' ? `#workflow/${workflowId}` : `#workflow/${workflowId}/${tab}`);
-        if (opts?.openVersions) {
-          get().setCloudHistoryOpen(true);
+        updateUrlHash(targetTab === 'graph' ? `#workflow/${workflowId}` : `#workflow/${workflowId}/${targetTab}`);
+        if (targetTab === 'versions' || targetTab === 'settings') {
+          await get().loadWorkflowVersions(workflowId);
         }
         return;
       }
       try {
-        // Flush any dirty changes on the previously open workflow cleanly before switching
         if (get().workflow && get().workflow!.id !== workflowId) {
           await workflowSaver.flushNow();
         }
@@ -1544,18 +1715,23 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
             ...get().runs.filter((r) => !res.runs.some((nr) => nr.id === r.id)),
           ],
           view: 'workflow',
-          workflowTab: tab,
+          workflowTab: targetTab,
+          focusedVersionId: opts?.focusVersionId ?? null,
         });
-        updateUrlHash(tab === 'graph' ? `#workflow/${workflowId}` : `#workflow/${workflowId}/${tab}`);
+        updateUrlHash(targetTab === 'graph' ? `#workflow/${workflowId}` : `#workflow/${workflowId}/${targetTab}`);
         if (latest && (latest.status === 'running' || latest.status === 'paused' || latest.status === 'queued')) {
           attachRunStream(latest.id);
         }
-        if (opts?.openVersions) {
-          get().setCloudHistoryOpen(true);
+        if (targetTab === 'versions' || targetTab === 'settings') {
+          await get().loadWorkflowVersions(workflowId);
         }
       } catch (err) {
         showToast('err', err instanceof Error ? err.message : 'Unable to open workflow');
       }
+    },
+
+    openWorkflowVersion: async (workflowId, versionId = null) => {
+      await get().openWorkflow(workflowId, 'versions', { focusVersionId: versionId });
     },
 
     createWorkflow: async (input) => {
@@ -1572,7 +1748,7 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
           syncStatus: 'saved',
           lastSavedAt: new Date().toISOString(),
         });
-        syncCurrentStateToLocalStorage(wf);
+        syncCurrentStateToLocalStorage();
         showToast('ok', `Created workflow "${wf.name}"`);
         return wf;
       }
@@ -1607,7 +1783,7 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
           syncStatus: 'saved',
           lastSavedAt: new Date().toISOString(),
         });
-        syncCurrentStateToLocalStorage(workflow);
+        syncCurrentStateToLocalStorage();
         showToast('ok', `Imported workflow "${workflow.name}" (server bindings reset)`);
         return { workflow, unknownNodeTypes };
       }
@@ -1641,8 +1817,10 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
           id: `wf-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
           name: `${orig.name} (copy)`,
           revision: 1,
+          draftRevision: 1,
           createdAt: now,
           updatedAt: now,
+          draftUpdatedAt: now,
           archivedAt: null,
         };
         const nextWorkflows = [copy, ...get().workflows];
@@ -1654,7 +1832,7 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
           syncStatus: 'saved',
           lastSavedAt: now,
         });
-        syncCurrentStateToLocalStorage(copy);
+        syncCurrentStateToLocalStorage();
         showToast('ok', `Duplicated "${copy.name}"`);
         return;
       }
@@ -1773,16 +1951,30 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
           return;
         }
         const now = new Date().toISOString();
+        const prevDefaultServerId = existing.settings?.defaultServerId ?? null;
         const nextSettings: WorkflowSettings = {
           ...(existing.settings ?? createDefaultWorkflowSettings(existing.targetLabel ?? '')),
           ...(payload.settings ?? {}),
         };
+        const nextDefaultServerId = nextSettings.defaultServerId || null;
+        const overwriteAllNodes = Boolean(
+          nextDefaultServerId && (payload.applyDefaultServerToNodes || nextDefaultServerId !== prevDefaultServerId),
+        );
+        const nextNodes = nextDefaultServerId
+          ? existing.nodes.map((n) => {
+              const plugin = getNodePlugin(n.data.type);
+              if (!plugin?.requiresServer) return n;
+              if (!overwriteAllNodes && n.data.serverId) return n;
+              return { ...n, data: { ...n.data, serverId: nextDefaultServerId } };
+            })
+          : existing.nodes;
         const updatedWf: WorkflowGraph = {
           ...existing,
           name: payload.name ?? existing.name,
           description: payload.description ?? existing.description,
           targetLabel: payload.targetLabel ?? existing.targetLabel,
-          settings: nextSettings,
+          nodes: nextNodes,
+          settings: { ...nextSettings, defaultServerId: nextDefaultServerId },
           scope: {
             ...existing.scope,
             inScope: nextSettings.scopeIn,
@@ -1805,7 +1997,7 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
           syncStatus: 'saved',
           lastSavedAt: now,
         });
-        syncCurrentStateToLocalStorage(updatedWf);
+        syncCurrentStateToLocalStorage();
         if (!opts?.silent) {
           showToast('ok', `Saved settings for "${updatedWf.name}"`);
         }
@@ -1813,7 +2005,6 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
       }
 
       try {
-        // Ensure any pending/in-flight graph autosave finishes before saving settings so they never race
         await workflowSaver.flushNow();
         const res = await apiFetch<{ workflow: WorkflowGraph; summary: WorkflowSummary }>(
           `/api/workflows/${encodeURIComponent(workflowId)}/settings`,
@@ -1865,7 +2056,19 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
           return;
         }
         const blob = loadLocalWorkspaceBlob(wsId, get().workspace?.createdAt ?? new Date().toISOString());
-        set({ workflowVersions: blob.workflowVersions[workflowId] ?? [], workflowVersionsLoading: false });
+        const rawList = blob.workflowVersions[workflowId] ?? [];
+        const enriched = rawList.map((ver, idx) => {
+          const snap = ver.snapshot ?? ver.graph;
+          const prevSnap = rawList[idx + 1]?.snapshot ?? rawList[idx + 1]?.graph ?? null;
+          return {
+            ...ver,
+            number: ver.number ?? ver.revision ?? rawList.length - idx,
+            createdBy: ver.createdBy ?? 'manual',
+            hash: ver.hash || (snap ? computeCanonicalVersionHash(snap) : ''),
+            changeSummary: snap ? diffWorkflowSnapshots(prevSnap, snap).summary : ver.changeSummary,
+          };
+        });
+        set({ workflowVersions: enriched, workflowVersionsLoading: false });
         return;
       }
       set({ workflowVersionsLoading: true });
@@ -1881,26 +2084,93 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
       }
     },
 
+    createWorkflowCheckpoint: async (workflowId, label = null) => {
+      await workflowSaver.flushNow();
+      if (!get().backendAvailable) {
+        const wsId = get().workspaceId;
+        const wf = get().workflows.find((w) => w.id === workflowId) ?? get().workflow;
+        if (!wsId || !wf) return null;
+        const blob = loadLocalWorkspaceBlob(wsId, get().workspace?.createdAt ?? new Date().toISOString());
+        const existing = blob.workflowVersions[workflowId] ?? [];
+        const hash = computeCanonicalVersionHash(wf);
+        const { version, list } = createLocalWorkflowVersion(existing, wf, 'manual', hash, label);
+        syncCurrentStateToLocalStorage({ ...blob.workflowVersions, [workflowId]: list });
+        await get().loadWorkflowVersions(workflowId);
+        showToast('ok', `Created checkpoint v${version.number}${version.label ? ` — ${version.label}` : ''}`);
+        return version;
+      }
+      const res = await apiFetch<{ version: WorkflowVersionRecord; versions: WorkflowVersionRecord[] }>(
+        `/api/workflows/${encodeURIComponent(workflowId)}/versions`,
+        { method: 'POST', body: JSON.stringify({ label }) },
+        getAuth(),
+      );
+      set({ workflowVersions: res.versions });
+      showToast('ok', `Created checkpoint v${res.version.number}${res.version.label ? ` — ${res.version.label}` : ''}`);
+      return res.version;
+    },
+
+    renameWorkflowVersion: async (workflowId, versionId, label) => {
+      if (!get().backendAvailable) {
+        const wsId = get().workspaceId;
+        if (!wsId) return;
+        const blob = loadLocalWorkspaceBlob(wsId, get().workspace?.createdAt ?? new Date().toISOString());
+        const existing = blob.workflowVersions[workflowId] ?? [];
+        const updated = existing.map((v) =>
+          v.id === versionId ? { ...v, label: label && label.trim() ? label.trim() : null } : v,
+        );
+        syncCurrentStateToLocalStorage({ ...blob.workflowVersions, [workflowId]: updated });
+        await get().loadWorkflowVersions(workflowId);
+        showToast('ok', 'Version label updated');
+        return;
+      }
+      const res = await apiFetch<{ version: WorkflowVersionRecord; versions: WorkflowVersionRecord[] }>(
+        `/api/workflows/${encodeURIComponent(workflowId)}/versions/${encodeURIComponent(versionId)}`,
+        { method: 'PATCH', body: JSON.stringify({ label }) },
+        getAuth(),
+      );
+      set({ workflowVersions: res.versions });
+      showToast('ok', `Updated label for v${res.version.number}`);
+    },
+
     restoreWorkflowVersion: async (workflowId, versionId) => {
+      await workflowSaver.flushNow();
       if (!get().backendAvailable) {
         const wsId = get().workspaceId;
         if (!wsId) return;
         const blob = loadLocalWorkspaceBlob(wsId, get().workspace?.createdAt ?? new Date().toISOString());
         const versions = blob.workflowVersions[workflowId] ?? [];
         const match = versions.find((v) => v.id === versionId);
-        if (!match?.graph) {
+        const snap = match?.snapshot ?? match?.graph;
+        if (!match || !snap) {
           showToast('err', 'Version snapshot is unavailable.');
           return;
         }
+        const curWf = get().workflows.find((w) => w.id === workflowId) ?? get().workflow;
+        let nextList = versions;
+        let createdSafety = false;
+        if (curWf) {
+          const curHash = computeCanonicalVersionHash(curWf);
+          const alreadyExists = versions.some((v) => v.hash === curHash);
+          if (!alreadyExists) {
+            const safety = createLocalWorkflowVersion(versions, curWf, 'restore', curHash, 'Before restore');
+            nextList = safety.list;
+            createdSafety = true;
+          }
+        }
         const now = new Date().toISOString();
-        const curWf = get().workflows.find((w) => w.id === workflowId);
+        const nextRev = (curWf?.draftRevision ?? curWf?.revision ?? 1) + 1;
         const restored: WorkflowGraph = {
-          ...structuredClone(match.graph),
-          revision: (curWf?.revision ?? match.revision) + 1,
+          ...structuredClone(snap),
+          id: workflowId,
+          name: curWf?.name ?? snap.name,
+          revision: nextRev,
+          draftRevision: nextRev,
           updatedAt: now,
+          draftUpdatedAt: now,
         };
         const nextWorkflows = [restored, ...get().workflows.filter((w) => w.id !== workflowId)];
         const computed = buildLocalWorkspaceSummary(nextWorkflows, get().servers, get().runs);
+        workflowSaver.markSynced(restored);
         set({
           workflow: get().workflow?.id === workflowId ? restored : get().workflow,
           workflows: nextWorkflows,
@@ -1910,29 +2180,90 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
           syncStatus: 'saved',
           lastSavedAt: now,
         });
-        syncCurrentStateToLocalStorage(restored);
+        syncCurrentStateToLocalStorage({ ...blob.workflowVersions, [workflowId]: nextList });
         await get().loadWorkflowVersions(workflowId);
-        showToast('ok', `Restored workflow to revision ${restored.revision ?? ''}`);
+        showToast(
+          'ok',
+          createdSafety
+            ? `Restored v${match.number} as draft (saved previous draft as "Before restore")`
+            : `Restored v${match.number} as draft`,
+        );
         return;
       }
-      await workflowSaver.waitForIdle();
-      const res = await apiFetch<{ workflow: WorkflowGraph; summary: WorkflowSummary }>(
+      const res = await apiFetch<{
+        workflow: WorkflowGraph;
+        safetyCheckpoint: WorkflowVersionRecord | null;
+        versions: WorkflowVersionRecord[];
+        summary: WorkflowSummary;
+      }>(
         `/api/workflows/${encodeURIComponent(workflowId)}/versions/${encodeURIComponent(versionId)}/restore`,
         { method: 'POST' },
         getAuth(),
       );
       workflowSaver.markSynced(res.workflow);
       broadcastWorkflowSynced(res.workflow);
+      const restoredTarget = res.versions.find((v) => v.id === versionId);
       set({
         workflow: get().workflow?.id === workflowId ? res.workflow : get().workflow,
         workflows: [res.workflow, ...get().workflows.filter((w) => w.id !== workflowId)],
         workflowSummaries: get().workflowSummaries.map((w) => (w.id === workflowId ? res.summary : w)),
+        workflowVersions: res.versions,
         conflictBanner: null,
         syncStatus: 'saved',
         lastSavedAt: new Date().toISOString(),
       });
-      await get().loadWorkflowVersions(workflowId);
-      showToast('ok', `Restored workflow to revision ${res.workflow.revision ?? ''}`);
+      showToast(
+        'ok',
+        res.safetyCheckpoint
+          ? `Restored v${restoredTarget?.number ?? ''} as draft (saved previous draft as v${res.safetyCheckpoint.number} "Before restore")`
+          : `Restored v${restoredTarget?.number ?? ''} as draft`,
+      );
+    },
+
+    duplicateWorkflowFromVersion: async (workflowId, versionId) => {
+      if (!get().backendAvailable) {
+        const wsId = get().workspaceId;
+        if (!wsId) return null;
+        const blob = loadLocalWorkspaceBlob(wsId, get().workspace?.createdAt ?? new Date().toISOString());
+        const match = (blob.workflowVersions[workflowId] ?? []).find((v) => v.id === versionId);
+        const snap = match?.snapshot ?? match?.graph;
+        if (!match || !snap) return null;
+        const now = new Date().toISOString();
+        const copy: WorkflowGraph = {
+          ...structuredClone(snap),
+          id: `wf-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+          name: `${snap.name} (v${match.number} copy)`,
+          revision: 1,
+          draftRevision: 1,
+          createdAt: now,
+          updatedAt: now,
+          draftUpdatedAt: now,
+          archivedAt: null,
+        };
+        const nextWorkflows = [copy, ...get().workflows];
+        const computed = buildLocalWorkspaceSummary(nextWorkflows, get().servers, get().runs);
+        set({
+          workflows: nextWorkflows,
+          workspaceSummary: computed.summary,
+          workflowSummaries: computed.workflowSummaries,
+          syncStatus: 'saved',
+          lastSavedAt: now,
+        });
+        syncCurrentStateToLocalStorage();
+        showToast('ok', `Duplicated v${match.number} as "${copy.name}"`);
+        return copy;
+      }
+      const res = await apiFetch<{ workflow: WorkflowGraph; summary: WorkflowSummary }>(
+        `/api/workflows/${encodeURIComponent(workflowId)}/versions/${encodeURIComponent(versionId)}/duplicate`,
+        { method: 'POST' },
+        getAuth(),
+      );
+      set({
+        workflows: [res.workflow, ...get().workflows],
+        workflowSummaries: [res.summary, ...get().workflowSummaries.filter((w) => w.id !== res.summary.id)],
+      });
+      showToast('ok', `Duplicated version as "${res.workflow.name}"`);
+      return res.workflow;
     },
 
     runWorkflowById: async (workflowId, opts) => {
@@ -1980,11 +2311,15 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
         if (get().workflow?.id === workflowId) {
           set({ activeRun: res.run });
           attachRunStream(res.run.id);
+          if (get().workflowTab === 'versions') {
+            void get().loadWorkflowVersions(workflowId);
+          }
         }
+        const verSuffix = res.run.versionNumber ? ` (v${res.run.versionNumber})` : '';
         if (skipNextScheduledRun && res.skippedScheduledAt) {
-          showToast('ok', `Started "${res.summary.name}" (next scheduled run skipped)`);
+          showToast('ok', `Started "${res.summary.name}"${verSuffix} (next scheduled run skipped)`);
         } else {
-          showToast('ok', `Started "${res.summary.name}"`);
+          showToast('ok', `Started "${res.summary.name}"${verSuffix}`);
         }
       } catch (err) {
         showToast('err', err instanceof Error ? err.message : 'Unable to start workflow');
@@ -2064,7 +2399,7 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
       if (!wf || !plugin) return;
       const id = `n-${Date.now().toString(36).slice(-4)}-${Math.floor(Math.random() * 90 + 10)}`;
       const defaultSrv = plugin.requiresServer
-        ? (wf.settings?.defaultServerId ?? get().servers[0]?.id ?? null)
+        ? (wf.settings?.defaultServerId || get().servers[0]?.id || null)
         : null;
       const idx = wf.nodes.length;
       const node: WorkflowNodeInstance = {
@@ -2116,6 +2451,14 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
       const edges = wf.edges.filter((e) => e.source !== nodeId && e.target !== nodeId);
       get().setNodesAndEdges(nodes, edges, true);
       if (get().selectedNodeId === nodeId) set({ selectedNodeId: null });
+    },
+
+    deleteEdge: (edgeId) => {
+      const wf = get().workflow;
+      if (!wf) return;
+      const edges = wf.edges.filter((e) => e.id !== edgeId);
+      if (edges.length === wf.edges.length) return;
+      get().setNodesAndEdges(wf.nodes, edges, true);
     },
 
     copySelectedNode: () => {
@@ -2293,6 +2636,7 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
         });
 
         attachRunStream(res.run.id);
+        void get().loadWorkflowVersions(latestWf.id);
       } catch (err) {
         showToast('err', err instanceof Error ? err.message : 'Unable to start workflow');
       }

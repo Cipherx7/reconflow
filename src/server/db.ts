@@ -3,8 +3,14 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import Database from 'better-sqlite3';
-import { encryptSecretEnvelope, decryptSecretEnvelope, computeCredentialFingerprint } from './crypto';
+import {
+  encryptSecretEnvelope,
+  decryptSecretEnvelope,
+  computeCredentialFingerprint,
+  getMasterKeySource,
+} from './crypto';
 import { buildTemplates } from '../shared/templates';
+import { getNodePlugin } from '../shared/nodes';
 import { computeItemCounts, computeWeightedRunProgress } from '../shared/progress';
 import { computeWorkflowFingerprint, evaluateRevisionConflict } from '../shared/workflowSync';
 import { computeCanonicalVersionHash, diffWorkflowSnapshots } from '../shared/versioning';
@@ -13,12 +19,14 @@ import type {
   ActivityEntry,
   ActivityType,
   AuditEntry,
+  DeploymentMode,
   NodeRunResult,
   RateLimitDefaults,
   RunCounts,
   RunRecord,
   ServerRecord,
   ServerStatus,
+  StorageDiagnostics,
   ToolVersionInfo,
   WorkflowGraph,
   WorkflowRunStatus,
@@ -176,12 +184,63 @@ export function normalizeWorkflowGraph(
   };
 }
 
+export interface ResolvedStorageConfig {
+  selfHosted: boolean;
+  deploymentMode: DeploymentMode;
+  dataDir: string;
+  dbPath: string;
+}
+
+export function isSelfHostedMode(env: NodeJS.ProcessEnv = process.env): boolean {
+  const raw = env.RECONFLOW_SELF_HOSTED?.trim().toLowerCase();
+  return raw === 'true' || raw === '1' || raw === 'yes';
+}
+
+export function resolveStorageConfig(env: NodeJS.ProcessEnv = process.env): ResolvedStorageConfig {
+  const selfHosted = isSelfHostedMode(env);
+  const explicitDb = env.RECONFLOW_DB_PATH?.trim();
+  const explicitDataDir = env.RECONFLOW_DATA_DIR?.trim();
+
+  if (explicitDb === ':memory:') {
+    return {
+      selfHosted,
+      deploymentMode: selfHosted ? 'self-hosted' : 'cloud',
+      dataDir: explicitDataDir ? path.resolve(explicitDataDir) : path.resolve(process.cwd(), 'data'),
+      dbPath: ':memory:',
+    };
+  }
+
+  const dataDir = explicitDataDir
+    ? path.resolve(explicitDataDir)
+    : explicitDb
+      ? path.dirname(path.resolve(explicitDb))
+      : path.resolve(process.cwd(), 'data');
+
+  const dbPath = explicitDb ? path.resolve(explicitDb) : path.join(dataDir, 'reconflow.sqlite');
+
+  return {
+    selfHosted,
+    deploymentMode: selfHosted ? 'self-hosted' : 'cloud',
+    dataDir,
+    dbPath,
+  };
+}
+
 export class ReconDatabase {
   private db: Database.Database;
   private lastEditorTabByWorkflow = new Map<string, string>();
+  private readonly selfHosted: boolean;
+  private actualDbPath = ':memory:';
+  private dataDir = '';
+  private persistent = false;
+  private walMode = false;
 
-  constructor(dbPath?: string) {
-    const preferredPath = dbPath ?? process.env.RECONFLOW_DB_PATH ?? './data/reconflow.sqlite';
+  constructor(dbPath?: string, options?: { selfHosted?: boolean }) {
+    const resolved = resolveStorageConfig();
+    this.selfHosted = options?.selfHosted ?? resolved.selfHosted;
+    const preferredPath = dbPath ?? resolved.dbPath;
+    this.dataDir =
+      preferredPath === ':memory:' ? resolved.dataDir : path.dirname(path.resolve(preferredPath));
     this.db = this.openDatabase(preferredPath);
     this.migrate();
   }
@@ -190,6 +249,9 @@ export class ReconDatabase {
     if (preferredPath === ':memory:') {
       const memDb = new Database(':memory:');
       memDb.pragma('foreign_keys = ON');
+      this.actualDbPath = ':memory:';
+      this.persistent = false;
+      this.walMode = false;
       return memDb;
     }
 
@@ -199,7 +261,13 @@ export class ReconDatabase {
       'reconflow',
       path.basename(preferredPath) || 'reconflow.sqlite',
     );
-    const candidates = primaryPath === fallbackPath ? [primaryPath] : [primaryPath, fallbackPath];
+    // In self-hosted / Docker mode, never silently fall back to ephemeral /tmp or :memory:
+    // because silent fallback would lose all saved workflows, versions, and runs on restart.
+    const candidates = this.selfHosted
+      ? [primaryPath]
+      : primaryPath === fallbackPath
+        ? [primaryPath]
+        : [primaryPath, fallbackPath];
 
     let lastError: unknown = null;
     for (const candidate of candidates) {
@@ -210,8 +278,13 @@ export class ReconDatabase {
           fs.mkdirSync(dir, { recursive: true });
         }
         instance = new Database(candidate);
-        instance.pragma('journal_mode = WAL');
+        const mode = String(instance.pragma('journal_mode = WAL', { simple: true }) ?? '').toLowerCase();
         instance.pragma('foreign_keys = ON');
+        instance.pragma('busy_timeout = 5000');
+        this.actualDbPath = candidate;
+        this.dataDir = dir;
+        this.persistent = true;
+        this.walMode = mode === 'wal';
         if (candidate !== primaryPath) {
           console.warn(
             `[ReconFlow] Could not open SQLite at ${primaryPath}; using writable fallback ${candidate}`,
@@ -228,12 +301,49 @@ export class ReconDatabase {
       }
     }
 
+    if (this.selfHosted) {
+      const reason = lastError instanceof Error ? lastError.message : String(lastError);
+      throw new Error(
+        `[ReconFlow] Self-hosted storage initialization failed for "${primaryPath}": ${reason}. ` +
+          `Ensure the persistent volume/directory is mounted and writable by the container user (e.g. chown -R 1001:1001 ./data).`,
+      );
+    }
+
     console.warn(
       `[ReconFlow] Could not open SQLite on disk (${lastError instanceof Error ? lastError.message : String(lastError)}); falling back to :memory:`,
     );
     const memDb = new Database(':memory:');
     memDb.pragma('foreign_keys = ON');
+    this.actualDbPath = ':memory:';
+    this.persistent = false;
+    this.walMode = false;
     return memDb;
+  }
+
+  getStorageDiagnostics(): StorageDiagnostics {
+    return {
+      deploymentMode: this.selfHosted ? 'self-hosted' : 'cloud',
+      engine: 'sqlite',
+      dbPath: this.actualDbPath,
+      dataDir: this.dataDir,
+      persistent: this.persistent,
+      walMode: this.walMode,
+      masterKeySource: getMasterKeySource(),
+    };
+  }
+
+  checkpointAndClose(): void {
+    try {
+      if (this.persistent && this.walMode && this.db.open) {
+        this.db.pragma('wal_checkpoint(TRUNCATE)');
+      }
+    } catch (err) {
+      console.warn('[ReconFlow] WAL checkpoint warning on shutdown:', err instanceof Error ? err.message : String(err));
+    } finally {
+      if (this.db.open) {
+        this.db.close();
+      }
+    }
   }
 
   private hasColumn(table: string, column: string): boolean {
@@ -1670,7 +1780,7 @@ export class ReconDatabase {
   ): WorkflowGraph {
     const servers = this.listServers(workspaceId);
     const primarySrv = servers[0]?.id ?? null;
-    const templates = buildTemplates(null, null);
+    const templates = buildTemplates(primarySrv, primarySrv);
     const tpl = input.templateId ? templates.find((t) => t.id === input.templateId) : undefined;
     const id = `wf-${crypto.randomUUID().slice(0, 8)}`;
     const now = new Date().toISOString();
@@ -1755,21 +1865,50 @@ export class ReconDatabase {
     workspaceId: string,
     workflowId: string,
     settings: WorkflowSettings,
-    extra?: { name?: string; description?: string; targetLabel?: string; clientTabId?: string },
+    extra?: {
+      name?: string;
+      description?: string;
+      targetLabel?: string;
+      clientTabId?: string;
+      applyDefaultServerToNodes?: boolean;
+    },
   ): WorkflowGraph | null {
     const existing = this.getWorkflow(workspaceId, workflowId);
     if (!existing) return null;
     const authorized = Boolean(settings.authorizedAckAt);
+    const prevDefaultServerId = existing.settings?.defaultServerId ?? null;
+    const nextDefaultServerId = settings.defaultServerId || null;
+    const overwriteAllNodes = Boolean(
+      nextDefaultServerId && (extra?.applyDefaultServerToNodes || nextDefaultServerId !== prevDefaultServerId),
+    );
+    const nextNodes = nextDefaultServerId
+      ? existing.nodes.map((n) => {
+          const plugin = getNodePlugin(n.data.type);
+          if (!plugin?.requiresServer) return n;
+          if (!overwriteAllNodes && n.data.serverId) return n;
+          return {
+            ...n,
+            data: {
+              ...n.data,
+              serverId: nextDefaultServerId,
+            },
+          };
+        })
+      : existing.nodes;
     const updated: WorkflowGraph = {
       ...existing,
       name: extra?.name?.trim() || existing.name,
       description: extra?.description !== undefined ? extra.description : existing.description,
       targetLabel: extra?.targetLabel !== undefined ? extra.targetLabel.trim() : existing.targetLabel,
-      settings,
+      nodes: nextNodes,
+      settings: {
+        ...settings,
+        defaultServerId: nextDefaultServerId,
+      },
       scope: {
         ...existing.scope,
-        inScope: [...settings.scopeIn],
-        outOfScope: [...settings.scopeOut],
+        inScope: Array.isArray(settings.scopeIn) ? [...settings.scopeIn] : [],
+        outOfScope: Array.isArray(settings.scopeOut) ? [...settings.scopeOut] : [],
         authorized,
         authorizedAt: settings.authorizedAckAt,
         authorizedBy: settings.authorizedAckBy,

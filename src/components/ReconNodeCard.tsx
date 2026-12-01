@@ -9,12 +9,11 @@ import { useReconStore } from '../store/useReconStore';
 function ReconNodeCardInner({ id, data, selected }: NodeProps) {
   const nodeData = data as unknown as WorkflowNodeData;
   const plugin = getNodePlugin(nodeData.type);
-  const servers = useReconStore((s) => s.servers);
-  const activeRun = useReconStore((s) => s.activeRun);
-
-  const runNode = activeRun?.nodeResults[id];
+  const runNode = useReconStore((s) => s.activeRun?.nodeResults[id]);
+  const server = useReconStore((s) =>
+    nodeData.serverId ? (s.servers.find((srv) => srv.id === nodeData.serverId) ?? null) : null,
+  );
   const status = runNode?.status ?? 'idle';
-  const server = nodeData.serverId ? servers.find((s) => s.id === nodeData.serverId) : null;
 
   let summary = plugin?.description ?? '';
   if (plugin) {

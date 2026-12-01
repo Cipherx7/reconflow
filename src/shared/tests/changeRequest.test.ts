@@ -325,27 +325,32 @@ test('Anonymous workspace starts empty, enforces 409 revision conflicts, retains
     assert.equal(testDb.listRuns(wsId).length, 0);
     assert.equal(testDb.listActivities(wsId).length, 0);
 
-    // Create a workflow and push 23 revisions -> retains at most 20 versions
+    // Create a workflow and push 23 draft saves -> 0 versions created automatically;
+    // creating 23 manual checkpoints retains at most 20 unreferenced checkpoints
     const wf = testDb.createWorkflow(wsId, { name: 'Alpha Recon', targetLabel: 'alpha.test' });
     let current = wf;
     for (let i = 1; i <= 23; i++) {
       current = testDb.saveWorkflow(
         wsId,
         { ...current, name: `Alpha Recon v${i}` },
-        { expectedRevision: current.revision ?? 1, recordVersion: true },
+        { expectedRevision: current.revision ?? 1 },
       );
     }
+    assert.equal(testDb.listWorkflowVersions(wsId, wf.id).length, 0, 'Autosave must not create version rows');
 
+    for (let i = 1; i <= 23; i++) {
+      testDb.createManualCheckpoint(wsId, wf.id, `Checkpoint ${i}`);
+    }
     const versions = testDb.listWorkflowVersions(wsId, wf.id);
-    assert.equal(versions.length, 20, `Expected max 20 retained versions, got ${versions.length}`);
+    assert.equal(versions.length, 20, `Expected max 20 retained unreferenced checkpoints, got ${versions.length}`);
 
-    // Outdated revision throws RevisionConflictError (409)
+    // Outdated revision throws RevisionConflictError (409) without creating any version row
     assert.throws(
       () =>
         testDb.saveWorkflow(
           wsId,
           { ...current, name: 'Stale write' },
-          { expectedRevision: 1, recordVersion: true },
+          { expectedRevision: 1 },
         ),
       RevisionConflictError,
     );

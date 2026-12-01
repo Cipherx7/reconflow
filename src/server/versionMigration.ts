@@ -137,6 +137,7 @@ export function migrateLegacyVersions(
 
   const hasDraftRevCol = wfCols.includes('draft_revision');
   const hasDraftUpdatedCol = wfCols.includes('draft_updated_at');
+  const hasWfCreatedAtCol = wfCols.includes('created_at');
   const hasNumberCol = verCols.includes('number');
   const hasHashCol = verCols.includes('hash');
   const hasCreatedByCol = verCols.includes('created_by');
@@ -150,7 +151,7 @@ export function migrateLegacyVersions(
               ${hasDraftUpdatedCol ? 'draft_updated_at' : 'updated_at AS draft_updated_at'},
               graph_json
        FROM workflows
-       ORDER BY created_at ASC, id ASC`,
+       ORDER BY ${hasWfCreatedAtCol ? 'created_at' : 'updated_at'} ASC, id ASC`,
     )
     .all() as RawWorkflowRow[];
 

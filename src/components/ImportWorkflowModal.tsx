@@ -118,7 +118,7 @@ export function ImportWorkflowModal() {
               setRawJson(e.target.value);
               setSubmitError(null);
             }}
-            placeholder='{"name": "Acme Recon", "nodes": [...], "edges": [...], "scope": {"inScope": ["*.example.com"]}}'
+            placeholder='{"name": "Acme Recon", "nodes": [...], "edges": [...], "scope": {"outOfScope": ["admin.example.com"]}}'
             aria-label="Workflow JSON"
             data-testid="import-workflow-textarea"
             className="w-full rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] p-3 font-mono text-[12px] text-[var(--rf-fg)] placeholder:text-[var(--rf-mut)]/60 focus:border-[var(--rf-accent)] focus:outline-none"
@@ -177,16 +177,11 @@ export function ImportWorkflowModal() {
                 </div>
                 <div>
                   <div className="font-mono text-[10.5px] uppercase tracking-wider text-[var(--rf-mut)] mb-1">
-                    Scope
+                    Out-of-scope exclusions
                   </div>
                   <div className="font-mono text-[11.5px] text-[var(--rf-fg)]">
-                    In: {preview.preview.scopeIn.length > 0 ? preview.preview.scopeIn.join(', ') : 'Unset'}
+                    {preview.preview.scopeOut.length > 0 ? preview.preview.scopeOut.join(', ') : 'None'}
                   </div>
-                  {preview.preview.scopeOut.length > 0 && (
-                    <div className="font-mono text-[11.5px] text-[var(--rf-mut)]">
-                      Out: {preview.preview.scopeOut.join(', ')}
-                    </div>
-                  )}
                 </div>
               </div>
 

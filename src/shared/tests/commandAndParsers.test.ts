@@ -62,20 +62,28 @@ test('Secret redactor strips private keys, tokens, and passwords', () => {
   assert.ok(redacted.includes('[REDACTED_PRIVATE_KEY]'));
 });
 
-test('Scope enforcement handles wildcards, out-of-scope precedence, CIDR, and URLs', () => {
-  assert.equal(checkTargetInScope('api.example.com', testScope).allowed, true);
-  assert.equal(checkTargetInScope('https://staging.example.com/v1?x=1', testScope).allowed, true);
-  assert.equal(checkTargetInScope('admin.example.com', testScope).allowed, false);
-  assert.equal(checkTargetInScope('db.internal.example.com', testScope).allowed, false);
-  assert.equal(checkTargetInScope('evil.org', testScope).allowed, false);
-  assert.equal(checkTargetInScope('93.184.216.34', testScope).allowed, true);
-  assert.equal(checkTargetInScope('10.0.0.1', testScope).allowed, false);
+test('Out-of-scope enforcement blocks excluded domains, wildcards, CIDRs, and URLs while allowing all others', () => {
+  const exclusionScope: ScopeConfig = {
+    inScope: [],
+    outOfScope: ['admin.example.com', '*.internal.example.com', '10.0.0.0/8'],
+    notes: '',
+    authorized: true,
+    authorizedAt: '2026-11-28T00:00:00Z',
+    authorizedBy: 'test@example.com',
+  };
+  assert.equal(checkTargetInScope('api.example.com', exclusionScope).allowed, true);
+  assert.equal(checkTargetInScope('https://staging.example.com/v1?x=1', exclusionScope).allowed, true);
+  assert.equal(checkTargetInScope('other-target.org', exclusionScope).allowed, true);
+  assert.equal(checkTargetInScope('93.184.216.34', exclusionScope).allowed, true);
+  assert.equal(checkTargetInScope('admin.example.com', exclusionScope).allowed, false);
+  assert.equal(checkTargetInScope('db.internal.example.com', exclusionScope).allowed, false);
+  assert.equal(checkTargetInScope('10.0.0.1', exclusionScope).allowed, false);
 
   const items: ReconItem[] = [
     { key: 'subdomain:api.example.com', kind: 'subdomain', value: 'api.example.com', source: 's', sources: ['s'], firstSeen: '' },
     { key: 'subdomain:admin.example.com', kind: 'subdomain', value: 'admin.example.com', source: 's', sources: ['s'], firstSeen: '' },
   ];
-  const filtered = filterItemsByScope(items, testScope);
+  const filtered = filterItemsByScope(items, exclusionScope);
   assert.equal(filtered.kept.length, 1);
   assert.equal(filtered.dropped.length, 1);
   assert.equal(filtered.dropped[0]?.item.value, 'admin.example.com');

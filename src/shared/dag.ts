@@ -107,14 +107,6 @@ export function validateAndPlanDag(
     }
   }
 
-  if (graph.scope.inScope.length === 0) {
-    errors.push({
-      code: 'MISSING_SCOPE',
-      message: 'Workflow scope has no in-scope domains or wildcards.',
-      fixHint: 'Open Workflow settings and add at least one authorized domain (e.g., *.example.com).',
-    });
-  }
-
   const nodeMap = new Map<string, WorkflowNodeInstance>();
   for (const node of activeNodes) {
     nodeMap.set(node.id, node);

@@ -46,7 +46,7 @@ import {
   subscribeWorkspace,
 } from './src/server/engine';
 import { getNextCronDate } from './src/shared/cron';
-import { startScheduler } from './src/server/scheduler';
+import { startScheduler, stopScheduler } from './src/server/scheduler';
 import {
   checkAllServerTools,
   ensureToolInstalled,
@@ -98,7 +98,7 @@ async function bootstrap() {
       res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
       res.setHeader(
         'Access-Control-Allow-Headers',
-        'Content-Type,Authorization,X-Requested-With,X-ReconFlow-Workspace',
+        'Content-Type,Authorization,If-Match,X-Requested-With,X-ReconFlow-Workspace,X-ReconFlow-Tab-Id',
       );
       res.setHeader('Access-Control-Max-Age', '86400');
     }
@@ -123,7 +123,19 @@ async function bootstrap() {
 
   // ---- Health ----
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, service: 'reconflow', time: new Date().toISOString() });
+    const storage = db.getStorageDiagnostics();
+    res.json({
+      ok: true,
+      service: 'reconflow',
+      deploymentMode: storage.deploymentMode,
+      storage: {
+        engine: storage.engine,
+        persistent: storage.persistent,
+        walMode: storage.walMode,
+      },
+      uptimeSec: Math.floor(process.uptime()),
+      time: new Date().toISOString(),
+    });
   });
 
   // ---- Anonymous Workspace Creation (no sign-in / no sign-up) ----
@@ -175,10 +187,12 @@ async function bootstrap() {
       }
     }
     const userCount = db.countUsers();
+    const storage = db.getStorageDiagnostics();
     res.json({
       hasRegisteredUsers: userCount > 0,
       authenticated: Boolean(user) || userCount === 0,
       previewMode: !user && userCount === 0,
+      deploymentMode: storage.deploymentMode,
       user: user ?? (userCount === 0 ? { id: 'usr-preview', email: 'researcher@reconflow.local', workspaceId: 'ws-default', role: 'owner' } : null),
     });
   });
@@ -252,6 +266,7 @@ async function bootstrap() {
     const auditLogs = db.listAuditLogs(ws, 100);
     const workspaceSnapshot = buildWorkspaceSnapshot(ws);
     const templates = buildTemplates(null, null);
+    const storage = db.getStorageDiagnostics();
     res.json({
       user: req.user,
       workspace: workspaceSnapshot.workspace,
@@ -263,6 +278,8 @@ async function bootstrap() {
       auditLogs,
       templates,
       allowMockTransport: isMockTransportAllowed(),
+      deploymentMode: storage.deploymentMode,
+      storage,
     });
   });
 
@@ -321,11 +338,44 @@ async function bootstrap() {
     res.json({ activities: db.listActivities(req.user!.workspaceId, limit) });
   });
 
+  app.get('/api/workspace/backup', (req: AuthenticatedRequest, res) => {
+    const wsId = req.user!.workspaceId;
+    const workspace = db.getWorkspace(wsId);
+    const workflows = db.listWorkflows(wsId, { includeArchived: true });
+    const versionsByWorkflow: Record<string, ReturnType<typeof db.listWorkflowVersions>> = {};
+    for (const wf of workflows) {
+      versionsByWorkflow[wf.id] = db.listWorkflowVersions(wsId, wf.id);
+    }
+    const servers = db.listServers(wsId);
+    const settings = db.getSettings(wsId);
+    const auditLogs = db.listAuditLogs(wsId, 200);
+    const exportedAt = new Date().toISOString();
+    const dateStamp = exportedAt.slice(0, 10);
+
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="reconflow-workspace-backup-${dateStamp}.json"`,
+    );
+    res.json({
+      schemaVersion: 1,
+      exportedAt,
+      deploymentMode: db.getStorageDiagnostics().deploymentMode,
+      workspace,
+      workflows,
+      versionsByWorkflow,
+      servers,
+      settings,
+      auditLogs,
+    });
+  });
+
   app.get('/api/workspace/stream', (req: AuthenticatedRequest, res) => {
     const wsId = req.user!.workspaceId;
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders();
 
     const unsub = subscribeWorkspace(wsId, (evt) => {
@@ -581,6 +631,7 @@ async function bootstrap() {
       targetLabel: z.string().max(120).optional(),
       settings: WorkflowSettingsSchema,
       clientTabId: z.string().max(120).optional(),
+      applyDefaultServerToNodes: z.boolean().optional(),
     });
     const parsed = bodySchema.safeParse(req.body);
     if (!parsed.success) {
@@ -602,6 +653,7 @@ async function bootstrap() {
         description: parsed.data.description,
         targetLabel: parsed.data.targetLabel,
         clientTabId: parsed.data.clientTabId ?? headerTabId,
+        applyDefaultServerToNodes: parsed.data.applyDefaultServerToNodes,
       },
     );
     if (!updated) {
@@ -1022,6 +1074,7 @@ async function bootstrap() {
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders();
 
     const unsub = subscribeOnboarding(serverId, (session) => {
@@ -1228,6 +1281,7 @@ async function bootstrap() {
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders();
 
     const persisted = db.getRun(req.user!.workspaceId, runId);
@@ -1326,6 +1380,11 @@ async function bootstrap() {
 
   const httpServer = http.createServer(app);
 
+  // Ensure unknown /api/* paths always return JSON 404 instead of SPA index.html
+  app.all('/api/*', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found' });
+  });
+
   // ---- Frontend Serving (Vite dev middleware or built dist/) ----
   if (!IS_PROD) {
     const disableHmr = process.env.DISABLE_HMR === 'true';
@@ -1352,8 +1411,36 @@ async function bootstrap() {
   }
 
   httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`[ReconFlow] listening on http://0.0.0.0:${PORT} (${IS_PROD ? 'prod' : 'dev'})`);
+    const storage = db.getStorageDiagnostics();
+    console.log(
+      `[ReconFlow] listening on http://0.0.0.0:${PORT} (${IS_PROD ? 'prod' : 'dev'}, mode=${storage.deploymentMode}, db=${storage.dbPath})`,
+    );
   });
+
+  // Graceful shutdown for Docker (`docker stop` / SIGTERM) and Ctrl+C (SIGINT):
+  // stop cron scheduler, drain HTTP server, and checkpoint SQLite WAL cleanly.
+  let shuttingDown = false;
+  const shutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[ReconFlow] received ${signal}; shutting down cleanly...`);
+    stopScheduler();
+    const forceTimer = setTimeout(() => {
+      try {
+        db.checkpointAndClose();
+      } finally {
+        process.exit(0);
+      }
+    }, 10_000);
+    forceTimer.unref?.();
+    httpServer.close(() => {
+      clearTimeout(forceTimer);
+      db.checkpointAndClose();
+      process.exit(0);
+    });
+  };
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
 }
 
 bootstrap().catch((err) => {

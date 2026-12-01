@@ -83,12 +83,35 @@ npm run dev
 ```
 Open `http://localhost:3000`. On first visit, ReconFlow automatically creates a clean, empty anonymous workspace with a 256-bit **recovery key** (no sign-in or sign-up required) and autosaves every change to the cloud. Every tool command executes over SSH (`SshTransport`) on Linux servers you add in **Servers**. `MockTransport` is strictly gated behind `RECONFLOW_ALLOW_MOCK=true` or `NODE_ENV=test` for automated testing and is never exposed in the UI.
 
-### Docker Compose (Production)
+### Self-Hosting with Docker (Persistent Server/Container Storage)
+When self-hosted in Docker (`RECONFLOW_SELF_HOSTED=true`, set automatically in `Dockerfile` and `docker-compose.yml`), everything that is normally synced to the cloud—workflows, working drafts, immutable run versions, run logs/results, audit logs, workspace settings, and encrypted server envelopes—is stored persistently on your server's Docker volume (`/data/reconflow.sqlite` in SQLite WAL mode, plus `/data/.master.key` with `0600` permissions if `RECONFLOW_MASTER_KEY` is not set).
+
 ```bash
-export RECONFLOW_MASTER_KEY=$(openssl rand -hex 32)
-export RECONFLOW_TRANSPORT=ssh
-docker compose up --build
+# Optional: customize port, APP_URL, or RECONFLOW_MASTER_KEY
+cp .env.docker.example .env
+
+# Build and start ReconFlow with a persistent Docker volume (`reconflow-data:/data`)
+docker compose up -d --build
+
+# Check container health & storage persistence status
+curl -s http://localhost:3000/api/health
 ```
+
+- **Fail-safe persistence:** In self-hosted mode, ReconFlow refuses to silently fall back to an in-memory database if `/data` is not writable, preventing accidental data loss on container restart.
+- **Using a host bind mount instead of a named volume:** Edit `docker-compose.yml` to replace `reconflow-data:/data` with `./data:/data`, and grant ownership to container UID/GID `1001:1001`:
+  ```bash
+  mkdir -p ./data && chown -R 1001:1001 ./data
+  ```
+- **Clean shutdowns & backups:** `docker compose down` sends `SIGTERM`, which stops the cron scheduler and runs `PRAGMA wal_checkpoint(TRUNCATE)` before exiting. You can also export a workspace JSON backup directly from **Settings -> Self-hosted server storage**, or archive the SQLite volume:
+  ```bash
+  docker run --rm -v reconflow-data:/data -v "$(pwd):/backup" alpine \
+    tar czf /backup/reconflow-data-$(date +%F).tar.gz -C /data .
+  ```
+- **Reverse proxy (HTTPS + live SSE streaming):** ReconFlow sends `X-Accel-Buffering: no` on all SSE streams. See `docker/Caddyfile.example` for a ready-to-use Caddy config with automatic TLS and unbuffered streaming (`flush_interval -1`).
+- **Upgrading existing databases:** To dry-run or run the one-time legacy version migration inside a running container:
+  ```bash
+  docker compose exec reconflow npm run migrate:versions:dry-run
+  ```
 
 ### Deploying on Vercel (`https://reconflow-ruddy.vercel.app`)
 ReconFlow includes a `vercel.json` configured for static Vite SPA hosting (`npm run build` -> `dist/`).

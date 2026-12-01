@@ -113,9 +113,23 @@ html, body, #root {
   border-radius: 6px !important;
 }
 
+.react-flow__node.dragging {
+  will-change: transform;
+}
+
+.react-flow__edgelabel-renderer {
+  z-index: 1005 !important;
+}
+
 .react-flow__edge-path {
   stroke: var(--rf-mut);
   stroke-width: 1.6;
+  transition: stroke 120ms ease, stroke-width 120ms ease;
+}
+
+.react-flow__edge:hover .react-flow__edge-path {
+  stroke: var(--rf-accent);
+  stroke-width: 2.1;
 }
 
 .react-flow__edge.animated .react-flow__edge-path {

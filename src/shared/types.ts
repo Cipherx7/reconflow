@@ -710,3 +710,16 @@ export interface WorkflowTemplate {
   edges: WorkflowEdgeInstance[];
   scope: ScopeConfig;
 }
+
+export type DeploymentMode = 'cloud' | 'self-hosted';
+
+export interface StorageDiagnostics {
+  deploymentMode: DeploymentMode;
+  engine: 'sqlite';
+  dbPath: string;
+  dataDir: string;
+  persistent: boolean;
+  walMode: boolean;
+  masterKeySource: 'env' | 'file' | 'ephemeral';
+}
+

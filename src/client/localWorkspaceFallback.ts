@@ -332,23 +332,35 @@ export function importLocalWorkflowRecord(
   return { workflow, unknownNodeTypes: parsed.preview.unknownNodeTypes };
 }
 
-export function appendLocalWorkflowVersion(
+export function createLocalWorkflowVersion(
   existing: WorkflowVersionRecord[],
   wf: WorkflowGraph,
-  trigger: WorkflowVersionRecord['trigger'] = 'autosave',
-  label = 'Autosave',
-): WorkflowVersionRecord[] {
+  createdBy: WorkflowVersionRecord['createdBy'],
+  hash: string,
+  label: string | null = null,
+): { version: WorkflowVersionRecord; list: WorkflowVersionRecord[] } {
+  const maxNum = existing.reduce((m, v) => Math.max(m, v.number ?? v.revision ?? 0), 0);
+  const nextNum = maxNum + 1;
+  const snap = structuredClone(wf);
   const ver: WorkflowVersionRecord = {
     id: `ver-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
     workspaceId: wf.workspaceId ?? '',
     workflowId: wf.id,
-    revision: wf.revision ?? 1,
-    label,
-    trigger,
-    nodeCount: wf.nodes.length,
-    edgeCount: wf.edges.length,
+    number: nextNum,
+    revision: nextNum,
+    hash,
+    label: label && label.trim() ? label.trim() : null,
+    createdBy,
+    trigger: createdBy,
+    nodeCount: snap.nodes.length,
+    edgeCount: snap.edges.length,
+    runCount: 0,
+    lastRunId: null,
+    lastRunStatus: null,
+    lastRunAt: null,
     createdAt: new Date().toISOString(),
-    graph: structuredClone(wf),
+    snapshot: snap,
+    graph: snap,
   };
-  return [ver, ...existing].slice(0, 20);
+  return { version: ver, list: [ver, ...existing].slice(0, 20) };
 }

@@ -2,8 +2,10 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
   Copy,
+  Download,
   Eye,
   EyeOff,
+  HardDrive,
   KeyRound,
   Link2,
   Moon,
@@ -19,18 +21,23 @@ export function SettingsView() {
   const workflow = useReconStore((s) => s.workflow);
   const theme = useReconStore((s) => s.theme);
   const edgeStyle = useReconStore((s) => s.edgeStyle);
+  const dotIntensity = useReconStore((s) => s.dotIntensity);
   const rateLimits = useReconStore((s) => s.rateLimits);
   const auditLogs = useReconStore((s) => s.auditLogs);
   const workspaceId = useReconStore((s) => s.workspaceId);
   const recoveryKey = useReconStore((s) => s.recoveryKey);
+  const deploymentMode = useReconStore((s) => s.deploymentMode);
+  const storageInfo = useReconStore((s) => s.storageInfo);
 
   const setTheme = useReconStore((s) => s.setTheme);
   const setEdgeStyle = useReconStore((s) => s.setEdgeStyle);
+  const setDotIntensity = useReconStore((s) => s.setDotIntensity);
   const updateScope = useReconStore((s) => s.updateScope);
   const acknowledgeAuthorization = useReconStore((s) => s.acknowledgeAuthorization);
   const updateWorkspaceSettings = useReconStore((s) => s.updateWorkspaceSettings);
   const getRecoveryLink = useReconStore((s) => s.getRecoveryLink);
   const rotateRecoveryKey = useReconStore((s) => s.rotateRecoveryKey);
+  const downloadWorkspaceBackup = useReconStore((s) => s.downloadWorkspaceBackup);
   const setToast = useReconStore((s) => s.setToast);
 
   const [testTarget, setTestTarget] = useState('');
@@ -38,6 +45,7 @@ export function SettingsView() {
   const [showKey, setShowKey] = useState(false);
   const [confirmRotate, setConfirmRotate] = useState(false);
   const [rotating, setRotating] = useState(false);
+  const [exportingBackup, setExportingBackup] = useState(false);
 
   const rateSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -114,7 +122,9 @@ export function SettingsView() {
           <div>
             <h1 className="text-[18px] font-semibold text-[var(--rf-fg)]">Workspace settings, scope &amp; recovery</h1>
             <p className="mt-1 text-[13px] text-[var(--rf-mut)]">
-              Changes save automatically to the cloud. Every target passes strict scope enforcement and executions are recorded in an append-only audit log.
+              {deploymentMode === 'self-hosted'
+                ? 'Changes save automatically to your self-hosted server volume. Every target passes strict scope enforcement and executions are recorded in an append-only audit log.'
+                : 'Changes save automatically to the cloud. Every target passes strict scope enforcement and executions are recorded in an append-only audit log.'}
             </p>
           </div>
           <div className="flex items-center gap-1 p-1 rounded-md border border-[var(--rf-line)] bg-[var(--rf-panel)]">
@@ -140,6 +150,83 @@ export function SettingsView() {
             </button>
           </div>
         </div>
+
+        {deploymentMode === 'self-hosted' && storageInfo && (
+          <section
+            data-testid="self-hosted-storage-card"
+            className="rounded-lg border border-[var(--rf-line)] bg-[var(--rf-panel)] p-5 space-y-4"
+          >
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h2 className="text-[15px] font-semibold text-[var(--rf-fg)] flex items-center gap-2">
+                  <HardDrive className="w-4 h-4 text-[var(--rf-accent)]" aria-hidden="true" />
+                  Self-hosted server storage
+                </h2>
+                <p className="text-[12.5px] text-[var(--rf-mut)] mt-1 max-w-2xl">
+                  All workflows, working drafts, immutable run versions, execution logs, audit logs, and encrypted server envelopes are persisted directly on this server or Docker volume rather than external cloud storage.
+                </p>
+              </div>
+              <span
+                className={`font-mono text-[11px] rounded px-2 py-1 border ${
+                  storageInfo.persistent
+                    ? 'border-[var(--rf-ok)]/40 bg-[var(--rf-ok)]/10 text-[var(--rf-ok)]'
+                    : 'border-[var(--rf-warn)]/40 bg-[var(--rf-warn)]/10 text-[var(--rf-warn)]'
+                }`}
+              >
+                {storageInfo.persistent
+                  ? `Persistent SQLite${storageInfo.walMode ? ' · WAL' : ''}`
+                  : 'In-memory SQLite'}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-[12px]">
+              <div className="rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-3 py-2.5">
+                <div className="text-[11px] text-[var(--rf-mut)]">Database path</div>
+                <div className="mt-0.5 font-mono text-[var(--rf-fg)] truncate" title={storageInfo.dbPath}>
+                  {storageInfo.dbPath}
+                </div>
+              </div>
+              <div className="rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-3 py-2.5">
+                <div className="text-[11px] text-[var(--rf-mut)]">Volume directory</div>
+                <div className="mt-0.5 font-mono text-[var(--rf-fg)] truncate" title={storageInfo.dataDir}>
+                  {storageInfo.dataDir}
+                </div>
+              </div>
+              <div className="rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-3 py-2.5">
+                <div className="text-[11px] text-[var(--rf-mut)]">Master key source</div>
+                <div className="mt-0.5 font-mono text-[var(--rf-fg)]">
+                  {storageInfo.masterKeySource === 'env'
+                    ? 'RECONFLOW_MASTER_KEY env'
+                    : storageInfo.masterKeySource === 'file'
+                      ? 'Volume .master.key (0600)'
+                      : 'Ephemeral session key'}
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+              <p className="text-[12px] text-[var(--rf-mut)]">
+                Export your current workspace (workflows, versions, settings, and encrypted server definitions) as a portable JSON backup.
+              </p>
+              <button
+                type="button"
+                disabled={exportingBackup}
+                onClick={async () => {
+                  setExportingBackup(true);
+                  try {
+                    await downloadWorkspaceBackup();
+                  } finally {
+                    setExportingBackup(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] text-[12.5px] font-medium text-[var(--rf-fg)] hover:border-[var(--rf-accent)] disabled:opacity-40"
+              >
+                <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                {exportingBackup ? 'Exporting…' : 'Download workspace backup'}
+              </button>
+            </div>
+          </section>
+        )}
 
         {/* Section 1: Recovery Key & Zero-Knowledge Vault */}
         <section className="rounded-lg border border-[var(--rf-line)] bg-[var(--rf-panel)] p-5 space-y-4">
@@ -237,71 +324,126 @@ export function SettingsView() {
           )}
         </section>
 
-        {/* Section 2: Canvas Appearance: Connector Line Style */}
-        <section className="rounded-lg border border-[var(--rf-line)] bg-[var(--rf-panel)] p-5 flex flex-wrap items-center justify-between gap-4">
-          <div>
-            <h2 className="text-[15px] font-semibold text-[var(--rf-fg)]">Canvas connector lines</h2>
-            <p className="text-[12.5px] text-[var(--rf-mut)] mt-0.5">
-              Choose between straight right-angle connectors or smooth curved Bezier lines between workflow nodes.
-            </p>
+        {/* Section 2: Canvas Appearance (Connector Lines + Dot Intensity) */}
+        <section className="rounded-lg border border-[var(--rf-line)] bg-[var(--rf-panel)] p-5 space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div>
+              <h2 className="text-[15px] font-semibold text-[var(--rf-fg)]">Canvas connector lines</h2>
+              <p className="text-[12.5px] text-[var(--rf-mut)] mt-0.5">
+                Choose between straight right-angle connectors or smooth curved Bezier lines between workflow nodes.
+              </p>
+            </div>
+            <div className="flex items-center gap-2" role="radiogroup" aria-label="Connector line style">
+              <button
+                type="button"
+                role="radio"
+                aria-checked={edgeStyle === 'straight'}
+                onClick={() => setEdgeStyle('straight')}
+                className={`inline-flex items-center gap-2.5 px-3 py-2 rounded-md border text-[12.5px] font-medium transition-colors ${
+                  edgeStyle === 'straight'
+                    ? 'border-[var(--rf-accent)] bg-[var(--rf-panel2)] text-[var(--rf-fg)]'
+                    : 'border-[var(--rf-line)] bg-[var(--rf-bg)] text-[var(--rf-mut)] hover:text-[var(--rf-fg)]'
+                }`}
+              >
+                <svg width="26" height="14" viewBox="0 0 26 14" fill="none" aria-hidden="true">
+                  <path
+                    d="M2 11 H13 V3 H24"
+                    stroke="currentColor"
+                    strokeWidth="1.6"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                </svg>
+                <span>Straight lines</span>
+              </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={edgeStyle === 'curved'}
+                onClick={() => setEdgeStyle('curved')}
+                className={`inline-flex items-center gap-2.5 px-3 py-2 rounded-md border text-[12.5px] font-medium transition-colors ${
+                  edgeStyle === 'curved'
+                    ? 'border-[var(--rf-accent)] bg-[var(--rf-panel2)] text-[var(--rf-fg)]'
+                    : 'border-[var(--rf-line)] bg-[var(--rf-bg)] text-[var(--rf-mut)] hover:text-[var(--rf-fg)]'
+                }`}
+              >
+                <svg width="26" height="14" viewBox="0 0 26 14" fill="none" aria-hidden="true">
+                  <path
+                    d="M2 11 C11 11, 15 3, 24 3"
+                    stroke="currentColor"
+                    strokeWidth="1.6"
+                    strokeLinecap="round"
+                  />
+                </svg>
+                <span>Curved lines</span>
+              </button>
+            </div>
           </div>
-          <div className="flex items-center gap-2" role="radiogroup" aria-label="Connector line style">
-            <button
-              type="button"
-              role="radio"
-              aria-checked={edgeStyle === 'straight'}
-              onClick={() => setEdgeStyle('straight')}
-              className={`inline-flex items-center gap-2.5 px-3 py-2 rounded-md border text-[12.5px] font-medium transition-colors ${
-                edgeStyle === 'straight'
-                  ? 'border-[var(--rf-accent)] bg-[var(--rf-panel2)] text-[var(--rf-fg)]'
-                  : 'border-[var(--rf-line)] bg-[var(--rf-bg)] text-[var(--rf-mut)] hover:text-[var(--rf-fg)]'
-              }`}
-            >
-              <svg width="26" height="14" viewBox="0 0 26 14" fill="none" aria-hidden="true">
-                <path
-                  d="M2 11 H13 V3 H24"
-                  stroke="currentColor"
-                  strokeWidth="1.6"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
+
+          <div className="pt-4 border-t border-[var(--rf-line)] flex flex-wrap items-center justify-between gap-4">
+            <div>
+              <h2 className="text-[15px] font-semibold text-[var(--rf-fg)]">Canvas dot intensity</h2>
+              <p className="text-[12.5px] text-[var(--rf-mut)] mt-0.5">
+                Adjust background grid dot visibility on the workflow canvas, or set to 0% for a solid backdrop.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-3">
+              <div className="flex items-center gap-1" role="group" aria-label="Dot intensity presets">
+                {(
+                  [
+                    ['Off', 0],
+                    ['Subtle', 25],
+                    ['Medium', 50],
+                    ['Strong', 85],
+                  ] as const
+                ).map(([label, val]) => (
+                  <button
+                    key={label}
+                    type="button"
+                    onClick={() => setDotIntensity(val)}
+                    className={`px-2.5 py-1 rounded border text-[12px] font-medium transition-colors ${
+                      dotIntensity === val
+                        ? 'border-[var(--rf-accent)] bg-[var(--rf-panel2)] text-[var(--rf-fg)]'
+                        : 'border-[var(--rf-line)] bg-[var(--rf-bg)] text-[var(--rf-mut)] hover:text-[var(--rf-fg)]'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              <div className="flex items-center gap-2.5 min-w-[160px]">
+                <input
+                  type="range"
+                  min={0}
+                  max={100}
+                  step={5}
+                  value={dotIntensity}
+                  onChange={(e) => setDotIntensity(Number(e.target.value))}
+                  aria-label="Canvas dot intensity"
+                  data-testid="dot-intensity-slider"
+                  className="w-28 accent-[var(--rf-accent)] cursor-pointer"
                 />
-              </svg>
-              <span>Straight lines</span>
-            </button>
-            <button
-              type="button"
-              role="radio"
-              aria-checked={edgeStyle === 'curved'}
-              onClick={() => setEdgeStyle('curved')}
-              className={`inline-flex items-center gap-2.5 px-3 py-2 rounded-md border text-[12.5px] font-medium transition-colors ${
-                edgeStyle === 'curved'
-                  ? 'border-[var(--rf-accent)] bg-[var(--rf-panel2)] text-[var(--rf-fg)]'
-                  : 'border-[var(--rf-line)] bg-[var(--rf-bg)] text-[var(--rf-mut)] hover:text-[var(--rf-fg)]'
-              }`}
-            >
-              <svg width="26" height="14" viewBox="0 0 26 14" fill="none" aria-hidden="true">
-                <path
-                  d="M2 11 C11 11, 15 3, 24 3"
-                  stroke="currentColor"
-                  strokeWidth="1.6"
-                  strokeLinecap="round"
-                />
-              </svg>
-              <span>Curved lines</span>
-            </button>
+                <span
+                  data-testid="dot-intensity-value"
+                  className="font-mono text-[12px] text-[var(--rf-fg)] w-9 text-right tabular-nums"
+                >
+                  {dotIntensity}%
+                </span>
+              </div>
+            </div>
           </div>
         </section>
 
-        {/* Section 3: Active Workflow Scope Guardrails */}
+        {/* Section 3: Active Workflow Out-of-Scope Enforcement */}
         {workflow && (
           <section className="rounded-lg border border-[var(--rf-line)] bg-[var(--rf-panel)] p-5 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h2 className="text-[15px] font-semibold text-[var(--rf-fg)]">
-                  Active workflow scope — <span className="font-mono">{workflow.name}</span>
+                  Active workflow exclusions — <span className="font-mono">{workflow.name}</span>
                 </h2>
                 <p className="text-[12.5px] text-[var(--rf-mut)] mt-0.5">
-                  Out-of-scope rules always take precedence over in-scope wildcards. Unmatched hosts are dropped by default.
+                  Out-of-scope enforcement blocks any matching domains, wildcards, or CIDRs while allowing all other targets.
                 </p>
               </div>
               {workflow.scope.authorized ? (
@@ -323,42 +465,24 @@ export function SettingsView() {
               )}
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <label className="block text-[12px] font-medium text-[var(--rf-mut)]">
-                In-scope domains / wildcards / CIDRs (one per line)
-                <textarea
-                  rows={4}
-                  value={workflow.scope.inScope.join('\n')}
-                  onChange={(e) =>
-                    updateScope({
-                      inScope: e.target.value
-                        .split('\n')
-                        .map((s) => s.trim())
-                        .filter(Boolean),
-                    })
-                  }
-                  placeholder={'*.target.tld\ntarget.tld'}
-                  className="mt-1 block w-full rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-2.5 py-2 font-mono text-[12px] text-[var(--rf-fg)]"
-                />
-              </label>
-              <label className="block text-[12px] font-medium text-[var(--rf-mut)]">
-                Out-of-scope exclusions (one per line)
-                <textarea
-                  rows={4}
-                  value={workflow.scope.outOfScope.join('\n')}
-                  onChange={(e) =>
-                    updateScope({
-                      outOfScope: e.target.value
-                        .split('\n')
-                        .map((s) => s.trim())
-                        .filter(Boolean),
-                    })
-                  }
-                  placeholder={'admin.target.tld\nbilling.target.tld'}
-                  className="mt-1 block w-full rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-2.5 py-2 font-mono text-[12px] text-[var(--rf-fg)]"
-                />
-              </label>
-            </div>
+            <label className="block text-[12px] font-medium text-[var(--rf-mut)]">
+              Out-of-scope exclusions (one per line)
+              <textarea
+                rows={4}
+                value={workflow.scope.outOfScope.join('\n')}
+                onChange={(e) =>
+                  updateScope({
+                    outOfScope: e.target.value
+                      .split('\n')
+                      .map((s) => s.trim())
+                      .filter(Boolean),
+                  })
+                }
+                data-testid="settings-scope-out-textarea"
+                placeholder={'admin.target.tld\nbilling.target.tld\n10.0.0.0/8'}
+                className="mt-1 block w-full rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-2.5 py-2 font-mono text-[12px] text-[var(--rf-fg)]"
+              />
+            </label>
 
             {/* Live Scope Tester */}
             <div className="pt-3 border-t border-[var(--rf-line)] flex flex-wrap items-center gap-3">

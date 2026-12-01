@@ -11,6 +11,7 @@ import {
   History,
   MoreVertical,
   OctagonX,
+  Pin,
   Play,
   Plus,
   Search,
@@ -431,6 +432,7 @@ export function WorkspaceDashboard() {
   const setNewWorkflowModalOpen = useReconStore((s) => s.setNewWorkflowModalOpen);
   const setImportWorkflowModalOpen = useReconStore((s) => s.setImportWorkflowModalOpen);
   const openWorkflow = useReconStore((s) => s.openWorkflow);
+  const openWorkflowVersion = useReconStore((s) => s.openWorkflowVersion);
   const runWorkflowById = useReconStore((s) => s.runWorkflowById);
   const stopRunById = useReconStore((s) => s.stopRunById);
   const duplicateWorkflow = useReconStore((s) => s.duplicateWorkflow);
@@ -779,7 +781,7 @@ export function WorkspaceDashboard() {
                           className="hover:bg-[var(--rf-panel2)]/40 transition-colors"
                         >
                           {/* Workflow Name + Target + Bound Servers */}
-                          <td className="py-3.5 px-3.5 align-middle max-w-[200px]">
+                          <td className="py-3.5 px-3.5 align-middle max-w-[220px]">
                             <button
                               type="button"
                               onClick={() => void openWorkflow(wf.id, 'graph')}
@@ -797,6 +799,35 @@ export function WorkspaceDashboard() {
                                 </div>
                               )}
                             </button>
+                            {(lr?.versionNumber != null ||
+                              (wf.schedule !== 'manual' && wf.schedulePinnedVersionNumber != null)) && (
+                              <div className="mt-1 flex items-center gap-2 flex-wrap font-mono text-[10.5px]">
+                                {lr?.versionNumber != null && (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void openWorkflowVersion(wf.id, lr.versionId ?? null);
+                                    }}
+                                    data-testid={`workflow-ran-on-version-${wf.id}`}
+                                    className="text-[var(--rf-accent)] hover:underline"
+                                    title={`View immutable version v${lr.versionNumber}`}
+                                  >
+                                    Ran on v{lr.versionNumber}
+                                  </button>
+                                )}
+                                {wf.schedule !== 'manual' && wf.schedulePinnedVersionNumber != null && (
+                                  <span
+                                    className="inline-flex items-center gap-0.5 text-[var(--rf-mut)]"
+                                    title={`Scheduled runs pinned to v${wf.schedulePinnedVersionNumber}`}
+                                    data-testid={`workflow-schedule-pin-${wf.id}`}
+                                  >
+                                    <Pin className="w-3 h-3 text-[var(--rf-accent)]" aria-hidden="true" />
+                                    v{wf.schedulePinnedVersionNumber}
+                                  </span>
+                                )}
+                              </div>
+                            )}
                           </td>
 
                           {/* Status Pill */}
@@ -1116,7 +1147,7 @@ export function WorkspaceDashboard() {
             role="menuitem"
             onClick={() => {
               setRowMenu(null);
-              void openWorkflow(openMenuWorkflow.id, 'graph', { openVersions: true });
+              void openWorkflow(openMenuWorkflow.id, 'versions');
             }}
             className="w-full px-3 py-2 flex items-center gap-2.5 text-left text-[12.5px] text-[var(--rf-fg)] hover:bg-[var(--rf-panel2)] transition-colors"
           >

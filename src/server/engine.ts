@@ -707,10 +707,6 @@ export async function startWorkflowRun(options: StartRunOptions): Promise<RunRec
     );
   }
 
-  if (graph.scope.inScope.length === 0) {
-    throw new Error('At least one in-scope domain or wildcard is required before running this workflow.');
-  }
-
   const servers = db.listServers(workspaceId);
   const serverMap = new Map(servers.map((s) => [s.id, s]));
   const serverIds = new Set(servers.map((s) => s.id));
@@ -993,7 +989,7 @@ export async function startWorkflowRun(options: StartRunOptions): Promise<RunRec
                 nr.droppedOutOfScope += scoped.dropped.length;
                 run.totalDroppedOutOfScope += scoped.dropped.length;
                 logScopeDrops(nodeId, null, null, scoped.dropped, 'Dropped out-of-scope target');
-                pushLog(nodeId, 'ok', `Validated ${produced.length} in-scope target(s): ${produced.map((i) => i.value).join(', ')}`);
+                pushLog(nodeId, 'ok', `Validated ${produced.length} target(s): ${produced.map((i) => i.value).join(', ')}`);
               } else if (node.data.type === 'scope_guard') {
                 const extraOut = String(cfg.extraOutOfScope ?? '')
                   .split(',')
@@ -1114,7 +1110,7 @@ export async function startWorkflowRun(options: StartRunOptions): Promise<RunRec
                 logScopeDrops(nodeId, server.id, server.name, scopedIn.dropped, `Blocked out-of-scope input before ${plugin.label}`);
 
                 if (scopedIn.kept.length === 0) {
-                  pushLog(nodeId, 'sys', `No in-scope inputs arrived for ${plugin.label}; skipping remote execution.`);
+                  pushLog(nodeId, 'sys', `No allowed inputs arrived for ${plugin.label}; skipping remote execution.`);
                   produced = [];
                 } else {
                   let safeCmd: ReturnType<NonNullable<typeof plugin.buildCommand>> | null = null;
@@ -1405,7 +1401,7 @@ export async function startWorkflowRun(options: StartRunOptions): Promise<RunRec
                     pushLog(
                       nodeId,
                       'ok',
-                      `${plugin.label} completed in ${(execRes.durationMs / 1000).toFixed(2)}s — ${produced.length} in-scope item(s)${malformedLines > 0 ? ` (${malformedLines} malformed line(s) skipped)` : ''}${execRes.truncated ? ' (output capped)' : ''}.`,
+                      `${plugin.label} completed in ${(execRes.durationMs / 1000).toFixed(2)}s — ${produced.length} item(s)${malformedLines > 0 ? ` (${malformedLines} malformed line(s) skipped)` : ''}${execRes.truncated ? ' (output capped)' : ''}.`,
                     );
                     } finally {
                       release();

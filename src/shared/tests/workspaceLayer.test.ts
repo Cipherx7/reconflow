@@ -27,10 +27,10 @@ import { tickScheduler } from '../../server/scheduler';
 import { clearMockDetachedJobs, MockTransport, registerMockDetachedJobForTest } from '../../server/transport';
 import type { NodeRunResult, RunRecord, ScopeConfig, WorkflowGraph } from '../types';
 
-test('ScopeEngine handles wildcards, apex, IDN/punycode, ports, URLs, IP/CIDR, and out-of-scope precedence', () => {
+test('ScopeEngine enforces out-of-scope exclusions (wildcards, IDN/punycode, ports, URLs, IP/CIDR) and allows non-excluded targets', () => {
   const scope: ScopeConfig = {
-    inScope: ['*.example.com', 'example.com', 'bücher.example', '93.184.216.0/24'],
-    outOfScope: ['admin.example.com', '*.internal.example.com', '93.184.216.99'],
+    inScope: [],
+    outOfScope: ['admin.example.com', '*.internal.example.com', 'bücher.example', '93.184.216.99', '10.0.0.0/8'],
     notes: '',
     authorized: true,
     authorizedAt: '2026-11-29T00:00:00Z',
@@ -38,16 +38,17 @@ test('ScopeEngine handles wildcards, apex, IDN/punycode, ports, URLs, IP/CIDR, a
   };
   const engine = new ScopeEngine(scope);
 
-  // Apex & wildcard
+  // Non-excluded targets are allowed regardless of inScope
   const apex = engine.check('example.com');
   assert.equal(apex.allowed, true);
-  assert.equal(apex.matchedRule, 'example.com');
 
   const sub = engine.check('https://api.example.com:8443/v1/users?id=1');
   assert.equal(sub.allowed, true);
-  assert.equal(sub.matchedRule, '*.example.com');
 
-  // Out-of-scope always wins even when matching wildcard
+  const unrelated = engine.check('other-domain.org');
+  assert.equal(unrelated.allowed, true);
+
+  // Out-of-scope exact & wildcard exclusions block matching targets
   const outExact = engine.check('https://admin.example.com:443/login');
   assert.equal(outExact.allowed, false);
   assert.equal(outExact.matchedRule, 'admin.example.com');
@@ -56,21 +57,65 @@ test('ScopeEngine handles wildcards, apex, IDN/punycode, ports, URLs, IP/CIDR, a
   assert.equal(outWild.allowed, false);
   assert.equal(outWild.matchedRule, '*.internal.example.com');
 
-  // IDN / punycode equivalence
+  // IDN / punycode equivalence for exclusions
   assert.equal(normalizeDomainToAscii('bücher.example'), 'xn--bcher-kva.example');
-  const idnPuny = engine.check('https://xn--bcher-kva.example/catalog');
-  assert.equal(idnPuny.allowed, true);
-  const idnUnicode = engine.check('bücher.example');
-  assert.equal(idnUnicode.allowed, true);
+  assert.equal(engine.check('https://xn--bcher-kva.example/catalog').allowed, false);
+  assert.equal(engine.check('bücher.example').allowed, false);
 
-  // IPv4 + CIDR + specific IP exclusion
+  // IPv4 + CIDR + specific IP exclusions
   assert.equal(engine.check('93.184.216.34').allowed, true);
   assert.equal(engine.check('http://93.184.216.34:8080/health').allowed, true);
   assert.equal(engine.check('93.184.216.99').allowed, false);
   assert.equal(engine.check('10.0.0.1').allowed, false);
+});
 
-  // Unrelated domain rejected
-  assert.equal(engine.check('attacker.org').allowed, false);
+test('db.updateWorkflowSettings propagates defaultServerId to all server-requiring nodes in the workflow', () => {
+  const wsId = `ws-default-srv-${Date.now()}`;
+  const s1 = db.createServer(wsId, {
+    name: 'srv-alpha',
+    host: '10.20.0.1',
+    port: 22,
+    username: 'recon',
+    authType: 'password',
+    secret: 'pass1',
+    tags: [],
+    maxConcurrency: 3,
+  });
+  const s2 = db.createServer(wsId, {
+    name: 'srv-beta',
+    host: '10.20.0.2',
+    port: 22,
+    username: 'recon',
+    authType: 'password',
+    secret: 'pass2',
+    tags: [],
+    maxConcurrency: 3,
+  });
+
+  const tpl = buildTemplates(s1.id, s1.id)[0]!;
+  const wf = db.createWorkflow(wsId, {
+    name: 'Default Server Sync Test',
+    description: '',
+    targetLabel: 'example.com',
+    nodes: structuredClone(tpl.nodes),
+    edges: structuredClone(tpl.edges),
+    scope: structuredClone(tpl.scope),
+  });
+
+  const updated = db.updateWorkflowSettings(wsId, wf.id, {
+    ...wf.settings!,
+    defaultServerId: s2.id,
+  });
+  assert.ok(updated);
+  assert.equal(updated.settings?.defaultServerId, s2.id);
+
+  // Every tool node that requires a server must now point to s2.id; Target/Export stay null
+  const targetNode = updated.nodes.find((n) => n.data.type === 'target');
+  const subfinderNode = updated.nodes.find((n) => n.data.type === 'subfinder');
+  const nucleiNode = updated.nodes.find((n) => n.data.type === 'nuclei');
+  assert.equal(targetNode?.data.serverId, null);
+  assert.equal(subfinderNode?.data.serverId, s2.id);
+  assert.equal(nucleiNode?.data.serverId, s2.id);
 });
 
 test('Weighted progress parser, indeterminate detection, and moving-average ETA', () => {
@@ -233,7 +278,7 @@ test('Detached SSH disconnect reconnects with backoff and finishes cleanly witho
     targetLabel: 'resilient.example',
     templateId: tpl.id,
   });
-  const boundWf = db.saveWorkflow(workspaceId, bindToolNodes(wf, serverId), { recordVersion: false });
+  const boundWf = db.saveWorkflow(workspaceId, bindToolNodes(wf, serverId), {});
   const authorizedWf = db.updateWorkflowSettings(workspaceId, boundWf.id, {
     ...boundWf.settings!,
     scopeIn: ['*.resilient.example', 'resilient.example', '93.184.216.0/24'],
@@ -307,7 +352,7 @@ test('Startup recoverRunningRuns re-attaches to surviving detached PID and compl
     nodes: starter.nodes,
     edges: starter.edges,
   });
-  const boundWf = db.saveWorkflow(workspaceId, bindToolNodes(wf, serverId), { recordVersion: false });
+  const boundWf = db.saveWorkflow(workspaceId, bindToolNodes(wf, serverId), {});
   const authorizedWf = db.updateWorkflowSettings(workspaceId, boundWf.id, {
     ...boundWf.settings!,
     scopeIn: ['*.recover.example', 'recover.example'],
@@ -419,7 +464,7 @@ test('3 concurrent workflows enforce distinct scopes, authorization guard blocks
     nodes: unauthStarter.nodes,
     edges: unauthStarter.edges,
   });
-  const unauth = db.saveWorkflow(workspaceId, bindToolNodes(unauthRaw, serverId), { recordVersion: false });
+  const unauth = db.saveWorkflow(workspaceId, bindToolNodes(unauthRaw, serverId), {});
   createdIds.push(unauth.id);
   await assert.rejects(
     () =>
@@ -443,7 +488,7 @@ test('3 concurrent workflows enforce distinct scopes, authorization guard blocks
       nodes: starter.nodes,
       edges: starter.edges,
     });
-    const wf = db.saveWorkflow(workspaceId, bindToolNodes(wfRaw, serverId), { recordVersion: false });
+    const wf = db.saveWorkflow(workspaceId, bindToolNodes(wfRaw, serverId), {});
     createdIds.push(wf.id);
     return db.updateWorkflowSettings(workspaceId, wf.id, {
       ...wf.settings!,
@@ -543,7 +588,7 @@ test('skipNextScheduledAt skips one scheduled run and advances nextScheduledAt, 
     nodes: starter.nodes,
     edges: starter.edges,
   });
-  const bound = db.saveWorkflow(workspaceId, bindToolNodes(created, serverId), { recordVersion: false });
+  const bound = db.saveWorkflow(workspaceId, bindToolNodes(created, serverId), {});
 
   const due1 = new Date(Date.UTC(2026, 11, 5, 4, 0, 0));
   const due2 = new Date(Date.UTC(2026, 11, 5, 5, 0, 0));

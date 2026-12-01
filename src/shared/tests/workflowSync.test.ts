@@ -179,7 +179,7 @@ test('ReconDatabase.saveWorkflow skips no-op bumps, allows same-tab saves, and c
   );
   assert.equal(rev3.revision, 3);
 
-  // Genuine second tab (tab-B) submits stale Rev 2 -> MUST throw RevisionConflictError with backup version
+  // Genuine second tab (tab-B) submits stale Rev 2 -> MUST throw RevisionConflictError WITHOUT creating any version row
   assert.throws(
     () =>
       db.saveWorkflow(
@@ -190,8 +190,49 @@ test('ReconDatabase.saveWorkflow skips no-op bumps, allows same-tab saves, and c
     (err: unknown) => {
       assert.ok(err instanceof RevisionConflictError);
       assert.equal(err.latestWorkflow.revision, 3);
-      assert.ok(Boolean(err.previousVersionId));
+      assert.equal(err.previousVersionId, null);
       return true;
     },
   );
+  assert.equal(db.countWorkflowVersions(wsId, created.id), 0);
+});
+
+test('SingleFlightWorkflowSaver suppresses Saving indicator for fast (<400ms) saves and shows it for slow saves', async () => {
+  let wf = makeWorkflow('wf-ind', 'Fast Save', 1);
+  const events: boolean[] = [];
+
+  const fastSaver = new SingleFlightWorkflowSaver({
+    debounceMs: 10,
+    savingIndicatorDelayMs: 60,
+    onSavingIndicatorChange: (showing) => events.push(showing),
+    getCurrentWorkflow: () => wf,
+    performSave: async (draft) => {
+      await new Promise((r) => setTimeout(r, 15));
+      wf = { ...draft, revision: (draft.revision ?? 1) + 1 };
+      return { savedWorkflow: wf };
+    },
+  });
+  fastSaver.markSynced(wf);
+  wf = { ...wf, name: 'Fast Save 2' };
+  fastSaver.schedule();
+  await fastSaver.flushNow();
+  assert.deepEqual(events, [], 'Fast save under delay threshold must not flicker Saving indicator');
+
+  const slowEvents: boolean[] = [];
+  const slowSaver = new SingleFlightWorkflowSaver({
+    debounceMs: 10,
+    savingIndicatorDelayMs: 20,
+    onSavingIndicatorChange: (showing) => slowEvents.push(showing),
+    getCurrentWorkflow: () => wf,
+    performSave: async (draft) => {
+      await new Promise((r) => setTimeout(r, 55));
+      wf = { ...draft, revision: (draft.revision ?? 1) + 1 };
+      return { savedWorkflow: wf };
+    },
+  });
+  slowSaver.markSynced(wf);
+  wf = { ...wf, name: 'Slow Save 3' };
+  slowSaver.schedule();
+  await slowSaver.flushNow();
+  assert.deepEqual(slowEvents, [true, false], 'Slow save over delay threshold must toggle Saving indicator on then off');
 });

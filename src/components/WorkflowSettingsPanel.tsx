@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Bell, CalendarClock, CheckCircle2, Plus, ShieldAlert, ShieldCheck, Trash2 } from 'lucide-react';
+import { Bell, CalendarClock, CheckCircle2, Pin, Plus, ShieldAlert, ShieldCheck, Trash2 } from 'lucide-react';
 import { ScopeEngine } from '../shared/scope';
 import {
   describeSchedule,
@@ -13,6 +13,8 @@ import { useReconStore } from '../store/useReconStore';
 export function WorkflowSettingsPanel() {
   const workflow = useReconStore((s) => s.workflow);
   const servers = useReconStore((s) => s.servers);
+  const workflowVersions = useReconStore((s) => s.workflowVersions);
+  const loadWorkflowVersions = useReconStore((s) => s.loadWorkflowVersions);
   const user = useReconStore((s) => s.user);
   const saveWorkflowSettings = useReconStore((s) => s.saveWorkflowSettings);
   const setToast = useReconStore((s) => s.setToast);
@@ -20,13 +22,15 @@ export function WorkflowSettingsPanel() {
   const [name, setName] = useState('');
   const [targetLabel, setTargetLabel] = useState('');
   const [description, setDescription] = useState('');
-  const [scopeInText, setScopeInText] = useState('');
   const [scopeOutText, setScopeOutText] = useState('');
   const [defaultRate, setDefaultRate] = useState(50);
   const [concurrencyPerServer, setConcurrencyPerServer] = useState(3);
   const [nodeTimeoutMin, setNodeTimeoutMin] = useState(30);
   const [runTimeoutMin, setRunTimeoutMin] = useState(240);
   const [schedule, setSchedule] = useState('manual');
+  const [schedulePinnedVersionId, setSchedulePinnedVersionId] = useState<string>('');
+  const [runRetentionMaxCount, setRunRetentionMaxCount] = useState(200);
+  const [runRetentionMaxDays, setRunRetentionMaxDays] = useState(90);
   const [notifyOnNew, setNotifyOnNew] = useState(true);
   const [notifyChannels, setNotifyChannels] = useState<NotifyChannelConfig[]>([]);
   const [defaultServerId, setDefaultServerId] = useState<string>('');
@@ -39,6 +43,11 @@ export function WorkflowSettingsPanel() {
 
   useEffect(() => {
     if (!workflow) return;
+    void loadWorkflowVersions(workflow.id);
+  }, [workflow?.id, loadWorkflowVersions]);
+
+  useEffect(() => {
+    if (!workflow) return;
     if (hydratedWorkflowIdRef.current === workflow.id && dirtyRef.current) return;
     hydratedWorkflowIdRef.current = workflow.id;
     dirtyRef.current = false;
@@ -46,13 +55,15 @@ export function WorkflowSettingsPanel() {
     setName(workflow.name);
     setTargetLabel(workflow.targetLabel ?? '');
     setDescription(workflow.description ?? '');
-    setScopeInText((s?.scopeIn ?? workflow.scope.inScope).join('\n'));
     setScopeOutText((s?.scopeOut ?? workflow.scope.outOfScope).join('\n'));
     setDefaultRate(s?.defaultRate ?? 50);
     setConcurrencyPerServer(s?.concurrencyPerServer ?? 3);
     setNodeTimeoutMin(s?.nodeTimeoutMin ?? 30);
     setRunTimeoutMin(s?.runTimeoutMin ?? 240);
     setSchedule(s?.schedule ?? 'manual');
+    setSchedulePinnedVersionId(s?.schedulePinnedVersionId ?? '');
+    setRunRetentionMaxCount(s?.runRetentionMaxCount ?? 200);
+    setRunRetentionMaxDays(s?.runRetentionMaxDays ?? 90);
     setNotifyOnNew(s?.notifyOnNew ?? true);
     setNotifyChannels(s?.notifyChannels ?? []);
     setDefaultServerId(s?.defaultServerId ?? '');
@@ -62,10 +73,6 @@ export function WorkflowSettingsPanel() {
     setAuthorizedAckBy(s?.authorizedAckBy ?? workflow.scope.authorizedBy ?? null);
   }, [workflow]);
 
-  const parsedIn = useMemo(
-    () => scopeInText.split(/\r?\n|,/).map((s) => s.trim()).filter(Boolean),
-    [scopeInText],
-  );
   const parsedOut = useMemo(
     () => scopeOutText.split(/\r?\n|,/).map((s) => s.trim()).filter(Boolean),
     [scopeOutText],
@@ -74,7 +81,7 @@ export function WorkflowSettingsPanel() {
   const scopeTestResult = useMemo(() => {
     if (!testTarget.trim()) return null;
     const engine = new ScopeEngine({
-      inScope: parsedIn,
+      inScope: [],
       outOfScope: parsedOut,
       notes: '',
       authorized,
@@ -82,7 +89,7 @@ export function WorkflowSettingsPanel() {
       authorizedBy: authorizedAckBy,
     });
     return engine.check(testTarget.trim());
-  }, [testTarget, parsedIn, parsedOut, authorized, authorizedAckAt, authorizedAckBy]);
+  }, [testTarget, parsedOut, authorized, authorizedAckAt, authorizedAckBy]);
 
   const scheduleValidation = useMemo(() => validateScheduleExpression(schedule), [schedule]);
   const nextRunDate = useMemo(
@@ -90,34 +97,50 @@ export function WorkflowSettingsPanel() {
     [schedule, scheduleValidation.valid],
   );
 
-  // Automatic debounced cloud save (800ms) — zero Save buttons anywhere
+  const buildSettingsPayload = (overrideDefaultServerId?: string) => {
+    const resolvedDefaultServer = overrideDefaultServerId !== undefined ? overrideDefaultServerId : defaultServerId;
+    const settings: WorkflowSettings = {
+      scopeIn: [],
+      scopeOut: parsedOut,
+      defaultRate,
+      concurrencyPerServer,
+      nodeTimeoutMin,
+      runTimeoutMin,
+      schedule: schedule.trim() || 'manual',
+      schedulePinnedVersionId: schedulePinnedVersionId || null,
+      runRetentionMaxCount: Math.max(10, Math.min(5000, Number(runRetentionMaxCount) || 200)),
+      runRetentionMaxDays: Math.max(1, Math.min(3650, Number(runRetentionMaxDays) || 90)),
+      notifyOnNew,
+      notifyChannels,
+      authorizedAckAt: authorized ? (authorizedAckAt ?? new Date().toISOString()) : null,
+      authorizedAckBy: authorized ? (authorizedAckBy ?? user?.email ?? 'workspace-owner') : null,
+      defaultServerId: resolvedDefaultServer || null,
+    };
+    return {
+      name: name.trim() || workflow?.name || 'Untitled workflow',
+      targetLabel: targetLabel.trim(),
+      description,
+      settings,
+    };
+  };
+
+  const pendingFlushRef = useRef<(() => void) | null>(null);
+
   useEffect(() => {
-    if (!workflow || !dirtyRef.current || !scheduleValidation.valid) return;
+    if (!workflow || !scheduleValidation.valid) {
+      pendingFlushRef.current = null;
+      return;
+    }
+    const wfId = workflow.id;
+    const payload = buildSettingsPayload();
+    pendingFlushRef.current = () => {
+      dirtyRef.current = false;
+      void saveWorkflowSettings(wfId, payload, { silent: true }).catch(() => {});
+    };
+
+    if (!dirtyRef.current) return;
     const timer = window.setTimeout(() => {
-      const settings: WorkflowSettings = {
-        scopeIn: parsedIn,
-        scopeOut: parsedOut,
-        defaultRate,
-        concurrencyPerServer,
-        nodeTimeoutMin,
-        runTimeoutMin,
-        schedule: schedule.trim() || 'manual',
-        notifyOnNew,
-        notifyChannels,
-        authorizedAckAt: authorized ? (authorizedAckAt ?? new Date().toISOString()) : null,
-        authorizedAckBy: authorized ? (authorizedAckBy ?? user?.email ?? 'workspace-owner') : null,
-        defaultServerId: defaultServerId || null,
-      };
-      void saveWorkflowSettings(
-        workflow.id,
-        {
-          name: name.trim() || workflow.name,
-          targetLabel: targetLabel.trim(),
-          description,
-          settings,
-        },
-        { silent: true },
-      )
+      void saveWorkflowSettings(wfId, payload, { silent: true })
         .then(() => {
           dirtyRef.current = false;
         })
@@ -131,13 +154,15 @@ export function WorkflowSettingsPanel() {
     name,
     targetLabel,
     description,
-    parsedIn,
     parsedOut,
     defaultRate,
     concurrencyPerServer,
     nodeTimeoutMin,
     runTimeoutMin,
     schedule,
+    schedulePinnedVersionId,
+    runRetentionMaxCount,
+    runRetentionMaxDays,
     scheduleValidation.valid,
     notifyOnNew,
     notifyChannels,
@@ -150,10 +175,42 @@ export function WorkflowSettingsPanel() {
     setToast,
   ]);
 
+  // Flush any unsaved settings immediately when switching away from Settings tab
+  useEffect(() => {
+    return () => {
+      if (dirtyRef.current && pendingFlushRef.current) {
+        pendingFlushRef.current();
+      }
+    };
+  }, []);
+
   if (!workflow) return null;
 
   const markDirty = () => {
     dirtyRef.current = true;
+  };
+
+  const handleDefaultServerChange = (nextServerId: string) => {
+    setDefaultServerId(nextServerId);
+    dirtyRef.current = false;
+    const payload = buildSettingsPayload(nextServerId);
+    const chosen = nextServerId ? servers.find((s) => s.id === nextServerId) : null;
+    void saveWorkflowSettings(
+      workflow.id,
+      { ...payload, applyDefaultServerToNodes: Boolean(nextServerId) },
+      { silent: true },
+    )
+      .then(() => {
+        setToast({
+          kind: 'ok',
+          message: chosen
+            ? `Default server set to "${chosen.name}" — applied to workflow nodes`
+            : 'Default server cleared — new nodes will use first available server',
+        });
+      })
+      .catch((err) => {
+        setToast({ kind: 'err', message: err instanceof Error ? err.message : 'Failed to apply default server' });
+      });
   };
 
   const handleToggleAuthorized = (checked: boolean) => {
@@ -253,10 +310,14 @@ export function WorkflowSettingsPanel() {
               />
             </label>
             <label className="block text-[12px] text-[var(--rf-mut)]">
-              Default server for new nodes
+              Default server for workflow
               <select
                 value={defaultServerId}
-                onChange={(e) => setDefaultServerId(e.target.value)}
+                onChange={(e) => {
+                  e.stopPropagation();
+                  handleDefaultServerChange(e.target.value);
+                }}
+                data-testid="workflow-default-server-select"
                 className="mt-1 block w-full rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-3 py-1.5 text-[13px] text-[var(--rf-fg)]"
               >
                 <option value="">First available server</option>
@@ -266,6 +327,9 @@ export function WorkflowSettingsPanel() {
                   </option>
                 ))}
               </select>
+              <span className="mt-1 block text-[11px] text-[var(--rf-mut)]/80">
+                Applies immediately to all tool nodes in this workflow and newly added nodes.
+              </span>
             </label>
           </div>
           <label className="block text-[12px] text-[var(--rf-mut)]">
@@ -279,38 +343,32 @@ export function WorkflowSettingsPanel() {
           </label>
         </section>
 
-        {/* Scope & Live Tester */}
+        {/* Out-of-Scope Enforcement & Live Tester */}
         <section className="rounded-lg border border-[var(--rf-line)] bg-[var(--rf-panel)] p-5 space-y-4">
           <div className="flex items-center justify-between gap-2">
-            <h3 className="font-mono text-[11.5px] uppercase tracking-wider text-[var(--rf-mut)]">
-              Scope enforcement (out-of-scope always wins)
-            </h3>
-            <span className="font-mono text-[11px] text-[var(--rf-mut)]">
-              {parsedIn.length} in-scope · {parsedOut.length} excluded
+            <div>
+              <h3 className="font-mono text-[11.5px] uppercase tracking-wider text-[var(--rf-mut)]">
+                Out-of-scope enforcement
+              </h3>
+              <p className="mt-0.5 text-[12px] text-[var(--rf-mut)]">
+                Targets are allowed by default unless they match an exclusion rule below. Matching hosts, wildcards, and CIDRs are dropped before execution and output collection.
+              </p>
+            </div>
+            <span className="font-mono text-[11px] text-[var(--rf-mut)] shrink-0">
+              {parsedOut.length} excluded
             </span>
           </div>
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            <label className="block text-[12px] text-[var(--rf-mut)]">
-              In-scope domains, wildcards, or CIDRs (one per line)
-              <textarea
-                rows={4}
-                value={scopeInText}
-                onChange={(e) => setScopeInText(e.target.value)}
-                placeholder={'*.example.com\nexample.com\n93.184.216.0/24'}
-                className="mt-1 block w-full rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-3 py-2 font-mono text-[12px] text-[var(--rf-fg)]"
-              />
-            </label>
-            <label className="block text-[12px] text-[var(--rf-mut)]">
-              Out-of-scope exclusions (one per line)
-              <textarea
-                rows={4}
-                value={scopeOutText}
-                onChange={(e) => setScopeOutText(e.target.value)}
-                placeholder={'admin.example.com\n*.internal.example.com'}
-                className="mt-1 block w-full rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-3 py-2 font-mono text-[12px] text-[var(--rf-fg)]"
-              />
-            </label>
-          </div>
+          <label className="block text-[12px] text-[var(--rf-mut)]">
+            Out-of-scope exclusions (domains, wildcards, or CIDRs — one per line)
+            <textarea
+              rows={4}
+              value={scopeOutText}
+              onChange={(e) => setScopeOutText(e.target.value)}
+              data-testid="workflow-scope-out-textarea"
+              placeholder={'admin.example.com\n*.internal.example.com\n10.0.0.0/8'}
+              className="mt-1 block w-full rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-3 py-2 font-mono text-[12px] text-[var(--rf-fg)]"
+            />
+          </label>
 
           {/* Live Host Tester */}
           <div className="rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] p-3.5 space-y-2">
@@ -335,7 +393,7 @@ export function WorkflowSettingsPanel() {
                 >
                   <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
                   <span>
-                    {scopeTestResult.allowed ? 'IN SCOPE' : 'OUT OF SCOPE'} — {scopeTestResult.reason}
+                    {scopeTestResult.allowed ? 'ALLOWED' : 'OUT OF SCOPE'} — {scopeTestResult.reason}
                   </span>
                 </div>
               )}
@@ -445,6 +503,81 @@ export function WorkflowSettingsPanel() {
               )}
             </div>
           </div>
+
+          {schedule !== 'manual' && (
+            <div className="pt-2 border-t border-[var(--rf-line)] grid grid-cols-1 md:grid-cols-2 gap-3 items-end">
+              <label className="block text-[12px] text-[var(--rf-mut)]">
+                Version to run on schedule
+                <select
+                  value={schedulePinnedVersionId}
+                  onChange={(e) => {
+                    markDirty();
+                    setSchedulePinnedVersionId(e.target.value);
+                  }}
+                  data-testid="schedule-pin-select"
+                  className="mt-1 block w-full rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-3 py-1.5 text-[12.5px] text-[var(--rf-fg)]"
+                >
+                  <option value="">Latest draft (snapshot on change)</option>
+                  {workflowVersions.map((v) => (
+                    <option key={v.id} value={v.id}>
+                      Pin to v{v.number}
+                      {v.label ? ` — ${v.label}` : ''}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <div className="text-[11.5px] text-[var(--rf-mut)] flex items-center gap-1.5 pb-1.5">
+                {schedulePinnedVersionId ? (
+                  <>
+                    <Pin className="w-3.5 h-3.5 text-[var(--rf-accent)] shrink-0" aria-hidden="true" />
+                    <span>Pinned: draft edits will not change scheduled runs until unpinned.</span>
+                  </>
+                ) : (
+                  <span>Each scheduled run snapshots the current draft (or reuses the latest version if unchanged).</span>
+                )}
+              </div>
+            </div>
+          )}
+        </section>
+
+        {/* Run & Version Retention */}
+        <section className="rounded-lg border border-[var(--rf-line)] bg-[var(--rf-panel)] p-5 space-y-4">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="font-mono text-[11.5px] uppercase tracking-wider text-[var(--rf-mut)]">
+              Run &amp; version retention
+            </h3>
+            <span className="font-mono text-[11px] text-[var(--rf-mut)]">Daily cleanup</span>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+            <label className="block text-[12px] text-[var(--rf-mut)]">
+              Max runs retained per workflow
+              <input
+                type="number"
+                min={10}
+                max={5000}
+                value={runRetentionMaxCount}
+                onChange={(e) => setRunRetentionMaxCount(Number(e.target.value) || 200)}
+                data-testid="retention-max-count-input"
+                className="mt-1 block w-full rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-3 py-1.5 font-mono text-[12.5px] text-[var(--rf-fg)]"
+              />
+            </label>
+            <label className="block text-[12px] text-[var(--rf-mut)]">
+              Max run age (days)
+              <input
+                type="number"
+                min={1}
+                max={3650}
+                value={runRetentionMaxDays}
+                onChange={(e) => setRunRetentionMaxDays(Number(e.target.value) || 90)}
+                data-testid="retention-max-days-input"
+                className="mt-1 block w-full rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-3 py-1.5 font-mono text-[12.5px] text-[var(--rf-fg)]"
+              />
+            </label>
+          </div>
+          <p className="text-[11.5px] text-[var(--rf-mut)]">
+            Versions linked to retained runs, manually labelled checkpoints, or pinned schedules are never deleted.
+            Unreferenced checkpoints are capped at the latest 20 per workflow.
+          </p>
         </section>
 
         {/* Notifications */}

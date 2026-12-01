@@ -1,0 +1,15 @@
+# Example Caddy reverse proxy configuration for self-hosted ReconFlow with automatic HTTPS.
+# Mount this into a Caddy container on the same Docker network as `reconflow`.
+#
+# flush_interval -1 disables response buffering so ReconFlow live SSE streams
+# (run logs, workspace updates, server onboarding) arrive in real time.
+
+reconflow.yourdomain.com {
+    encode zstd gzip
+
+    reverse_proxy reconflow:3000 {
+        flush_interval -1
+        header_up X-Forwarded-Proto {scheme}
+        header_up X-Forwarded-Host {host}
+    }
+}
