@@ -403,11 +403,7 @@ async function bootstrap() {
       updatedAt: now,
       archivedAt: null,
     };
-    const saved = db.saveWorkflow(req.user!.workspaceId, toCreate, {
-      recordVersion: true,
-      trigger: 'import',
-      versionLabel: 'Imported from JSON',
-    });
+    const saved = db.saveWorkflow(req.user!.workspaceId, toCreate);
     recordWorkspaceActivity({
       workspaceId: req.user!.workspaceId,
       workflowId: saved.id,
@@ -424,10 +420,29 @@ async function bootstrap() {
     });
   });
 
+  /**
+   * Draft save route.
+   * HARD RULE: NEVER writes to `workflow_versions` — neither on normal saves nor on 409 conflict.
+   */
   app.put('/api/workflows/:id', (req: AuthenticatedRequest, res) => {
-    const { expectedRevision, recordVersion, versionLabel, clientTabId, ...graphBody } = (req.body ?? {}) as Record<string, unknown>;
-    const headerTabId = typeof req.headers['x-reconflow-tab-id'] === 'string' ? req.headers['x-reconflow-tab-id'] : undefined;
+    const { expectedRevision, clientTabId, recordVersion: _ignoredRecord, versionLabel: _ignoredLabel, ...graphBody } =
+      (req.body ?? {}) as Record<string, unknown>;
+    const headerTabId =
+      typeof req.headers['x-reconflow-tab-id'] === 'string' ? req.headers['x-reconflow-tab-id'] : undefined;
     const resolvedTabId = typeof clientTabId === 'string' && clientTabId.trim() ? clientTabId.trim() : headerTabId;
+
+    // Support standard If-Match header (<draftRevision> or W/"<draftRevision>") in addition to expectedRevision body field
+    let resolvedExpectedRevision: number | undefined =
+      typeof expectedRevision === 'number' ? expectedRevision : undefined;
+    const rawIfMatch = typeof req.headers['if-match'] === 'string' ? req.headers['if-match'].trim() : '';
+    if (resolvedExpectedRevision === undefined && rawIfMatch) {
+      const cleaned = rawIfMatch.replace(/^W\//i, '').replace(/^"|"$/g, '').trim();
+      const parsedNum = Number.parseInt(cleaned, 10);
+      if (Number.isFinite(parsedNum) && parsedNum > 0) {
+        resolvedExpectedRevision = parsedNum;
+      }
+    }
+
     const parsed = WorkflowGraphSchema.safeParse({ ...graphBody, id: req.params.id });
     if (!parsed.success) {
       res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid workflow graph' });
@@ -435,11 +450,8 @@ async function bootstrap() {
     }
     try {
       const saved = db.saveWorkflow(req.user!.workspaceId, parsed.data, {
-        expectedRevision: typeof expectedRevision === 'number' ? expectedRevision : undefined,
+        expectedRevision: resolvedExpectedRevision,
         clientTabId: resolvedTabId,
-        recordVersion: recordVersion !== false,
-        trigger: 'autosave',
-        versionLabel: typeof versionLabel === 'string' && versionLabel.trim() ? versionLabel.trim() : 'Autosave',
       });
       emitWorkspaceWorkflowUpdate(req.user!.workspaceId, saved.id);
       res.json({ workflow: saved, summary: buildWorkflowSummary(req.user!.workspaceId, saved) });
@@ -448,7 +460,7 @@ async function bootstrap() {
         res.status(409).json({
           error: err.message,
           latestWorkflow: err.latestWorkflow,
-          previousVersionId: err.previousVersionId,
+          serverDraftRevision: err.latestWorkflow.draftRevision ?? err.latestWorkflow.revision ?? 1,
         });
         return;
       }
@@ -462,23 +474,103 @@ async function bootstrap() {
       res.status(404).json({ error: 'Workflow not found' });
       return;
     }
-    res.json({ versions: db.listWorkflowVersions(req.user!.workspaceId, wf.id, 20) });
+    res.json({ versions: db.listWorkflowVersions(req.user!.workspaceId, wf.id) });
   });
 
-  app.post('/api/workflows/:id/versions/:versionId/restore', (req: AuthenticatedRequest, res) => {
-    const restored = db.restoreWorkflowVersion(
+  app.post('/api/workflows/:id/versions', (req: AuthenticatedRequest, res) => {
+    const bodySchema = z.object({
+      label: z.string().max(120).nullable().optional(),
+    });
+    const parsed = bodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid checkpoint payload' });
+      return;
+    }
+    const created = db.createManualCheckpoint(
+      req.user!.workspaceId,
+      String(req.params.id),
+      parsed.data.label ?? null,
+    );
+    if (!created) {
+      res.status(404).json({ error: 'Workflow not found' });
+      return;
+    }
+    const versions = db.listWorkflowVersions(req.user!.workspaceId, String(req.params.id));
+    const enriched = versions.find((v) => v.id === created.id) ?? created;
+    res.status(201).json({ version: enriched, versions });
+  });
+
+  app.get('/api/workflows/:id/versions/:versionId', (req: AuthenticatedRequest, res) => {
+    const ver = db.getWorkflowVersion(
       req.user!.workspaceId,
       String(req.params.id),
       String(req.params.versionId),
     );
-    if (!restored) {
+    if (!ver) {
       res.status(404).json({ error: 'Workflow version not found' });
       return;
     }
-    emitWorkspaceWorkflowUpdate(req.user!.workspaceId, restored.id);
+    res.json({ version: ver });
+  });
+
+  app.patch('/api/workflows/:id/versions/:versionId', (req: AuthenticatedRequest, res) => {
+    const bodySchema = z.object({
+      label: z.string().max(120).nullable(),
+    });
+    const parsed = bodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid version label' });
+      return;
+    }
+    const updated = db.renameWorkflowVersion(
+      req.user!.workspaceId,
+      String(req.params.id),
+      String(req.params.versionId),
+      parsed.data.label,
+    );
+    if (!updated) {
+      res.status(404).json({ error: 'Workflow version not found' });
+      return;
+    }
     res.json({
-      workflow: restored,
-      summary: buildWorkflowSummary(req.user!.workspaceId, restored),
+      version: updated,
+      versions: db.listWorkflowVersions(req.user!.workspaceId, String(req.params.id)),
+    });
+  });
+
+  app.post('/api/workflows/:id/versions/:versionId/restore', (req: AuthenticatedRequest, res) => {
+    const result = db.restoreWorkflowVersion(
+      req.user!.workspaceId,
+      String(req.params.id),
+      String(req.params.versionId),
+    );
+    if (!result) {
+      res.status(404).json({ error: 'Workflow version not found' });
+      return;
+    }
+    emitWorkspaceWorkflowUpdate(req.user!.workspaceId, result.workflow.id);
+    res.json({
+      workflow: result.workflow,
+      safetyCheckpoint: result.safetyCheckpoint,
+      versions: db.listWorkflowVersions(req.user!.workspaceId, result.workflow.id),
+      summary: buildWorkflowSummary(req.user!.workspaceId, result.workflow),
+    });
+  });
+
+  app.post('/api/workflows/:id/versions/:versionId/duplicate', (req: AuthenticatedRequest, res) => {
+    const copy = db.duplicateFromVersion(
+      req.user!.workspaceId,
+      String(req.params.id),
+      String(req.params.versionId),
+    );
+    if (!copy) {
+      res.status(404).json({ error: 'Workflow version not found' });
+      return;
+    }
+    emitWorkspaceWorkflowUpdate(req.user!.workspaceId, copy.id);
+    res.status(201).json({
+      workflow: copy,
+      summary: buildWorkflowSummary(req.user!.workspaceId, copy),
     });
   });
 
@@ -597,17 +689,13 @@ async function bootstrap() {
         const nextSlot = getNextCronDate(wf.settings.schedule, new Date());
         if (nextSlot) {
           skippedScheduledAt = nextSlot.toISOString();
-          wf = db.saveWorkflow(
-            req.user!.workspaceId,
-            {
-              ...wf,
-              settings: {
-                ...wf.settings,
-                skipNextScheduledAt: skippedScheduledAt,
-              },
+          wf = db.saveWorkflow(req.user!.workspaceId, {
+            ...wf,
+            settings: {
+              ...wf.settings,
+              skipNextScheduledAt: skippedScheduledAt,
             },
-            { recordVersion: false },
-          );
+          });
           emitWorkspaceWorkflowUpdate(req.user!.workspaceId, wf.id);
         }
       }
@@ -1081,7 +1169,7 @@ async function bootstrap() {
       // Decouple execution from editor revision counter (n8n Save vs Execute model):
       // only create the workflow record if it doesn't exist yet; never silently bump revision behind the editor.
       if (!db.getWorkflow(req.user!.workspaceId, parsed.data.graph.id)) {
-        db.saveWorkflow(req.user!.workspaceId, parsed.data.graph, { recordVersion: false });
+        db.saveWorkflow(req.user!.workspaceId, parsed.data.graph);
       }
       const run = await startWorkflowRun({
         workspaceId: req.user!.workspaceId,

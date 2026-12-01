@@ -4,10 +4,12 @@ import { emitWorkspaceWorkflowUpdate, recordWorkspaceActivity, startWorkflowRun 
 import type { ExecutionTransport } from './transport';
 
 let schedulerTimer: ReturnType<typeof setInterval> | null = null;
+let retentionGcTimer: ReturnType<typeof setInterval> | null = null;
 
 /**
  * Evaluates all persisted scheduled workflows against `now` and fires due runs with `trigger = 'schedule'`.
  * Idempotent per workflow per minute (backed by SQLite `scheduler_state`), so restarts never double-fire.
+ * Supports both default (latest draft with canonical hash deduplication) and pinned-version schedules.
  */
 export async function tickScheduler(
   now: Date = new Date(),
@@ -28,22 +30,18 @@ export async function tickScheduler(
 
     const wsId = wf.workspaceId ?? 'ws-default';
 
-    // Honor one-shot "Run (skip next scheduled run)" marker
+    // Honor one-shot "Run (skip next scheduled run)" marker (draft metadata update only, never creates version)
     if (wf.settings?.skipNextScheduledAt) {
       const skipDate = new Date(wf.settings.skipNextScheduledAt);
       if (!Number.isNaN(skipDate.getTime()) && formatUtcMinuteKey(skipDate) === minuteKey) {
         db.markScheduledMinute(wf.id, minuteKey);
-        db.saveWorkflow(
-          wsId,
-          {
-            ...wf,
-            settings: {
-              ...wf.settings,
-              skipNextScheduledAt: null,
-            },
+        db.saveWorkflow(wsId, {
+          ...wf,
+          settings: {
+            ...wf.settings,
+            skipNextScheduledAt: null,
           },
-          { recordVersion: false },
-        );
+        });
         recordWorkspaceActivity({
           workspaceId: wsId,
           workflowId: wf.id,
@@ -70,6 +68,7 @@ export async function tickScheduler(
         userId: DEFAULT_USER_ID,
         userEmail: DEFAULT_USER_EMAIL,
         graph: wf,
+        pinnedVersionId: wf.settings?.schedulePinnedVersionId ?? null,
         trigger: 'schedule',
         transport: options?.transport,
         waitForCompletion: options?.waitForCompletion,
@@ -84,18 +83,41 @@ export async function tickScheduler(
 }
 
 export function startScheduler(intervalMs = 30_000): void {
-  if (schedulerTimer) return;
-  schedulerTimer = setInterval(() => {
-    void tickScheduler(new Date()).catch((err) => {
-      console.error('[ReconFlow scheduler] tick error:', err);
-    });
-  }, intervalMs);
-  schedulerTimer.unref?.();
+  if (!schedulerTimer) {
+    schedulerTimer = setInterval(() => {
+      void tickScheduler(new Date()).catch((err) => {
+        console.error('[ReconFlow scheduler] tick error:', err);
+      });
+    }, intervalMs);
+    schedulerTimer.unref?.();
+  }
+
+  // Daily garbage collection for run retention & orphan unlabelled versions
+  if (!retentionGcTimer) {
+    const DAY_MS = 24 * 60 * 60 * 1000;
+    retentionGcTimer = setInterval(() => {
+      try {
+        const result = db.runRetentionGarbageCollection(new Date());
+        if (result.deletedRuns > 0 || result.deletedVersions > 0) {
+          console.log(
+            `[ReconFlow retention GC] pruned ${result.deletedRuns} expired run(s) and ${result.deletedVersions} unreferenced version(s).`,
+          );
+        }
+      } catch (err) {
+        console.error('[ReconFlow retention GC] error:', err);
+      }
+    }, DAY_MS);
+    retentionGcTimer.unref?.();
+  }
 }
 
 export function stopScheduler(): void {
   if (schedulerTimer) {
     clearInterval(schedulerTimer);
     schedulerTimer = null;
+  }
+  if (retentionGcTimer) {
+    clearInterval(retentionGcTimer);
+    retentionGcTimer = null;
   }
 }

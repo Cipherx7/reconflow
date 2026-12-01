@@ -227,6 +227,8 @@ export function buildWorkflowSummary(workspaceId: string, wf: WorkflowGraph): Wo
     const failedNode = Object.values(latest.nodeResults).find((n) => n.status === 'failed');
     latestRunSummary = {
       id: latest.id,
+      versionId: latest.versionId ?? null,
+      versionNumber: latest.versionNumber ?? null,
       status: latest.status,
       trigger: latest.trigger ?? 'manual',
       startedAt: latest.startedAt,
@@ -247,6 +249,10 @@ export function buildWorkflowSummary(workspaceId: string, wf: WorkflowGraph): Wo
     };
   }
 
+  const pinnedVersionId = normalized.settings?.schedulePinnedVersionId ?? null;
+  const pinnedVer = pinnedVersionId ? db.getWorkflowVersion(workspaceId, normalized.id, pinnedVersionId) : null;
+  const latestVersionNumber = db.getLatestVersionNumber(workspaceId, normalized.id);
+
   return {
     id: normalized.id,
     workspaceId,
@@ -256,6 +262,9 @@ export function buildWorkflowSummary(workspaceId: string, wf: WorkflowGraph): Wo
     displayStatus,
     authorized: Boolean(normalized.scope.authorized && normalized.settings?.authorizedAckAt),
     schedule,
+    schedulePinnedVersionId: pinnedVer ? pinnedVer.id : null,
+    schedulePinnedVersionNumber: pinnedVer ? pinnedVer.number : null,
+    latestVersionNumber,
     nextScheduledAt: nextDate ? nextDate.toISOString() : null,
     boundServers: Array.from(boundMap.values()),
     nodeCount: normalized.nodes.length,
@@ -629,6 +638,7 @@ export interface StartRunOptions {
   userId: string;
   userEmail: string;
   graph: WorkflowGraph;
+  pinnedVersionId?: string | null;
   transport?: ExecutionTransport;
   mode?: 'all' | 'from_node' | 'single_node';
   targetNodeId?: string;
@@ -645,6 +655,7 @@ export async function startWorkflowRun(options: StartRunOptions): Promise<RunRec
     workspaceId,
     userId,
     userEmail,
+    pinnedVersionId,
     mode = 'all',
     targetNodeId,
     pinnedInput,
@@ -654,12 +665,50 @@ export async function startWorkflowRun(options: StartRunOptions): Promise<RunRec
     ephemeralServerSecrets,
   } = options;
 
-  const graph = normalizeWorkflowGraph(options.graph, workspaceId);
+  // If pinnedVersionId is supplied (e.g. scheduled run pinned to vN), resolve that immutable snapshot
+  let resolvedPinnedVersion = pinnedVersionId
+    ? db.getWorkflowVersion(workspaceId, options.graph.id, pinnedVersionId)
+    : null;
+  if (pinnedVersionId && !resolvedPinnedVersion) {
+    throw new Error(`Pinned version "${pinnedVersionId}" no longer exists. Update the workflow schedule pin.`);
+  }
 
+  const graphSource = resolvedPinnedVersion?.snapshot
+    ? {
+        ...structuredClone(resolvedPinnedVersion.snapshot),
+        id: options.graph.id,
+        workspaceId,
+        name: options.graph.name,
+        // Preserve current authorization acknowledgement from workflow settings when running a pinned version
+        scope: {
+          ...resolvedPinnedVersion.snapshot.scope,
+          authorized: Boolean(options.graph.scope.authorized || resolvedPinnedVersion.snapshot.scope.authorized),
+          authorizedAt: options.graph.scope.authorizedAt ?? resolvedPinnedVersion.snapshot.scope.authorizedAt,
+          authorizedBy: options.graph.scope.authorizedBy ?? resolvedPinnedVersion.snapshot.scope.authorizedBy,
+        },
+        settings: resolvedPinnedVersion.snapshot.settings
+          ? {
+              ...resolvedPinnedVersion.snapshot.settings,
+              authorizedAckAt:
+                options.graph.settings?.authorizedAckAt ?? resolvedPinnedVersion.snapshot.settings.authorizedAckAt,
+              authorizedAckBy:
+                options.graph.settings?.authorizedAckBy ?? resolvedPinnedVersion.snapshot.settings.authorizedAckBy,
+            }
+          : options.graph.settings,
+      }
+    : options.graph;
+
+  const graph = normalizeWorkflowGraph(graphSource, workspaceId);
+
+  // ---- VALIDATION MUST PASS BEFORE ANY VERSION IS CREATED ----
   if (!graph.scope.authorized || !graph.settings?.authorizedAckAt) {
     throw new Error(
       'Authorization acknowledgement is required before running this workflow. Tick "I am authorised to test these targets" in Workflow Settings.',
     );
+  }
+
+  if (graph.scope.inScope.length === 0) {
+    throw new Error('At least one in-scope domain or wildcard is required before running this workflow.');
   }
 
   const servers = db.listServers(workspaceId);
@@ -678,6 +727,10 @@ export async function startWorkflowRun(options: StartRunOptions): Promise<RunRec
     const first = plan.errors[0]!;
     throw new Error(`${first.message} ${first.fixHint}`);
   }
+
+  // ---- VALIDATION PASSED: CREATE OR REUSE IMMUTABLE VERSION ----
+  const runVersion = resolvedPinnedVersion ?? db.ensureVersionForRun(workspaceId, graph);
+  const executionSnapshot = structuredClone(runVersion.snapshot ?? graph);
 
   const wsSettings = db.getSettings(workspaceId);
   const transport = options.transport ?? createTransport(wsSettings.transportMode);
@@ -731,13 +784,15 @@ export async function startWorkflowRun(options: StartRunOptions): Promise<RunRec
     workspaceId,
     workflowId: graph.id,
     workflowName: graph.name,
+    versionId: runVersion.id,
+    versionNumber: runVersion.number,
     status: 'running',
     trigger,
     transportMode: transport.mode,
     startedAt,
     finishedAt: null,
     durationMs: null,
-    graphSnapshot: structuredClone(graph),
+    graphSnapshot: executionSnapshot,
     settingsSnapshot: structuredClone(graph.settings!),
     progress: initialWeighted.progress,
     hasIndeterminateActiveNode: false,

@@ -229,7 +229,10 @@ export const WorkflowSettingsSchema = z.object({
   nodeTimeoutMin: z.coerce.number().int().min(1).max(720).default(15),
   runTimeoutMin: z.coerce.number().int().min(5).max(2880).default(180),
   schedule: z.string().min(1).max(64).default('manual'),
+  schedulePinnedVersionId: z.string().max(128).nullable().optional().default(null),
   skipNextScheduledAt: z.string().nullable().optional().default(null),
+  runRetentionMaxCount: z.coerce.number().int().min(10).max(5000).optional().default(200),
+  runRetentionMaxDays: z.coerce.number().int().min(1).max(3650).optional().default(90),
   notifyOnNew: z.boolean().default(true),
   notifyChannels: z.array(NotifyChannelSchema).max(8).default([]),
   authorizedAckAt: z.string().nullable().default(null),
@@ -253,6 +256,8 @@ export const WorkflowGraphSchema = z.object({
   description: z.string().max(1000).default(''),
   targetLabel: z.string().max(120).optional(),
   revision: z.number().int().min(1).optional(),
+  draftRevision: z.number().int().min(1).optional(),
+  draftUpdatedAt: z.string().optional(),
   nodes: z.array(
     z.object({
       id: z.string().min(1),

@@ -175,7 +175,10 @@ export interface WorkflowSettings {
   nodeTimeoutMin: number;
   runTimeoutMin: number;
   schedule: string; // 'manual' or 5-field cron string
+  schedulePinnedVersionId?: string | null; // null = always run latest draft; string = run pinned versionId
   skipNextScheduledAt?: string | null; // ISO UTC timestamp of next scheduled occurrence to skip once
+  runRetentionMaxCount?: number; // default 200
+  runRetentionMaxDays?: number; // default 90
   notifyOnNew: boolean;
   notifyChannels: NotifyChannelConfig[];
   authorizedAckAt: string | null;
@@ -221,6 +224,8 @@ export interface WorkflowGraph {
   description: string;
   targetLabel?: string;
   revision?: number;
+  draftRevision?: number;
+  draftUpdatedAt?: string;
   nodes: WorkflowNodeInstance[];
   edges: WorkflowEdgeInstance[];
   scope: ScopeConfig;
@@ -231,16 +236,27 @@ export interface WorkflowGraph {
   archivedAt?: string | null;
 }
 
+export type WorkflowVersionCreator = 'run' | 'manual' | 'restore';
+
 export interface WorkflowVersionRecord {
   id: string;
   workspaceId: string;
   workflowId: string;
-  revision: number;
-  label: string;
-  trigger: 'autosave' | 'manual' | 'restore' | 'import' | 'conflict-backup';
+  number: number; // sequential v1, v2, v3... per workflow
+  revision?: number; // legacy compatibility alias (= number)
+  hash: string; // SHA-256 canonical hash (excludes node positions, name, zoom, notes)
+  label: string | null;
+  createdBy: WorkflowVersionCreator;
+  trigger?: WorkflowVersionCreator | 'autosave' | 'import' | 'conflict-backup';
   nodeCount: number;
   edgeCount: number;
+  changeSummary?: string;
+  runCount?: number;
+  lastRunId?: string | null;
+  lastRunStatus?: WorkflowRunStatus | null;
+  lastRunAt?: string | null;
   createdAt: string;
+  snapshot?: WorkflowGraph;
   graph?: WorkflowGraph;
 }
 
@@ -550,6 +566,8 @@ export interface RunRecord {
   workspaceId: string;
   workflowId: string;
   workflowName: string;
+  versionId?: string | null;
+  versionNumber?: number | null;
   status: WorkflowRunStatus;
   trigger?: RunTrigger;
   transportMode: 'mock' | 'ssh';
@@ -584,6 +602,9 @@ export interface WorkflowSummary {
   displayStatus: WorkflowDisplayStatus;
   authorized: boolean;
   schedule: string;
+  schedulePinnedVersionId?: string | null;
+  schedulePinnedVersionNumber?: number | null;
+  latestVersionNumber?: number | null;
   nextScheduledAt: string | null;
   boundServers: Array<{ id: string; name: string }>;
   nodeCount: number;
@@ -592,6 +613,8 @@ export interface WorkflowSummary {
   archivedAt: string | null;
   latestRun: {
     id: string;
+    versionId?: string | null;
+    versionNumber?: number | null;
     status: WorkflowRunStatus;
     trigger: RunTrigger;
     startedAt: string;

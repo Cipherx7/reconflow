@@ -7,6 +7,8 @@ import { encryptSecretEnvelope, decryptSecretEnvelope, computeCredentialFingerpr
 import { buildTemplates } from '../shared/templates';
 import { computeItemCounts, computeWeightedRunProgress } from '../shared/progress';
 import { computeWorkflowFingerprint, evaluateRevisionConflict } from '../shared/workflowSync';
+import { computeCanonicalVersionHash, diffWorkflowSnapshots } from '../shared/versioning';
+import { migrateLegacyVersions } from './versionMigration';
 import type {
   ActivityEntry,
   ActivityType,
@@ -19,7 +21,9 @@ import type {
   ServerStatus,
   ToolVersionInfo,
   WorkflowGraph,
+  WorkflowRunStatus,
   WorkflowSettings,
+  WorkflowVersionCreator,
   WorkflowVersionRecord,
   WorkspaceRecord,
 } from '../shared/types';
@@ -103,7 +107,10 @@ export function buildDefaultWorkflowSettings(
     nodeTimeoutMin: existing?.nodeTimeoutMin ?? 30,
     runTimeoutMin: existing?.runTimeoutMin ?? 240,
     schedule: existing?.schedule ?? wf?.scheduleCron ?? 'manual',
+    schedulePinnedVersionId: existing?.schedulePinnedVersionId ?? null,
     skipNextScheduledAt: existing?.skipNextScheduledAt ?? null,
+    runRetentionMaxCount: existing?.runRetentionMaxCount ?? 200,
+    runRetentionMaxDays: existing?.runRetentionMaxDays ?? 90,
     notifyOnNew: existing?.notifyOnNew ?? true,
     notifyChannels: existing?.notifyChannels ?? [],
     authorizedAckAt: wf?.scope?.authorized === false ? null : authorizedAckAt,
@@ -374,9 +381,12 @@ export class ReconDatabase {
         id TEXT PRIMARY KEY,
         workspace_id TEXT NOT NULL,
         workflow_id TEXT NOT NULL,
-        revision INTEGER NOT NULL,
-        label TEXT NOT NULL,
-        trigger TEXT NOT NULL DEFAULT 'autosave',
+        number INTEGER NOT NULL DEFAULT 1,
+        revision INTEGER NOT NULL DEFAULT 1,
+        hash TEXT NOT NULL DEFAULT '',
+        label TEXT NOT NULL DEFAULT '',
+        created_by TEXT NOT NULL DEFAULT 'run',
+        trigger TEXT NOT NULL DEFAULT 'run',
         graph_json TEXT NOT NULL,
         created_at TEXT NOT NULL
       );
@@ -397,18 +407,41 @@ export class ReconDatabase {
     this.ensureColumn('workflows', 'created_at', 'TEXT');
     this.ensureColumn('workflows', 'archived_at', 'TEXT');
     this.ensureColumn('workflows', 'revision', 'INTEGER NOT NULL DEFAULT 1');
+    this.ensureColumn('workflows', 'draft_revision', 'INTEGER NOT NULL DEFAULT 1');
+    this.ensureColumn('workflows', 'draft_updated_at', 'TEXT');
+
+    this.ensureColumn('workflow_versions', 'number', 'INTEGER NOT NULL DEFAULT 1');
+    this.ensureColumn('workflow_versions', 'hash', "TEXT NOT NULL DEFAULT ''");
+    this.ensureColumn('workflow_versions', 'created_by', "TEXT NOT NULL DEFAULT 'run'");
 
     this.ensureColumn('runs', 'trigger', "TEXT NOT NULL DEFAULT 'manual'");
     this.ensureColumn('runs', 'progress', 'REAL NOT NULL DEFAULT 0');
     this.ensureColumn('runs', 'counts_json', 'TEXT');
+    this.ensureColumn('runs', 'version_id', 'TEXT');
+    this.ensureColumn('runs', 'version_number', 'INTEGER');
 
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_runs_workspace_wf ON runs (workspace_id, workflow_id, started_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_runs_version ON runs (version_id);
       CREATE INDEX IF NOT EXISTS idx_run_nodes_run ON run_nodes (run_id);
       CREATE INDEX IF NOT EXISTS idx_activities_ws ON activities (workspace_id, created_at DESC);
-      CREATE INDEX IF NOT EXISTS idx_wf_versions_wf ON workflow_versions (workspace_id, workflow_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_wf_versions_wf ON workflow_versions (workspace_id, workflow_id, number DESC, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_ws_creations_ip ON workspace_creations (ip, created_at DESC);
     `);
+
+    // Automatically migrate legacy autosave version clutter if present (idempotent, backed up first)
+    const legacyCount = (
+      this.db
+        .prepare("SELECT COUNT(*) as c FROM workflow_versions WHERE trigger IN ('autosave', 'conflict-backup', 'import')")
+        .get() as { c: number }
+    ).c;
+    if (legacyCount > 0) {
+      migrateLegacyVersions(this.db, { dryRun: false });
+    }
+  }
+
+  getRawDatabase(): Database.Database {
+    return this.db;
   }
 
   // ---- Anonymous Workspaces & Recovery Key Auth ----
@@ -959,7 +992,7 @@ export class ReconDatabase {
   getWorkflow(workspaceId: string, workflowId: string): WorkflowGraph | null {
     const row = this.db
       .prepare(
-        'SELECT graph_json, settings_json, target_label, created_at, archived_at, revision FROM workflows WHERE workspace_id = ? AND id = ?',
+        'SELECT graph_json, settings_json, target_label, created_at, updated_at, draft_updated_at, archived_at, revision, draft_revision FROM workflows WHERE workspace_id = ? AND id = ?',
       )
       .get(workspaceId, workflowId) as
       | {
@@ -967,17 +1000,23 @@ export class ReconDatabase {
           settings_json: string | null;
           target_label: string;
           created_at: string | null;
+          updated_at: string | null;
+          draft_updated_at: string | null;
           archived_at: string | null;
           revision: number | null;
+          draft_revision: number | null;
         }
       | undefined;
     if (!row) return null;
     const parsed = JSON.parse(row.graph_json) as WorkflowGraph;
     const settings = row.settings_json ? (JSON.parse(row.settings_json) as WorkflowSettings) : parsed.settings;
+    const draftRev = row.draft_revision ?? row.revision ?? parsed.draftRevision ?? parsed.revision ?? 1;
     return normalizeWorkflowGraph(
       {
         ...parsed,
-        revision: row.revision ?? parsed.revision ?? 1,
+        revision: draftRev,
+        draftRevision: draftRev,
+        draftUpdatedAt: row.draft_updated_at ?? row.updated_at ?? parsed.updatedAt,
         settings,
         targetLabel: row.target_label || parsed.targetLabel,
         createdAt: row.created_at ?? parsed.createdAt,
@@ -987,108 +1026,535 @@ export class ReconDatabase {
     );
   }
 
-  private recordWorkflowVersion(
+  // ---- Immutable Workflow Versions (ONLY created on Run, Manual Checkpoint, or Pre-Restore) ----
+  private nextVersionNumber(workspaceId: string, workflowId: string): number {
+    const row = this.db
+      .prepare('SELECT MAX(number) AS max_num FROM workflow_versions WHERE workspace_id = ? AND workflow_id = ?')
+      .get(workspaceId, workflowId) as { max_num: number | null };
+    return (row?.max_num ?? 0) + 1;
+  }
+
+  private insertImmutableVersion(
     workspaceId: string,
     workflow: WorkflowGraph,
-    trigger: WorkflowVersionRecord['trigger'],
-    label?: string,
-  ): string {
+    createdBy: WorkflowVersionCreator,
+    label: string | null,
+    hash?: string,
+  ): WorkflowVersionRecord {
     const versionId = `ver-${crypto.randomUUID().slice(0, 10)}`;
     const now = new Date().toISOString();
-    const rev = workflow.revision ?? 1;
+    const versionNumber = this.nextVersionNumber(workspaceId, workflow.id);
+    const canonicalHash = hash ?? computeCanonicalVersionHash(workflow);
+    const snapshot = structuredClone(workflow);
+    const cleanLabel = label && label.trim().length > 0 ? label.trim().slice(0, 120) : null;
+
     this.db
       .prepare(
-        `INSERT INTO workflow_versions (id, workspace_id, workflow_id, revision, label, trigger, graph_json, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO workflow_versions (
+          id, workspace_id, workflow_id, number, revision, hash, label, created_by, trigger, graph_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         versionId,
         workspaceId,
         workflow.id,
-        rev,
-        label ?? `Rev ${rev} (${trigger})`,
-        trigger,
-        JSON.stringify(workflow),
+        versionNumber,
+        versionNumber,
+        canonicalHash,
+        cleanLabel ?? '',
+        createdBy,
+        createdBy,
+        JSON.stringify(snapshot),
         now,
       );
 
-    // Keep last 20 versions per workflow
-    this.db
-      .prepare(
-        `DELETE FROM workflow_versions
-         WHERE workspace_id = ? AND workflow_id = ?
-           AND id NOT IN (
-             SELECT id FROM workflow_versions
-             WHERE workspace_id = ? AND workflow_id = ?
-             ORDER BY created_at DESC, revision DESC
-             LIMIT 20
-           )`,
-      )
-      .run(workspaceId, workflow.id, workspaceId, workflow.id);
-
-    return versionId;
+    return {
+      id: versionId,
+      workspaceId,
+      workflowId: workflow.id,
+      number: versionNumber,
+      revision: versionNumber,
+      hash: canonicalHash,
+      label: cleanLabel,
+      createdBy,
+      trigger: createdBy,
+      nodeCount: snapshot.nodes.length,
+      edgeCount: snapshot.edges.length,
+      runCount: 0,
+      lastRunId: null,
+      lastRunStatus: null,
+      lastRunAt: null,
+      createdAt: now,
+      snapshot,
+      graph: snapshot,
+    };
   }
 
-  listWorkflowVersions(workspaceId: string, workflowId: string, limit = 20): WorkflowVersionRecord[] {
-    const rows = this.db
+  /**
+   * Called strictly when a run starts (AFTER validation passes).
+   * Deduplicates by canonical SHA-256 hash against the latest version:
+   * - If latest version hash matches the draft hash -> reuses it (no new version).
+   * - Otherwise creates sequential v1, v2, v3...
+   */
+  ensureVersionForRun(workspaceId: string, workflow: WorkflowGraph): WorkflowVersionRecord {
+    const draftHash = computeCanonicalVersionHash(workflow);
+    const latest = this.db
       .prepare(
-        `SELECT id, workspace_id, workflow_id, revision, label, trigger, graph_json, created_at
+        `SELECT id, workspace_id, workflow_id, number, hash, label, created_by, graph_json, created_at
          FROM workflow_versions
          WHERE workspace_id = ? AND workflow_id = ?
-         ORDER BY created_at DESC, revision DESC
-         LIMIT ?`,
+         ORDER BY number DESC, created_at DESC
+         LIMIT 1`,
       )
-      .all(workspaceId, workflowId, Math.min(limit, 20)) as Array<{
+      .get(workspaceId, workflow.id) as
+      | {
+          id: string;
+          workspace_id: string;
+          workflow_id: string;
+          number: number;
+          hash: string;
+          label: string;
+          created_by: WorkflowVersionCreator;
+          graph_json: string;
+          created_at: string;
+        }
+      | undefined;
+
+    if (latest && latest.hash === draftHash) {
+      const snap = JSON.parse(latest.graph_json) as WorkflowGraph;
+      return {
+        id: latest.id,
+        workspaceId: latest.workspace_id,
+        workflowId: latest.workflow_id,
+        number: latest.number,
+        revision: latest.number,
+        hash: latest.hash,
+        label: latest.label ? latest.label : null,
+        createdBy: latest.created_by,
+        trigger: latest.created_by,
+        nodeCount: snap.nodes.length,
+        edgeCount: snap.edges.length,
+        createdAt: latest.created_at,
+        snapshot: snap,
+        graph: snap,
+      };
+    }
+
+    return this.insertImmutableVersion(workspaceId, workflow, 'run', null, draftHash);
+  }
+
+  createManualCheckpoint(
+    workspaceId: string,
+    workflowId: string,
+    label?: string | null,
+  ): WorkflowVersionRecord | null {
+    const draft = this.getWorkflow(workspaceId, workflowId);
+    if (!draft) return null;
+    const created = this.insertImmutableVersion(workspaceId, draft, 'manual', label ?? null);
+    this.pruneUnreferencedCheckpoints(workspaceId, workflowId, 20);
+    return created;
+  }
+
+  renameWorkflowVersion(
+    workspaceId: string,
+    workflowId: string,
+    versionId: string,
+    label: string | null,
+  ): WorkflowVersionRecord | null {
+    const clean = label && label.trim().length > 0 ? label.trim().slice(0, 120) : '';
+    const res = this.db
+      .prepare(
+        'UPDATE workflow_versions SET label = ? WHERE workspace_id = ? AND workflow_id = ? AND id = ?',
+      )
+      .run(clean, workspaceId, workflowId, versionId);
+    if (res.changes === 0) return null;
+    return this.getWorkflowVersion(workspaceId, workflowId, versionId);
+  }
+
+  getWorkflowVersion(
+    workspaceId: string,
+    workflowId: string,
+    versionId: string,
+  ): WorkflowVersionRecord | null {
+    const row = this.db
+      .prepare(
+        `SELECT id, workspace_id, workflow_id, number, hash, label, created_by, graph_json, created_at
+         FROM workflow_versions
+         WHERE workspace_id = ? AND workflow_id = ? AND id = ?`,
+      )
+      .get(workspaceId, workflowId, versionId) as
+      | {
+          id: string;
+          workspace_id: string;
+          workflow_id: string;
+          number: number;
+          hash: string;
+          label: string;
+          created_by: WorkflowVersionCreator;
+          graph_json: string;
+          created_at: string;
+        }
+      | undefined;
+    if (!row) return null;
+    const snap = JSON.parse(row.graph_json) as WorkflowGraph;
+    const runMeta = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt,
+                (SELECT id FROM runs WHERE version_id = ? ORDER BY started_at DESC LIMIT 1) AS last_id,
+                (SELECT status FROM runs WHERE version_id = ? ORDER BY started_at DESC LIMIT 1) AS last_status,
+                (SELECT started_at FROM runs WHERE version_id = ? ORDER BY started_at DESC LIMIT 1) AS last_at
+         FROM runs WHERE version_id = ?`,
+      )
+      .get(row.id, row.id, row.id, row.id) as {
+      cnt: number;
+      last_id: string | null;
+      last_status: WorkflowRunStatus | null;
+      last_at: string | null;
+    };
+
+    return {
+      id: row.id,
+      workspaceId: row.workspace_id,
+      workflowId: row.workflow_id,
+      number: row.number,
+      revision: row.number,
+      hash: row.hash,
+      label: row.label ? row.label : null,
+      createdBy: row.created_by,
+      trigger: row.created_by,
+      nodeCount: snap.nodes.length,
+      edgeCount: snap.edges.length,
+      runCount: runMeta.cnt,
+      lastRunId: runMeta.last_id,
+      lastRunStatus: runMeta.last_status,
+      lastRunAt: runMeta.last_at,
+      createdAt: row.created_at,
+      snapshot: snap,
+      graph: snap,
+    };
+  }
+
+  getLatestVersionNumber(workspaceId: string, workflowId: string): number | null {
+    const row = this.db
+      .prepare('SELECT MAX(number) AS max_num FROM workflow_versions WHERE workspace_id = ? AND workflow_id = ?')
+      .get(workspaceId, workflowId) as { max_num: number | null };
+    return row?.max_num ?? null;
+  }
+
+  countWorkflowVersions(workspaceId: string, workflowId: string): number {
+    const row = this.db
+      .prepare('SELECT COUNT(*) AS cnt FROM workflow_versions WHERE workspace_id = ? AND workflow_id = ?')
+      .get(workspaceId, workflowId) as { cnt: number };
+    return row.cnt;
+  }
+
+  listWorkflowVersions(workspaceId: string, workflowId: string): WorkflowVersionRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT id, workspace_id, workflow_id, number, hash, label, created_by, graph_json, created_at
+         FROM workflow_versions
+         WHERE workspace_id = ? AND workflow_id = ?
+         ORDER BY number DESC, created_at DESC`,
+      )
+      .all(workspaceId, workflowId) as Array<{
       id: string;
       workspace_id: string;
       workflow_id: string;
-      revision: number;
+      number: number;
+      hash: string;
       label: string;
-      trigger: WorkflowVersionRecord['trigger'];
+      created_by: WorkflowVersionCreator;
       graph_json: string;
       created_at: string;
     }>;
 
-    return rows.map((r) => {
-      const parsed = JSON.parse(r.graph_json) as WorkflowGraph;
+    // Gather run stats per version_id in one pass
+    const runRows = this.db
+      .prepare(
+        `SELECT id, version_id, status, started_at
+         FROM runs
+         WHERE workspace_id = ? AND workflow_id = ? AND version_id IS NOT NULL
+         ORDER BY started_at DESC`,
+      )
+      .all(workspaceId, workflowId) as Array<{
+      id: string;
+      version_id: string;
+      status: WorkflowRunStatus;
+      started_at: string;
+    }>;
+
+    const runStatsByVersion = new Map<
+      string,
+      { count: number; lastRunId: string; lastRunStatus: WorkflowRunStatus; lastRunAt: string }
+    >();
+    for (const r of runRows) {
+      const cur = runStatsByVersion.get(r.version_id);
+      if (!cur) {
+        runStatsByVersion.set(r.version_id, {
+          count: 1,
+          lastRunId: r.id,
+          lastRunStatus: r.status,
+          lastRunAt: r.started_at,
+        });
+      } else {
+        cur.count += 1;
+      }
+    }
+
+    const parsedSnapshots = rows.map((r) => JSON.parse(r.graph_json) as WorkflowGraph);
+
+    return rows.map((r, idx) => {
+      const snap = parsedSnapshots[idx]!;
+      const prevSnap = parsedSnapshots[idx + 1] ?? null;
+      const diff = diffWorkflowSnapshots(prevSnap, snap);
+      const stats = runStatsByVersion.get(r.id);
       return {
         id: r.id,
         workspaceId: r.workspace_id,
         workflowId: r.workflow_id,
-        revision: r.revision,
-        label: r.label,
-        trigger: r.trigger,
-        nodeCount: parsed.nodes.length,
-        edgeCount: parsed.edges.length,
+        number: r.number,
+        revision: r.number,
+        hash: r.hash,
+        label: r.label ? r.label : null,
+        createdBy: r.created_by,
+        trigger: r.created_by,
+        nodeCount: snap.nodes.length,
+        edgeCount: snap.edges.length,
+        changeSummary: diff.summary,
+        runCount: stats?.count ?? 0,
+        lastRunId: stats?.lastRunId ?? null,
+        lastRunStatus: stats?.lastRunStatus ?? null,
+        lastRunAt: stats?.lastRunAt ?? null,
         createdAt: r.created_at,
+        snapshot: snap,
+        graph: snap,
       };
     });
   }
 
-  restoreWorkflowVersion(workspaceId: string, workflowId: string, versionId: string): WorkflowGraph | null {
-    const row = this.db
+  /**
+   * Restores a version into the workflow DRAFT only.
+   * - If the current draft has unsaved functional changes whose hash differs from ALL existing versions,
+   *   creates 1 automatic checkpoint labelled "Before restore" (`createdBy: 'restore'`) first.
+   * - If the current draft already matches any existing version's hash, creates NO new version.
+   * - Overwrites only the draft row; never creates a second "Restored from..." version.
+   */
+  restoreWorkflowVersion(
+    workspaceId: string,
+    workflowId: string,
+    versionId: string,
+  ): { workflow: WorkflowGraph; safetyCheckpoint: WorkflowVersionRecord | null } | null {
+    const targetVer = this.getWorkflowVersion(workspaceId, workflowId, versionId);
+    const currentDraft = this.getWorkflow(workspaceId, workflowId);
+    if (!targetVer || !targetVer.snapshot || !currentDraft) return null;
+
+    const currentDraftHash = computeCanonicalVersionHash(currentDraft);
+    const existingMatch = this.db
       .prepare(
-        'SELECT graph_json, revision FROM workflow_versions WHERE workspace_id = ? AND workflow_id = ? AND id = ?',
+        'SELECT id FROM workflow_versions WHERE workspace_id = ? AND workflow_id = ? AND hash = ? LIMIT 1',
       )
-      .get(workspaceId, workflowId, versionId) as { graph_json: string; revision: number } | undefined;
-    if (!row) return null;
-    const snapshot = JSON.parse(row.graph_json) as WorkflowGraph;
-    return this.saveWorkflow(workspaceId, snapshot, {
-      trigger: 'restore',
-      versionLabel: `Restored from Rev ${row.revision}`,
-      recordVersion: true,
-    });
+      .get(workspaceId, workflowId, currentDraftHash) as { id: string } | undefined;
+
+    let safetyCheckpoint: WorkflowVersionRecord | null = null;
+    if (!existingMatch) {
+      safetyCheckpoint = this.insertImmutableVersion(
+        workspaceId,
+        currentDraft,
+        'restore',
+        'Before restore',
+        currentDraftHash,
+      );
+      this.pruneUnreferencedCheckpoints(workspaceId, workflowId, 20);
+    }
+
+    const restoredDraft = this.saveWorkflow(
+      workspaceId,
+      {
+        ...structuredClone(targetVer.snapshot),
+        id: currentDraft.id,
+        workspaceId,
+        name: currentDraft.name,
+        archivedAt: currentDraft.archivedAt ?? null,
+      },
+      { forceBump: true },
+    );
+
+    return { workflow: restoredDraft, safetyCheckpoint };
   }
 
+  duplicateFromVersion(
+    workspaceId: string,
+    workflowId: string,
+    versionId: string,
+  ): WorkflowGraph | null {
+    const ver = this.getWorkflowVersion(workspaceId, workflowId, versionId);
+    const sourceWf = this.getWorkflow(workspaceId, workflowId);
+    if (!ver || !ver.snapshot) return null;
+    const now = new Date().toISOString();
+    const baseName = sourceWf?.name || ver.snapshot.name || 'Workflow';
+    const copy: WorkflowGraph = {
+      ...structuredClone(ver.snapshot),
+      id: `wf-${crypto.randomUUID().slice(0, 8)}`,
+      workspaceId,
+      name: `${baseName} (v${ver.number} copy)`,
+      revision: 1,
+      draftRevision: 1,
+      createdAt: now,
+      updatedAt: now,
+      draftUpdatedAt: now,
+      archivedAt: null,
+      scope: {
+        ...ver.snapshot.scope,
+        authorized: false,
+        authorizedAt: null,
+        authorizedBy: null,
+      },
+      settings: ver.snapshot.settings
+        ? {
+            ...structuredClone(ver.snapshot.settings),
+            schedulePinnedVersionId: null,
+            authorizedAckAt: null,
+            authorizedAckBy: null,
+          }
+        : undefined,
+    };
+    return this.saveWorkflow(workspaceId, copy);
+  }
+
+  /**
+   * Retention Rule: Keep the last 20 unreferenced checkpoints per workflow.
+   * NEVER deletes a version referenced by a run or pinned by a schedule.
+   */
+  pruneUnreferencedCheckpoints(workspaceId: string, workflowId: string, maxUnreferenced = 20): number {
+    const wf = this.getWorkflow(workspaceId, workflowId);
+    const pinnedId = wf?.settings?.schedulePinnedVersionId ?? null;
+
+    const unreferenced = this.db
+      .prepare(
+        `SELECT v.id
+         FROM workflow_versions v
+         WHERE v.workspace_id = ? AND v.workflow_id = ?
+           AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.version_id = v.id)
+         ORDER BY v.number DESC, v.created_at DESC`,
+      )
+      .all(workspaceId, workflowId) as Array<{ id: string }>;
+
+    const deletable = unreferenced
+      .filter((row) => row.id !== pinnedId)
+      .slice(maxUnreferenced);
+
+    if (deletable.length === 0) return 0;
+    const del = this.db.prepare('DELETE FROM workflow_versions WHERE id = ?');
+    const tx = this.db.transaction(() => {
+      for (const d of deletable) {
+        del.run(d.id);
+      }
+    });
+    tx();
+    return deletable.length;
+  }
+
+  /**
+   * Daily retention & orphan version garbage collection:
+   * - Deletes completed/failed/stopped runs exceeding per-workflow retention (default 200 runs or 90 days).
+   * - Deletes any unlabelled run-created version whose referencing runs have all been deleted (never pinned).
+   * - Enforces max 20 unreferenced checkpoints per workflow.
+   */
+  runRetentionGarbageCollection(now: Date = new Date()): { deletedRuns: number; deletedVersions: number } {
+    const allWorkflows = this.db
+      .prepare('SELECT id, workspace_id, settings_json FROM workflows')
+      .all() as Array<{ id: string; workspace_id: string; settings_json: string | null }>;
+
+    let deletedRuns = 0;
+    let deletedVersions = 0;
+
+    for (const wf of allWorkflows) {
+      let maxCount = 200;
+      let maxDays = 90;
+      let pinnedId: string | null = null;
+      if (wf.settings_json) {
+        try {
+          const parsed = JSON.parse(wf.settings_json) as Partial<WorkflowSettings>;
+          if (typeof parsed.runRetentionMaxCount === 'number' && parsed.runRetentionMaxCount >= 1) {
+            maxCount = parsed.runRetentionMaxCount;
+          }
+          if (typeof parsed.runRetentionMaxDays === 'number' && parsed.runRetentionMaxDays >= 1) {
+            maxDays = parsed.runRetentionMaxDays;
+          }
+          pinnedId = parsed.schedulePinnedVersionId ?? null;
+        } catch {
+          // use defaults
+        }
+      }
+
+      const cutoffIso = new Date(now.getTime() - maxDays * 24 * 60 * 60 * 1000).toISOString();
+
+      const finishedRuns = this.db
+        .prepare(
+          `SELECT id, started_at FROM runs
+           WHERE workspace_id = ? AND workflow_id = ?
+             AND status NOT IN ('running', 'queued', 'paused')
+           ORDER BY started_at DESC`,
+        )
+        .all(wf.workspace_id, wf.id) as Array<{ id: string; started_at: string }>;
+
+      const runsToDelete = finishedRuns.filter(
+        (r, idx) => idx >= maxCount || r.started_at < cutoffIso,
+      );
+
+      if (runsToDelete.length > 0) {
+        const delRunNodes = this.db.prepare('DELETE FROM run_nodes WHERE run_id = ?');
+        const delRun = this.db.prepare('DELETE FROM runs WHERE id = ?');
+        const tx = this.db.transaction(() => {
+          for (const r of runsToDelete) {
+            delRunNodes.run(r.id);
+            delRun.run(r.id);
+          }
+        });
+        tx();
+        deletedRuns += runsToDelete.length;
+      }
+
+      // Delete unlabelled run-created versions that now have 0 referencing runs and aren't pinned
+      const orphanVersions = this.db
+        .prepare(
+          `SELECT v.id FROM workflow_versions v
+           WHERE v.workspace_id = ? AND v.workflow_id = ?
+             AND v.created_by = 'run'
+             AND TRIM(COALESCE(v.label, '')) = ''
+             AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.version_id = v.id)`,
+        )
+        .all(wf.workspace_id, wf.id) as Array<{ id: string }>;
+
+      const orphanDeletable = orphanVersions.filter((v) => v.id !== pinnedId);
+      if (orphanDeletable.length > 0) {
+        const delVer = this.db.prepare('DELETE FROM workflow_versions WHERE id = ?');
+        const tx = this.db.transaction(() => {
+          for (const v of orphanDeletable) {
+            delVer.run(v.id);
+          }
+        });
+        tx();
+        deletedVersions += orphanDeletable.length;
+      }
+
+      deletedVersions += this.pruneUnreferencedCheckpoints(wf.workspace_id, wf.id, 20);
+    }
+
+    return { deletedRuns, deletedVersions };
+  }
+
+  /**
+   * Saves the workflow DRAFT in place.
+   * HARD RULE: This method NEVER writes to `workflow_versions` — not on autosave,
+   * not on settings save, and not on 409 conflict.
+   */
   saveWorkflow(
     workspaceId: string,
     workflow: WorkflowGraph,
     options?: {
       expectedRevision?: number;
       clientTabId?: string;
-      recordVersion?: boolean;
-      trigger?: WorkflowVersionRecord['trigger'];
-      versionLabel?: string;
       forceBump?: boolean;
     },
   ): WorkflowGraph {
@@ -1097,14 +1563,17 @@ export class ReconDatabase {
     const servers = this.listServers(workspaceId);
     const defaultSrv = servers[0]?.id ?? null;
     const tabKey = `${workspaceId}:${workflow.id}`;
+    const existingRev = existing ? (existing.draftRevision ?? existing.revision ?? 1) : 1;
 
     // Normalize incoming candidate first so default fields align when comparing fingerprints
     const normalizedCandidate = normalizeWorkflowGraph(
       {
         ...workflow,
-        revision: existing ? (existing.revision ?? 1) : 1,
+        revision: existingRev,
+        draftRevision: existingRev,
         createdAt: existing?.createdAt ?? workflow.createdAt ?? now,
         updatedAt: existing?.updatedAt ?? now,
+        draftUpdatedAt: existing?.draftUpdatedAt ?? existing?.updatedAt ?? now,
         archivedAt: workflow.archivedAt !== undefined ? workflow.archivedAt : existing?.archivedAt ?? null,
       },
       workspaceId,
@@ -1115,7 +1584,7 @@ export class ReconDatabase {
       const existingFingerprint = computeWorkflowFingerprint(existing);
       const incomingFingerprint = computeWorkflowFingerprint(normalizedCandidate);
       const decision = evaluateRevisionConflict({
-        serverRevision: existing.revision ?? 1,
+        serverRevision: existingRev,
         expectedRevision: options?.expectedRevision,
         existingFingerprint,
         incomingFingerprint,
@@ -1123,7 +1592,7 @@ export class ReconDatabase {
         clientTabId: options?.clientTabId ?? null,
       });
 
-      if (decision === 'idempotent_noop' && !options?.forceBump && options?.trigger !== 'restore') {
+      if (decision === 'idempotent_noop' && !options?.forceBump) {
         if (options?.clientTabId) {
           this.lastEditorTabByWorkflow.set(tabKey, options.clientTabId);
         }
@@ -1131,28 +1600,27 @@ export class ReconDatabase {
       }
 
       if (decision === 'conflict') {
-        // Genuine conflict from another tab/device: save incoming draft as backup version so user can restore
-        const backupId = this.recordWorkflowVersion(
-          workspaceId,
-          { ...normalizedCandidate, revision: existing.revision ?? 1 },
-          'conflict-backup',
-          `Overwritten tab draft (base Rev ${options?.expectedRevision ?? '?'})`,
-        );
-        throw new RevisionConflictError(existing, backupId);
+        // Genuine conflict from another tab/device: reject with 409 WITHOUT creating any version row
+        throw new RevisionConflictError(existing, null);
       }
     }
 
-    const nextRevision = existing ? (existing.revision ?? 1) + 1 : 1;
+    const nextRevision = existing ? existingRev + 1 : 1;
     const normalized: WorkflowGraph = {
       ...normalizedCandidate,
       revision: nextRevision,
+      draftRevision: nextRevision,
       updatedAt: now,
+      draftUpdatedAt: now,
     };
 
     this.db
       .prepare(
-        `INSERT INTO workflows (id, workspace_id, name, description, target_label, settings_json, graph_json, revision, created_at, updated_at, archived_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO workflows (
+          id, workspace_id, name, description, target_label, settings_json, graph_json,
+          revision, draft_revision, created_at, updated_at, draft_updated_at, archived_at
+        )
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            name = excluded.name,
            description = excluded.description,
@@ -1160,7 +1628,9 @@ export class ReconDatabase {
            settings_json = excluded.settings_json,
            graph_json = excluded.graph_json,
            revision = excluded.revision,
+           draft_revision = excluded.draft_revision,
            updated_at = excluded.updated_at,
+           draft_updated_at = excluded.draft_updated_at,
            archived_at = excluded.archived_at`,
       )
       .run(
@@ -1172,17 +1642,15 @@ export class ReconDatabase {
         JSON.stringify(normalized.settings),
         JSON.stringify(normalized),
         nextRevision,
+        nextRevision,
         normalized.createdAt ?? now,
         normalized.updatedAt,
+        normalized.draftUpdatedAt,
         normalized.archivedAt ?? null,
       );
 
     if (options?.clientTabId) {
       this.lastEditorTabByWorkflow.set(tabKey, options.clientTabId);
-    }
-
-    if (options?.recordVersion !== false) {
-      this.recordWorkflowVersion(workspaceId, normalized, options?.trigger ?? 'autosave', options?.versionLabel);
     }
 
     return normalized;
@@ -1198,7 +1666,6 @@ export class ReconDatabase {
       nodes?: WorkflowGraph['nodes'];
       edges?: WorkflowGraph['edges'];
       scope?: WorkflowGraph['scope'];
-      trigger?: WorkflowVersionRecord['trigger'];
     },
   ): WorkflowGraph {
     const servers = this.listServers(workspaceId);
@@ -1246,6 +1713,7 @@ export class ReconDatabase {
       description: input.description ?? tpl?.description ?? '',
       targetLabel: domain || inScope[0]?.replace(/^\*\./, '') || 'unassigned target',
       revision: 1,
+      draftRevision: 1,
       nodes,
       edges,
       scope: {
@@ -1264,6 +1732,9 @@ export class ReconDatabase {
         nodeTimeoutMin: 30,
         runTimeoutMin: 240,
         schedule: 'manual',
+        schedulePinnedVersionId: null,
+        runRetentionMaxCount: 200,
+        runRetentionMaxDays: 90,
         notifyOnNew: true,
         notifyChannels: [],
         authorizedAckAt: null,
@@ -1272,14 +1743,12 @@ export class ReconDatabase {
       },
       createdAt: now,
       updatedAt: now,
+      draftUpdatedAt: now,
       archivedAt: null,
     };
 
-    return this.saveWorkflow(workspaceId, graph, {
-      recordVersion: true,
-      trigger: input.trigger ?? 'autosave',
-      versionLabel: input.trigger === 'import' ? 'Imported workflow' : 'Initial version',
-    });
+    // New workflows start as an unpublished Draft (0 versions until first Run or manual Checkpoint)
+    return this.saveWorkflow(workspaceId, graph);
   }
 
   updateWorkflowSettings(
@@ -1318,8 +1787,11 @@ export class ReconDatabase {
       ...structuredClone(existing),
       id: `wf-${crypto.randomUUID().slice(0, 8)}`,
       name: `${existing.name} (copy)`,
+      revision: 1,
+      draftRevision: 1,
       createdAt: now,
       updatedAt: now,
+      draftUpdatedAt: now,
       archivedAt: null,
       scope: {
         ...existing.scope,
@@ -1330,6 +1802,7 @@ export class ReconDatabase {
       settings: existing.settings
         ? {
             ...structuredClone(existing.settings),
+            schedulePinnedVersionId: null,
             authorizedAckAt: null,
             authorizedAckBy: null,
           }
@@ -1384,9 +1857,14 @@ export class ReconDatabase {
     };
     this.db
       .prepare(
-        `INSERT INTO runs (id, workspace_id, workflow_id, workflow_name, status, trigger, transport_mode, progress, counts_json, started_at, finished_at, duration_ms, run_json)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO runs (
+          id, workspace_id, workflow_id, workflow_name, version_id, version_number,
+          status, trigger, transport_mode, progress, counts_json, started_at, finished_at, duration_ms, run_json
+        )
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
+           version_id = COALESCE(excluded.version_id, runs.version_id),
+           version_number = COALESCE(excluded.version_number, runs.version_number),
            status = excluded.status,
            trigger = excluded.trigger,
            progress = excluded.progress,
@@ -1400,6 +1878,8 @@ export class ReconDatabase {
         enriched.workspaceId,
         enriched.workflowId,
         enriched.workflowName,
+        enriched.versionId ?? null,
+        enriched.versionNumber ?? null,
         enriched.status,
         enriched.trigger,
         enriched.transportMode,

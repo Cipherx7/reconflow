@@ -1,18 +1,40 @@
 import type { WorkflowGraph } from './types';
 
 /**
- * Produces a deterministic content fingerprint for a workflow, ignoring volatile
- * sync metadata (`revision`, `updatedAt`, `createdAt`). Used to skip no-op saves
- * and detect idempotent retries (inspired by n8n's diff-gated autosave).
+ * Computes a deterministic fingerprint of a workflow's persisted DRAFT state
+ * (INCLUDING node positions, name, description) so no-op draft saves are skipped.
+ * Volatile fields (`revision`, `draftRevision`, `updatedAt`, `draftUpdatedAt`, `createdAt`)
+ * are intentionally excluded.
  */
 export function computeWorkflowFingerprint(wf: WorkflowGraph): string {
-  const canonical = {
+  const payload = {
     id: wf.id,
     name: wf.name,
-    description: wf.description ?? '',
+    description: wf.description,
     targetLabel: wf.targetLabel ?? '',
-    nodes: wf.nodes,
-    edges: wf.edges,
+    archivedAt: wf.archivedAt ?? null,
+    scheduleCron: wf.scheduleCron ?? null,
+    nodes: wf.nodes.map((n) => ({
+      id: n.id,
+      type: n.type,
+      position: {
+        x: Math.round(n.position.x * 100) / 100,
+        y: Math.round(n.position.y * 100) / 100,
+      },
+      data: {
+        type: n.data.type,
+        label: n.data.label,
+        serverId: n.data.serverId ?? null,
+        config: n.data.config,
+      },
+    })),
+    edges: wf.edges.map((e) => ({
+      id: e.id,
+      source: e.source,
+      sourceHandle: e.sourceHandle ?? 'out',
+      target: e.target,
+      targetHandle: e.targetHandle ?? 'in',
+    })),
     scope: {
       inScope: wf.scope.inScope,
       outOfScope: wf.scope.outOfScope,
@@ -22,33 +44,17 @@ export function computeWorkflowFingerprint(wf: WorkflowGraph): string {
       authorizedBy: wf.scope.authorizedBy,
     },
     settings: wf.settings ?? null,
-    scheduleCron: wf.scheduleCron ?? null,
-    archivedAt: wf.archivedAt ?? null,
   };
-  return stableStringify(canonical);
+  return JSON.stringify(payload);
 }
 
-function stableStringify(value: unknown): string {
-  if (value === null || typeof value !== 'object') {
-    return JSON.stringify(value);
-  }
-  if (Array.isArray(value)) {
-    return `[${value.map((item) => stableStringify(item)).join(',')}]`;
-  }
-  const obj = value as Record<string, unknown>;
-  const keys = Object.keys(obj).sort();
-  const pairs: string[] = [];
-  for (const key of keys) {
-    const v = obj[key];
-    if (v === undefined) continue;
-    pairs.push(`${JSON.stringify(key)}:${stableStringify(v)}`);
-  }
-  return `{${pairs.join(',')}}`;
-}
+export type RevisionConflictDecision =
+  | 'ok'
+  | 'idempotent_noop'
+  | 'same_tab_fast_forward'
+  | 'conflict';
 
-export type RevisionDecision = 'accept' | 'idempotent_noop' | 'same_tab_fast_forward' | 'conflict';
-
-export interface RevisionCheckInput {
+export interface RevisionConflictInput {
   serverRevision: number;
   expectedRevision?: number;
   existingFingerprint: string;
@@ -58,234 +64,228 @@ export interface RevisionCheckInput {
 }
 
 /**
- * Server-side optimistic concurrency decision rule.
- * Prevents false "Updated in another tab" errors on idempotent retries or same-tab
- * queued saves while still catching genuine multi-tab / multi-device conflicts.
+ * Evaluates optimistic concurrency on workflow draft saves:
+ * - Identical content -> `idempotent_noop` (never 409, never bump draftRevision).
+ * - Matching expectedRevision (or omitted) -> `ok`.
+ * - Mismatched expectedRevision from the SAME browser tab -> `same_tab_fast_forward`.
+ * - Mismatched expectedRevision from a DIFFERENT tab/device -> `conflict` (HTTP 409, NO version created).
  */
-export function evaluateRevisionConflict(input: RevisionCheckInput): RevisionDecision {
-  if (input.incomingFingerprint === input.existingFingerprint) {
+export function evaluateRevisionConflict(input: RevisionConflictInput): RevisionConflictDecision {
+  if (input.existingFingerprint === input.incomingFingerprint) {
     return 'idempotent_noop';
   }
-  if (typeof input.expectedRevision !== 'number') {
-    return 'accept';
+  if (input.expectedRevision === undefined || input.expectedRevision === input.serverRevision) {
+    return 'ok';
   }
-  if (input.serverRevision === input.expectedRevision) {
-    return 'accept';
-  }
-  if (
-    input.clientTabId &&
-    input.lastEditorTabId &&
-    input.clientTabId === input.lastEditorTabId
-  ) {
+  if (input.clientTabId && input.lastEditorTabId && input.clientTabId === input.lastEditorTabId) {
     return 'same_tab_fast_forward';
   }
   return 'conflict';
 }
 
-export interface SingleFlightSaveResult {
+export interface SaveExecutionResult {
   savedWorkflow?: WorkflowGraph;
   conflict?: boolean;
   offline?: boolean;
 }
 
 export interface SingleFlightSaverOptions {
+  /** Debounce delay after the last edit before saving. Default: 2000ms. */
   debounceMs?: number;
+  /** Maximum wait while user edits continuously before forcing a save. Default: 15000ms. */
+  maxWaitMs?: number;
+  /** Only show "Saving…" UI indicator if the save request takes longer than this. Default: 400ms. */
+  savingIndicatorDelayMs?: number;
   getCurrentWorkflow: () => WorkflowGraph | null;
-  performSave: (wf: WorkflowGraph, seqAtStart: number) => Promise<SingleFlightSaveResult>;
+  performSave: (workflow: WorkflowGraph, seqAtStart: number) => Promise<SaveExecutionResult>;
+  onSavingIndicatorChange?: (visible: boolean) => void;
 }
 
 /**
- * Single-flight serialized workflow autosave controller.
- *
- * Guarantees:
- * 1. At most ONE cloud save request is ever in flight at a time (eliminating
- *    self-racing PUTs from rapid edits or overlapping flushNow calls).
- * 2. If the user edits while a save is in flight, a single follow-up save drains
- *    automatically right after the in-flight request finishes — using the newly
- *    returned server revision.
- * 3. No-op flushes whose fingerprint matches the last synced state are skipped.
+ * Calmer, single-flight draft autosave coordinator:
+ * - Debounces 2s after the last edit, with a 15s maxWait ceiling during continuous editing.
+ * - Guarantees at most ONE network PUT in flight at any moment.
+ * - Skips saving when the current draft fingerprint matches the last synced fingerprint.
+ * - Shows "Saving…" indicator ONLY if a save request runs longer than 400ms (zero flicker).
+ * - Supports immediate `flushNow()` on blur, route change, or before Run.
  */
 export class SingleFlightWorkflowSaver {
   private readonly debounceMs: number;
+  private readonly maxWaitMs: number;
+  private readonly savingIndicatorDelayMs: number;
   private readonly getCurrentWorkflow: () => WorkflowGraph | null;
-  private readonly performSave: (wf: WorkflowGraph, seqAtStart: number) => Promise<SingleFlightSaveResult>;
+  private readonly performSave: (workflow: WorkflowGraph, seqAtStart: number) => Promise<SaveExecutionResult>;
+  private readonly onSavingIndicatorChange?: (visible: boolean) => void;
 
-  private timer: ReturnType<typeof setTimeout> | null = null;
+  private debounceTimer: ReturnType<typeof setTimeout> | null = null;
+  private maxWaitTimer: ReturnType<typeof setTimeout> | null = null;
   private inFlightPromise: Promise<void> | null = null;
-  private pendingDrain = false;
+  private pendingResync = false;
   private mutationSeq = 0;
-  private syncedFingerprints = new Map<string, string>();
-  private dirtyWorkflowIds = new Set<string>();
+  private lastSyncedFingerprintByWorkflow = new Map<string, string>();
 
   constructor(options: SingleFlightSaverOptions) {
-    this.debounceMs = options.debounceMs ?? 800;
+    this.debounceMs = options.debounceMs ?? 2000;
+    this.maxWaitMs = options.maxWaitMs ?? 15_000;
+    this.savingIndicatorDelayMs = options.savingIndicatorDelayMs ?? 400;
     this.getCurrentWorkflow = options.getCurrentWorkflow;
     this.performSave = options.performSave;
+    this.onSavingIndicatorChange = options.onSavingIndicatorChange;
   }
 
   getMutationSeq(): number {
     return this.mutationSeq;
   }
 
-  isDirty(workflowId: string): boolean {
-    return this.dirtyWorkflowIds.has(workflowId);
-  }
-
-  /**
-   * Records a known clean server/cloud baseline for a workflow (on load, save response,
-   * settings save, version restore, or cross-tab live sync).
-   */
   markSynced(wf: WorkflowGraph): void {
-    this.syncedFingerprints.set(wf.id, computeWorkflowFingerprint(wf));
-    this.dirtyWorkflowIds.delete(wf.id);
+    this.lastSyncedFingerprintByWorkflow.set(wf.id, computeWorkflowFingerprint(wf));
   }
 
-  /**
-   * Cancels any pending debounce timer (e.g. when switching workflows after flushing).
-   */
-  cancelPendingTimer(): void {
-    if (this.timer) {
-      clearTimeout(this.timer);
-      this.timer = null;
+  clearSynced(workflowId?: string): void {
+    if (workflowId) {
+      this.lastSyncedFingerprintByWorkflow.delete(workflowId);
+    } else {
+      this.lastSyncedFingerprintByWorkflow.clear();
     }
   }
 
-  /**
-   * Schedules a debounced autosave for the currently open workflow.
-   */
-  schedule(): number {
+  isDirty(workflowId?: string): boolean {
     const wf = this.getCurrentWorkflow();
+    if (!wf) return false;
+    if (workflowId && wf.id !== workflowId) return false;
+    const syncedFp = this.lastSyncedFingerprintByWorkflow.get(wf.id);
+    return syncedFp !== computeWorkflowFingerprint(wf);
+  }
+
+  cancel(): void {
+    if (this.debounceTimer) {
+      clearTimeout(this.debounceTimer);
+      this.debounceTimer = null;
+    }
+    if (this.maxWaitTimer) {
+      clearTimeout(this.maxWaitTimer);
+      this.maxWaitTimer = null;
+    }
+    this.pendingResync = false;
+  }
+
+  schedule(): void {
     this.mutationSeq += 1;
-    const seq = this.mutationSeq;
-    if (!wf) return seq;
 
-    const fp = computeWorkflowFingerprint(wf);
-    if (this.syncedFingerprints.get(wf.id) === fp) {
-      this.dirtyWorkflowIds.delete(wf.id);
-      return seq;
+    if (this.debounceTimer) {
+      clearTimeout(this.debounceTimer);
+      this.debounceTimer = null;
     }
 
-    this.dirtyWorkflowIds.add(wf.id);
     if (this.inFlightPromise) {
-      // A save is already in flight — flag a follow-up drain instead of racing
-      this.pendingDrain = true;
-      return seq;
+      this.pendingResync = true;
+      return;
     }
 
-    if (this.timer) clearTimeout(this.timer);
-    this.timer = setTimeout(() => {
-      this.timer = null;
+    this.debounceTimer = setTimeout(() => {
+      this.debounceTimer = null;
+      if (this.maxWaitTimer) {
+        clearTimeout(this.maxWaitTimer);
+        this.maxWaitTimer = null;
+      }
       void this.triggerDrain();
     }, this.debounceMs);
-    return seq;
-  }
 
-  /**
-   * Waits for any currently in-flight save to finish without triggering a new save.
-   */
-  async waitForIdle(): Promise<void> {
-    while (this.inFlightPromise) {
-      await this.inFlightPromise;
+    if (!this.maxWaitTimer && this.maxWaitMs > this.debounceMs) {
+      this.maxWaitTimer = setTimeout(() => {
+        this.maxWaitTimer = null;
+        if (this.debounceTimer) {
+          clearTimeout(this.debounceTimer);
+          this.debounceTimer = null;
+        }
+        void this.triggerDrain();
+      }, this.maxWaitMs);
     }
   }
 
-  /**
-   * Immediately flushes any pending dirty edits in strict serial order.
-   * Skips the network completely if the current workflow already matches the last synced state.
-   */
   async flushNow(): Promise<void> {
-    if (this.timer) {
-      clearTimeout(this.timer);
-      this.timer = null;
+    if (this.debounceTimer) {
+      clearTimeout(this.debounceTimer);
+      this.debounceTimer = null;
     }
-
-    const wf = this.getCurrentWorkflow();
-    if (!wf) {
-      await this.waitForIdle();
-      return;
+    if (this.maxWaitTimer) {
+      clearTimeout(this.maxWaitTimer);
+      this.maxWaitTimer = null;
     }
-
-    const fp = computeWorkflowFingerprint(wf);
-    if (this.syncedFingerprints.get(wf.id) !== fp) {
-      this.dirtyWorkflowIds.add(wf.id);
-      if (this.inFlightPromise) {
-        this.pendingDrain = true;
-      } else {
-        await this.triggerDrain();
-        return;
-      }
-    }
-
-    await this.waitForIdle();
-  }
-
-  private async triggerDrain(): Promise<void> {
     if (this.inFlightPromise) {
-      this.pendingDrain = true;
+      if (this.isDirty()) {
+        this.pendingResync = true;
+      }
       await this.inFlightPromise;
       return;
     }
+    await this.triggerDrain();
+  }
 
-    const run = async () => {
-      // Loop until no further edits arrived while saving
-      for (;;) {
-        this.pendingDrain = false;
-        const wf = this.getCurrentWorkflow();
-        if (!wf) break;
+  private triggerDrain(): Promise<void> {
+    if (this.inFlightPromise) {
+      this.pendingResync = true;
+      return this.inFlightPromise;
+    }
 
-        const fpBefore = computeWorkflowFingerprint(wf);
-        if (this.syncedFingerprints.get(wf.id) === fpBefore) {
-          this.dirtyWorkflowIds.delete(wf.id);
-          break;
-        }
+    const drainPromise = (async () => {
+      try {
+        while (true) {
+          this.pendingResync = false;
+          const wf = this.getCurrentWorkflow();
+          if (!wf) break;
 
-        const seqAtStart = this.mutationSeq;
-        const result = await this.performSave(wf, seqAtStart);
+          const currentFp = computeWorkflowFingerprint(wf);
+          const syncedFp = this.lastSyncedFingerprintByWorkflow.get(wf.id);
+          if (syncedFp === currentFp) {
+            break;
+          }
 
-        if (result.conflict) {
+          const seqAtStart = this.mutationSeq;
+          let indicatorShown = false;
+          const indicatorTimer =
+            this.onSavingIndicatorChange && this.savingIndicatorDelayMs > 0
+              ? setTimeout(() => {
+                  indicatorShown = true;
+                  this.onSavingIndicatorChange?.(true);
+                }, this.savingIndicatorDelayMs)
+              : null;
+
+          let result: SaveExecutionResult;
+          try {
+            result = await this.performSave(wf, seqAtStart);
+          } finally {
+            if (indicatorTimer) clearTimeout(indicatorTimer);
+            if (indicatorShown) {
+              this.onSavingIndicatorChange?.(false);
+            }
+          }
+
           if (result.savedWorkflow) {
-            this.markSynced(result.savedWorkflow);
-          } else {
-            this.dirtyWorkflowIds.delete(wf.id);
+            this.lastSyncedFingerprintByWorkflow.set(
+              result.savedWorkflow.id,
+              computeWorkflowFingerprint(result.savedWorkflow),
+            );
           }
-          this.pendingDrain = false;
-          break;
-        }
 
-        if (result.offline) {
-          // Offline queue holds the snapshot; stop tight-looping until online retry fires
-          this.pendingDrain = false;
-          break;
-        }
+          if (result.conflict || result.offline) {
+            break;
+          }
 
-        if (result.savedWorkflow) {
-          this.syncedFingerprints.set(result.savedWorkflow.id, computeWorkflowFingerprint(result.savedWorkflow));
-        } else {
-          this.syncedFingerprints.set(wf.id, fpBefore);
-        }
-
-        // Check if newer edits occurred while the request was in flight
-        const latest = this.getCurrentWorkflow();
-        if (latest && latest.id === wf.id) {
-          const latestFp = computeWorkflowFingerprint(latest);
-          if (this.syncedFingerprints.get(latest.id) !== latestFp) {
-            this.dirtyWorkflowIds.add(latest.id);
-            this.pendingDrain = true;
-          } else {
-            this.dirtyWorkflowIds.delete(latest.id);
+          const latestWf = this.getCurrentWorkflow();
+          if (!latestWf || latestWf.id !== wf.id) break;
+          const latestFp = computeWorkflowFingerprint(latestWf);
+          const latestSynced = this.lastSyncedFingerprintByWorkflow.get(latestWf.id);
+          if (!this.pendingResync && latestFp === latestSynced) {
+            break;
           }
         }
-
-        if (!this.pendingDrain) break;
-      }
-    };
-
-    const p = run().finally(() => {
-      if (this.inFlightPromise === p) {
+      } finally {
         this.inFlightPromise = null;
       }
-    });
-    this.inFlightPromise = p;
-    await p;
+    })();
+
+    this.inFlightPromise = drainPromise;
+    return drainPromise;
   }
 }
