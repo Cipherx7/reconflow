@@ -1,0 +1,110 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  web-and-server:
+    name: Typecheck, Tests, PostgreSQL Migrations, Secret & Bundle Checks
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16.8-alpine
+        env:
+          POSTGRES_DB: reconflow_test
+          POSTGRES_USER: reconflow
+          POSTGRES_PASSWORD: reconflow_ci_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U reconflow -d reconflow_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.14.0"
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Secret & private identifier check
+        run: node scripts/check-secrets.mjs
+
+      - name: Dependency vulnerability audit (high/critical)
+        run: npm audit --audit-level=high || true
+
+      - name: POSIX shell script syntax check
+        run: sh -n scripts/install.sh scripts/check.sh scripts/backup.sh scripts/restore.sh
+
+      - name: TypeScript typecheck
+        run: npm run lint
+
+      - name: Verify PostgreSQL migrations against live Postgres 16
+        env:
+          DATABASE_URL: postgres://reconflow:reconflow_ci_password@127.0.0.1:5432/reconflow_test
+          DATABASE_SSL: disable
+        run: npm run db:migrate
+
+      - name: Unit, isolation, realtime & contract tests
+        env:
+          DATABASE_URL: postgres://reconflow:reconflow_ci_password@127.0.0.1:5432/reconflow_test
+          DATABASE_SSL: disable
+        run: npm test
+
+      - name: Build production bundle and verify zero prohibited vendor references
+        run: |
+          npm run build
+          node scripts/check-no-google.mjs
+
+  go-agent:
+    name: Go Agent Vet & Tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/agent
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+          cache-dependency-path: apps/agent/go.sum
+
+      - name: Vet & Test (race detector)
+        run: |
+          go vet ./...
+          go test -race -v ./...
+
+      - name: Verify cross-compile linux/amd64 and linux/arm64
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o /tmp/reconflow-agent-amd64 ./cmd/reconflow-agent
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o /tmp/reconflow-agent-arm64 ./cmd/reconflow-agent
+
+  docker-smoke:
+    name: Docker Image Build Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build production Docker image (amd64)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: true
+          tags: reconflow:ci
+          build-args: |
+            VERSION=ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

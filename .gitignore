@@ -4,7 +4,31 @@ dist/
 coverage/
 .DS_Store
 *.log
-.env*
+
+# Environment & secrets (NEVER commit)
+.env
+.env.*
 !.env.example
+!.env.docker.example
+.master.key
+*.pem
+*.key
+service-account*.json
+serviceAccountKey.json
+
+# Local database, backups, and runtime state
 data/
+backups/
+*.dump
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.db-*
+
+# Agent build outputs
+apps/agent/bin/
+apps/agent/reconflow-agent
+
+# Browser test artifacts
 .playwright-cli/

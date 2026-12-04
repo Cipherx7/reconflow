@@ -2,7 +2,6 @@ import express from 'express';
 import http from 'node:http';
 import path from 'node:path';
 import fs from 'node:fs';
-import { createServer as createViteServer } from 'vite';
 import { z } from 'zod';
 import crypto from 'node:crypto';
 import {
@@ -30,6 +29,7 @@ import {
 } from './src/server/auth';
 import { db, isMockTransportAllowed, RevisionConflictError, type StoredServerSecrets } from './src/server/db';
 import {
+  attachRealtimeHub,
   buildWorkflowSummary,
   buildWorkspaceSnapshot,
   emitWorkspaceSnapshot,
@@ -63,33 +63,141 @@ import {
 } from './src/server/onboarding';
 import type { SelectableToolInfo } from './src/shared/onboardingLogic';
 import { createTransport } from './src/server/transport';
+import { buildRuntimePublicConfig, loadAndValidateConfig } from './src/server/config';
+import { AdminPasswordGate } from './src/server/adminPasswordGate';
+import { agentRelay, verifyEcdsaP256Signature } from './src/server/agentRelay';
+import {
+  canonicalJson,
+  LATEST_AGENT_VERSION,
+  MIN_SUPPORTED_AGENT_VERSION,
+  SignedAgentJobSchema,
+  SignedScheduleGrantSchema,
+} from './packages/core/agentProtocol';
+import {
+  closePgPool,
+  createPgPool,
+  createPostgresProvider,
+  pingPgPool,
+  resolvePgSslConfig,
+  runPgMigrations,
+} from './packages/provider-postgres/index';
+import type pg from 'pg';
+import type { PostgresRealtimeHub } from './src/server/pg/realtime';
 
-const PORT = Number(process.env.PORT || 3000);
-const IS_PROD = process.env.NODE_ENV === 'production';
+const appConfig = loadAndValidateConfig();
+const PORT = appConfig.port;
+const IS_PROD = appConfig.nodeEnv === 'production';
+
+function getRequestOrigin(req: express.Request): string {
+  const protoHeader = typeof req.headers['x-forwarded-proto'] === 'string'
+    ? req.headers['x-forwarded-proto'].split(',')[0]?.trim()
+    : req.protocol;
+  const hostHeader = typeof req.headers['x-forwarded-host'] === 'string'
+    ? req.headers['x-forwarded-host'].split(',')[0]?.trim()
+    : req.headers.host;
+  if (hostHeader) {
+    return `${protoHeader || 'http'}://${hostHeader}`;
+  }
+  return appConfig.appUrl;
+}
+
+function buildAgentCommands(origin: string, enrollToken: string, trustFingerprint: string | null, mode: 'recon-only' | 'allow-installs') {
+  const cleanOrigin = origin.replace(/\/+$/, '');
+  const trustFlag = trustFingerprint ? ` --trust-key '${trustFingerprint}'` : '';
+  const modeFlag = ` --mode ${mode}`;
+  return {
+    checkCommand: `curl -fsSL '${cleanOrigin}/check.sh' | sh -s -- --server '${cleanOrigin}' --token '${enrollToken}'`,
+    installCommand: `curl -fsSL '${cleanOrigin}/install.sh' | sh -s -- --server '${cleanOrigin}' --token '${enrollToken}'${trustFlag}${modeFlag}`,
+    manualDownloadCommand: [
+      `curl -fsSL '${cleanOrigin}/install.sh' -o reconflow-install.sh`,
+      `less reconflow-install.sh`,
+      `sh reconflow-install.sh --server '${cleanOrigin}' --token '${enrollToken}'${trustFlag}${modeFlag}`,
+    ].join('\n'),
+    uninstallCommand: 'sudo reconflow-agent uninstall || reconflow-agent uninstall',
+  };
+}
 
 async function bootstrap() {
+  if (appConfig.unauthenticatedExposureWarning) {
+    console.warn(
+      '\n========================================================================\n' +
+      '  [ReconFlow SECURITY WARNING]\n' +
+      `  AUTH_MODE=none on non-loopback BIND_HOST=${appConfig.bindHost} in production!\n` +
+      '  Anyone who can reach this port can access ReconFlow.\n' +
+      '  Fix: set AUTH_MODE=password and ADMIN_PASSWORD, or bind 127.0.0.1.\n' +
+      '========================================================================\n',
+    );
+  }
+
+  // Initialize PostgreSQL connection pool, advisory-locked migrations, and LISTEN/NOTIFY hub
+  let pgPool: pg.Pool | null = null;
+  let pgRealtimeHub: PostgresRealtimeHub | null = null;
+  if (appConfig.databaseUrl) {
+    pgPool = createPgPool({
+      databaseUrl: appConfig.databaseUrl,
+      sslMode: appConfig.databaseSsl,
+      maxConnections: appConfig.databasePoolMax,
+      statementTimeoutMs: appConfig.databaseStatementTimeoutMs,
+    });
+    const migResult = await runPgMigrations(pgPool);
+    console.log(
+      `[ReconFlow] PostgreSQL ready (applied=${migResult.applied.length}, skipped=${migResult.skipped.length})`,
+    );
+    const pgProvider = createPostgresProvider({
+      pool: pgPool,
+      ownsPool: false,
+      realtimeOptions: {
+        databaseUrl: appConfig.databaseUrl,
+        ssl: resolvePgSslConfig(appConfig.databaseUrl, appConfig.databaseSsl),
+      },
+    });
+    pgRealtimeHub = pgProvider.realtimeHub;
+    await pgRealtimeHub.start();
+    attachRealtimeHub(pgRealtimeHub);
+  } else {
+    console.warn(
+      '[ReconFlow] DATABASE_URL not set; using embedded SQLite fallback store. Set DATABASE_URL=postgres://... for PostgreSQL.',
+    );
+  }
+
   // Recover any detached runs left active before a restart, then start the cron scheduler
   void recoverRunningRuns().catch((err) => console.error('[ReconFlow] recovery error:', err));
   startScheduler(30_000);
 
   const app = express();
   app.set('trust proxy', 1);
+  const adminGate = new AdminPasswordGate(appConfig);
 
-  // Security headers (compatible with AI Studio preview iframe)
+  // Security headers (strict self-hosted CSP — zero third-party Google or CDN origins)
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    if (IS_PROD) {
+      res.setHeader(
+        'Content-Security-Policy',
+        [
+          "default-src 'self'",
+          "script-src 'self' 'unsafe-inline' 'unsafe-eval'",
+          "style-src 'self' 'unsafe-inline'",
+          "font-src 'self' data:",
+          "img-src 'self' data: blob:",
+          "connect-src 'self' ws: wss:",
+          "worker-src 'self' blob:",
+          "object-src 'none'",
+          "base-uri 'self'",
+          "form-action 'self'",
+        ].join('; '),
+      );
+      if (appConfig.appUrl.startsWith('https://')) {
+        res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+      }
+    }
     next();
   });
 
-  // CORS allowlist for split frontend/backend deployments (Vercel frontend + persistent Node/SSH backend)
-  const defaultAllowedOrigins = ['https://reconflow-ruddy.vercel.app'];
-  const envAllowedOrigins = (process.env.ALLOWED_ORIGINS || '')
-    .split(',')
-    .map((o) => o.trim().replace(/\/+$/, ''))
-    .filter(Boolean);
-  const allowedOrigins = Array.from(new Set([...defaultAllowedOrigins, ...envAllowedOrigins]));
+  // CORS allowlist for split frontend/backend deployments
+  const allowedOrigins = Array.from(new Set(appConfig.allowedOrigins));
   app.use((req, res, next) => {
     const origin = typeof req.headers.origin === 'string' ? req.headers.origin.replace(/\/+$/, '') : '';
     if (origin && (allowedOrigins.includes('*') || allowedOrigins.includes(origin))) {
@@ -98,7 +206,7 @@ async function bootstrap() {
       res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
       res.setHeader(
         'Access-Control-Allow-Headers',
-        'Content-Type,Authorization,If-Match,X-Requested-With,X-ReconFlow-Workspace,X-ReconFlow-Tab-Id',
+        'Content-Type,Authorization,If-Match,X-Requested-With,X-ReconFlow-Workspace,X-ReconFlow-Tab-Id,X-ReconFlow-Admin-Token',
       );
       res.setHeader('Access-Control-Max-Age', '86400');
     }
@@ -113,6 +221,7 @@ async function bootstrap() {
 
   const apiLimiter = createRateLimiter(360, 60_000);
   const authLimiter = createRateLimiter(30, 60_000);
+  const agentEnrollLimiter = createRateLimiter(20, 60_000);
 
   const EphemeralSecretSchema = z.object({
     secret: z.string().max(65536).default(''),
@@ -121,22 +230,236 @@ async function bootstrap() {
   });
   const EphemeralSecretMapSchema = z.record(z.string(), EphemeralSecretSchema);
 
-  // ---- Health ----
-  app.get('/api/health', (_req, res) => {
+  // ---- Health (/healthz + /api/health with live database ping) & Runtime Public Config (/config.json) ----
+  const healthHandler: express.RequestHandler = async (_req, res) => {
     const storage = db.getStorageDiagnostics();
-    res.json({
-      ok: true,
+    let dbHealth: { ok: boolean; engine: 'postgresql' | 'sqlite'; latencyMs: number; error?: string };
+
+    if (pgPool) {
+      dbHealth = await pingPgPool(pgPool);
+    } else {
+      const start = Date.now();
+      try {
+        db.getRawDatabase().prepare('SELECT 1').get();
+        dbHealth = { ok: true, engine: 'sqlite', latencyMs: Date.now() - start };
+      } catch (err) {
+        dbHealth = {
+          ok: false,
+          engine: 'sqlite',
+          latencyMs: Date.now() - start,
+          error: err instanceof Error ? err.message : 'Database ping failed',
+        };
+      }
+    }
+
+    const status = dbHealth.ok ? 200 : 503;
+    res.status(status).json({
+      ok: dbHealth.ok,
       service: 'reconflow',
+      publicMode: appConfig.publicMode,
       deploymentMode: storage.deploymentMode,
+      database: dbHealth,
       storage: {
-        engine: storage.engine,
-        persistent: storage.persistent,
-        walMode: storage.walMode,
+        engine: dbHealth.engine,
+        persistent: pgPool ? true : storage.persistent,
+        realtimeListenActive: pgRealtimeHub ? pgRealtimeHub.isListening() : false,
       },
       uptimeSec: Math.floor(process.uptime()),
       time: new Date().toISOString(),
     });
+  };
+  app.get('/healthz', healthHandler);
+  app.get('/api/health', healthHandler);
+
+  app.get('/config.json', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(buildRuntimePublicConfig(appConfig, getRequestOrigin(req)));
   });
+
+  // ---- POSIX Agent Install & Check Scripts ----
+  const serveScript = (filename: string): express.RequestHandler => (_req, res) => {
+    const scriptPath = path.resolve(process.cwd(), 'scripts', filename);
+    if (!fs.existsSync(scriptPath)) {
+      res.status(404).type('text/plain').send(`# Script ${filename} not found on server.\n`);
+      return;
+    }
+    res.setHeader('Content-Type', 'text/x-shellscript; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    res.sendFile(scriptPath);
+  };
+  app.get('/install.sh', serveScript('install.sh'));
+  app.get('/check.sh', serveScript('check.sh'));
+
+  // ---- Single-Password Instance Gate (AUTH_MODE=password) ----
+  app.get('/api/admin-auth/status', (req, res) => {
+    res.json({
+      required: adminGate.isEnabled(),
+      unlocked: adminGate.isRequestUnlocked(req),
+      authMode: appConfig.authMode,
+      unauthenticatedExposureWarning: appConfig.unauthenticatedExposureWarning,
+    });
+  });
+
+  app.post('/api/admin-auth/login', authLimiter, csrfProtection, (req, res) => {
+    const parsed = z.object({ password: z.string().min(1).max(256) }).safeParse(req.body);
+    if (!parsed.success || !adminGate.verify(parsed.data.password)) {
+      res.status(401).json({ error: 'Incorrect administrator password.' });
+      return;
+    }
+    const token = adminGate.issueSession(res, req);
+    res.json({ ok: true, unlocked: true, token });
+  });
+
+  app.post('/api/admin-auth/logout', csrfProtection, (_req, res) => {
+    adminGate.clearSession(res);
+    res.json({ ok: true });
+  });
+
+  // ---- Public Agent Enrollment & Preflight Endpoints (token-authenticated, no workspace recovery key) ----
+  app.get('/api/agent/workspace-key/:workspaceId', agentEnrollLimiter, (req, res) => {
+    const wsId = String(req.params.workspaceId || '').trim();
+    const keyInfo = db.getWorkspaceSigningKey(wsId);
+    if (!keyInfo) {
+      res.status(404).json({ error: 'Workspace signing key not initialized.' });
+      return;
+    }
+    res.json({
+      workspaceId: wsId,
+      publicKeyPem: keyInfo.publicKeyPem,
+      fingerprint: keyInfo.fingerprint,
+    });
+  });
+
+  app.post('/api/agent/preflight', agentEnrollLimiter, (req, res) => {
+    const parsed = z
+      .object({
+        token: z.string().min(16).max(256),
+        os: z.string().max(128).default('unknown'),
+        distro: z.string().max(128).default('unknown'),
+        arch: z.string().max(64).default('unknown'),
+        initSystem: z.string().max(64).default('unknown'),
+        diskFreeMb: z.number().nonnegative().default(0),
+        ramTotalMb: z.number().nonnegative().default(0),
+        outboundHttpsOk: z.boolean().default(false),
+        outboundWssOk: z.boolean().default(false),
+        hasSudo: z.boolean().default(false),
+        isRoot: z.boolean().default(false),
+        inContainer: z.boolean().default(false),
+        isWsl: z.boolean().default(false),
+        blockers: z.array(z.string().max(240)).max(20).default([]),
+        warnings: z.array(z.string().max(240)).max(20).default([]),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid preflight report payload' });
+      return;
+    }
+    const found = db.findServerByEnrollToken(parsed.data.token);
+    if (!found || found.expired || found.alreadyUsed) {
+      res.status(401).json({ error: 'Enrollment token is invalid, expired, or already used.' });
+      return;
+    }
+    const report = {
+      checkedAt: new Date().toISOString(),
+      os: parsed.data.os,
+      distro: parsed.data.distro,
+      arch: parsed.data.arch,
+      initSystem: parsed.data.initSystem,
+      diskFreeMb: parsed.data.diskFreeMb,
+      ramTotalMb: parsed.data.ramTotalMb,
+      outboundHttpsOk: parsed.data.outboundHttpsOk,
+      outboundWssOk: parsed.data.outboundWssOk,
+      hasSudo: parsed.data.hasSudo,
+      isRoot: parsed.data.isRoot,
+      inContainer: parsed.data.inContainer,
+      isWsl: parsed.data.isWsl,
+      blockers: parsed.data.blockers,
+      warnings: parsed.data.warnings,
+    };
+    db.saveAgentPreflightReport(found.server.id, report);
+    res.json({ ok: true, serverId: found.server.id, report });
+  });
+
+  app.post('/api/agent/enroll', agentEnrollLimiter, (req, res) => {
+    const parsed = z
+      .object({
+        token: z.string().min(16).max(256),
+        agentPublicKey: z.string().min(32).max(2048),
+        osInfo: z.string().min(1).max(160),
+        arch: z.string().min(1).max(64),
+        hostname: z.string().min(1).max(128),
+        initSystem: z.string().max(64).default('systemd'),
+        agentVersion: z.string().min(1).max(64),
+        runAsUser: z.string().min(1).max(64).default('reconflow-agent'),
+        mode: z.enum(['recon-only', 'allow-installs']).default('recon-only'),
+        packageManager: z.string().max(32).nullable().optional(),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid enrollment payload' });
+      return;
+    }
+
+    const found = db.findServerByEnrollToken(parsed.data.token);
+    if (!found) {
+      res.status(401).json({ error: 'Unknown enrollment token.' });
+      return;
+    }
+    if (found.alreadyUsed) {
+      res.status(409).json({ error: 'Enrollment token has already been used. Generate a fresh token in ReconFlow.' });
+      return;
+    }
+    if (found.expired) {
+      res.status(410).json({ error: 'Enrollment token has expired (15-minute limit). Generate a fresh token in ReconFlow.' });
+      return;
+    }
+
+    const fp = `sha256:${crypto.createHash('sha256').update(parsed.data.agentPublicKey.trim(), 'utf8').digest('hex')}`;
+    const updated = db.completeAgentEnrollment(found.server.id, {
+      agentPublicKey: parsed.data.agentPublicKey.trim(),
+      agentKeyFingerprint: fp,
+      osInfo: parsed.data.osInfo,
+      arch: parsed.data.arch,
+      hostname: parsed.data.hostname,
+      initSystem: parsed.data.initSystem,
+      agentVersion: parsed.data.agentVersion,
+      runAsUser: parsed.data.runAsUser,
+      mode: parsed.data.mode,
+      packageManager: parsed.data.packageManager ?? null,
+    });
+    if (!updated) {
+      res.status(409).json({ error: 'Enrollment token already consumed.' });
+      return;
+    }
+
+    const wsKey = db.getWorkspaceSigningKey(updated.workspaceId);
+    const runtimeCfg = buildRuntimePublicConfig(appConfig, getRequestOrigin(req));
+    db.appendAuditLog({
+      workspaceId: updated.workspaceId,
+      userId: 'agent-enroll',
+      userEmail: `agent@${updated.agentHostname ?? updated.host}`,
+      runId: null,
+      nodeId: null,
+      serverId: updated.id,
+      serverName: updated.name,
+      action: 'server.agent.enroll',
+      commandRedacted: `enrolled agent ${updated.agentHostname} (${updated.osInfo} ${updated.arch}, mode=${updated.agentMode}, fp=${fp.slice(0, 20)}...)`,
+    });
+
+    res.status(200).json({
+      serverId: updated.id,
+      workspaceId: updated.workspaceId,
+      relayUrl: runtimeCfg.relayUrl,
+      minAgentVersion: MIN_SUPPORTED_AGENT_VERSION,
+      latestAgentVersion: LATEST_AGENT_VERSION,
+      workspaceSigningKey: wsKey
+        ? { publicKeyPem: wsKey.publicKeyPem, fingerprint: wsKey.fingerprint }
+        : null,
+    });
+  });
+
+  // Enforce AUTH_MODE=password gate on all /api routes (except health, admin-auth, and public /api/agent/*)
+  app.use('/api', adminGate.middleware);
 
   // ---- Anonymous Workspace Creation (no sign-in / no sign-up) ----
   app.post('/api/workspaces/anonymous', authLimiter, csrfProtection, (req, res) => {
@@ -267,6 +590,8 @@ async function bootstrap() {
     const workspaceSnapshot = buildWorkspaceSnapshot(ws);
     const templates = buildTemplates(null, null);
     const storage = db.getStorageDiagnostics();
+    const signingKey = db.getWorkspaceSigningKey(ws);
+    const runtimeConfig = buildRuntimePublicConfig(appConfig, getRequestOrigin(req));
     res.json({
       user: req.user,
       workspace: workspaceSnapshot.workspace,
@@ -277,10 +602,75 @@ async function bootstrap() {
       settings,
       auditLogs,
       templates,
+      signingKey,
+      runtimeConfig,
       allowMockTransport: isMockTransportAllowed(),
       deploymentMode: storage.deploymentMode,
       storage,
     });
+  });
+
+  // ---- Workspace Signing Key (ECDSA P-256 public key + browser-encrypted private key) ----
+  app.get('/api/workspace/signing-key', (req: AuthenticatedRequest, res) => {
+    const key = db.getWorkspaceSigningKey(req.user!.workspaceId);
+    res.json({ signingKey: key });
+  });
+
+  app.put('/api/workspace/signing-key', (req: AuthenticatedRequest, res) => {
+    const parsed = z
+      .object({
+        publicKeyPem: z.string().min(40).max(4096),
+        fingerprint: z.string().regex(/^sha256:[a-f0-9]{64}$/),
+        encryptedPrivateKey: z.string().min(16).max(16384),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid workspace signing key payload' });
+      return;
+    }
+    db.setWorkspaceSigningKey(req.user!.workspaceId, parsed.data);
+    res.json({ signingKey: db.getWorkspaceSigningKey(req.user!.workspaceId) });
+  });
+
+  // ---- Schedule Grants (Browser-signed unattended execution grants) ----
+  app.get('/api/workflows/:id/schedule-grants', (req: AuthenticatedRequest, res) => {
+    const grants = db.listScheduleGrants(req.user!.workspaceId, String(req.params.id));
+    res.json({ grants });
+  });
+
+  app.post('/api/workflows/:id/schedule-grants', (req: AuthenticatedRequest, res) => {
+    const parsed = SignedScheduleGrantSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid signed schedule grant' });
+      return;
+    }
+    const wsKey = db.getWorkspaceSigningKey(req.user!.workspaceId);
+    if (!wsKey) {
+      res.status(400).json({ error: 'Workspace signing key must be initialized before creating a schedule grant.' });
+      return;
+    }
+    const sigOk = verifyEcdsaP256Signature(
+      wsKey.publicKeyPem,
+      canonicalJson(parsed.data.payload),
+      parsed.data.signature,
+    );
+    if (!sigOk) {
+      res.status(400).json({ error: 'Schedule grant ECDSA signature verification failed.' });
+      return;
+    }
+    db.saveScheduleGrant(req.user!.workspaceId, parsed.data);
+    res.status(201).json({
+      grants: db.listScheduleGrants(req.user!.workspaceId, String(req.params.id)),
+    });
+  });
+
+  app.delete('/api/schedule-grants/:grantId', (req: AuthenticatedRequest, res) => {
+    const revoked = db.revokeScheduleGrant(req.user!.workspaceId, String(req.params.grantId));
+    if (!revoked) {
+      res.status(404).json({ error: 'Schedule grant not found' });
+      return;
+    }
+    res.json({ ok: true });
   });
 
   // ---- Workspace Dashboard & Live SSE ----
@@ -770,12 +1160,281 @@ async function bootstrap() {
     }
   });
 
-  // ---- Servers & Credentials ----
+  // ---- Servers & Credentials (Agent Default + Private Self-Host SSH) ----
   app.get('/api/servers', (req: AuthenticatedRequest, res) => {
     res.json({ servers: db.listServers(req.user!.workspaceId) });
   });
 
+  // Create an Agent-based server (default in both public & self-hosted modes)
+  app.post('/api/servers/agent', (req: AuthenticatedRequest, res) => {
+    const parsed = z
+      .object({
+        name: z.string().min(1).max(80),
+        systemFamily: z
+          .enum(['debian', 'ubuntu', 'kali', 'arch', 'fedora', 'rhel', 'alpine', 'wsl2', 'macos', 'unknown'])
+          .optional()
+          .default('unknown'),
+        agentMode: z.enum(['recon-only', 'allow-installs']).optional().default('recon-only'),
+        tags: z.array(z.string().max(40)).max(12).optional().default([]),
+        maxConcurrency: z.number().int().min(1).max(16).optional().default(3),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid agent server configuration' });
+      return;
+    }
+
+    const created = db.createAgentServer(req.user!.workspaceId, parsed.data);
+    const wsKey = db.getWorkspaceSigningKey(req.user!.workspaceId);
+    const origin = getRequestOrigin(req);
+    const commands = buildAgentCommands(
+      origin,
+      created.enrollToken,
+      wsKey?.fingerprint ?? null,
+      created.server.agentMode ?? 'recon-only',
+    );
+    db.appendAuditLog({
+      workspaceId: req.user!.workspaceId,
+      userId: req.user!.id,
+      userEmail: req.user!.email,
+      runId: null,
+      nodeId: null,
+      serverId: created.server.id,
+      serverName: created.server.name,
+      action: 'server.agent.create',
+      commandRedacted: `created agent server "${created.server.name}" (mode=${created.server.agentMode}, system=${created.server.systemFamily})`,
+    });
+    res.status(201).json({
+      server: created.server,
+      enrollToken: created.enrollToken,
+      enrollTokenExpiresAt: created.enrollTokenExpiresAt,
+      workspaceTrustFingerprint: wsKey?.fingerprint ?? null,
+      ...commands,
+    });
+  });
+
+  app.post('/api/servers/:id/enroll-token', (req: AuthenticatedRequest, res) => {
+    const parsed = z
+      .object({
+        agentMode: z.enum(['recon-only', 'allow-installs']).optional(),
+      })
+      .safeParse(req.body ?? {});
+    const regenerated = db.regenerateAgentEnrollToken(req.user!.workspaceId, String(req.params.id), {
+      agentMode: parsed.success ? parsed.data.agentMode : undefined,
+    });
+    if (!regenerated) {
+      res.status(404).json({ error: 'Agent server not found' });
+      return;
+    }
+    const wsKey = db.getWorkspaceSigningKey(req.user!.workspaceId);
+    const commands = buildAgentCommands(
+      getRequestOrigin(req),
+      regenerated.enrollToken,
+      wsKey?.fingerprint ?? null,
+      regenerated.server.agentMode ?? 'recon-only',
+    );
+    res.json({
+      server: regenerated.server,
+      enrollToken: regenerated.enrollToken,
+      enrollTokenExpiresAt: regenerated.enrollTokenExpiresAt,
+      workspaceTrustFingerprint: wsKey?.fingerprint ?? null,
+      ...commands,
+    });
+  });
+
+  app.get('/api/servers/:id/agent-status/stream', (req: AuthenticatedRequest, res) => {
+    const serverId = String(req.params.id);
+    const server = db.getServer(req.user!.workspaceId, serverId);
+    if (!server) {
+      res.status(404).json({ error: 'Server not found' });
+      return;
+    }
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders();
+
+    const info = agentRelay.getConnectedAgentInfo(serverId);
+    const initialState = server.agentRevokedAt
+      ? 'revoked'
+      : info.connected
+        ? 'authenticated'
+        : 'waiting';
+    res.write(
+      `data: ${JSON.stringify({
+        type: 'status',
+        state: initialState,
+        server,
+        ts: new Date().toISOString(),
+      })}\n\n`,
+    );
+
+    const unsub = agentRelay.subscribeServerStatus(serverId, (evt) => {
+      const latest = db.getServer(req.user!.workspaceId, serverId);
+      res.write(`data: ${JSON.stringify({ type: 'status', ...evt, server: latest })}\n\n`);
+    });
+    const pollPreflight = setInterval(() => {
+      const latest = db.getServer(req.user!.workspaceId, serverId);
+      if (latest) {
+        res.write(
+          `data: ${JSON.stringify({
+            type: 'snapshot',
+            state: latest.agentRevokedAt
+              ? 'revoked'
+              : agentRelay.isAgentConnected(serverId)
+                ? 'authenticated'
+                : 'waiting',
+            server: latest,
+            ts: new Date().toISOString(),
+          })}\n\n`,
+        );
+      }
+    }, 3000);
+    req.on('close', () => {
+      clearInterval(pollPreflight);
+      unsub();
+    });
+  });
+
+  app.post('/api/servers/:id/agent-job', async (req: AuthenticatedRequest, res) => {
+    const serverId = String(req.params.id);
+    const server = db.getServer(req.user!.workspaceId, serverId);
+    if (!server || server.connectionType !== 'agent') {
+      res.status(404).json({ error: 'Agent server not found' });
+      return;
+    }
+    const parsed = SignedAgentJobSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid signed agent job' });
+      return;
+    }
+    if (parsed.data.payload.serverId !== serverId) {
+      res.status(403).json({ error: 'Signed job serverId does not match target server.' });
+      return;
+    }
+    const wsKey = db.getWorkspaceSigningKey(req.user!.workspaceId);
+    if (wsKey) {
+      if (parsed.data.payload.workspaceKeyId !== wsKey.fingerprint) {
+        res.status(403).json({ error: 'Signed job workspaceKeyId does not match workspace signing key.' });
+        return;
+      }
+      const sigOk = verifyEcdsaP256Signature(
+        wsKey.publicKeyPem,
+        canonicalJson(parsed.data.payload),
+        parsed.data.signature,
+      );
+      if (!sigOk) {
+        res.status(400).json({ error: 'Browser job signature verification failed.' });
+        return;
+      }
+    }
+
+    const logs: Array<{ stream: 'stdout' | 'stderr'; line: string }> = [];
+    const started = Date.now();
+    try {
+      const result = await agentRelay.submitSignedJob(parsed.data, {
+        onLog: (stream, line) => {
+          if (logs.length < 500) logs.push({ stream, line });
+        },
+      });
+      const latencyMs = Math.max(1, Date.now() - started);
+      if (parsed.data.payload.type === 'health' && result.exitCode === 0) {
+        db.setAgentConnectionState(serverId, true, { latencyMs });
+      }
+      if (parsed.data.payload.type === 'system_info' && result.data) {
+        const tools = (result.data.tools as Record<string, { installed: boolean; version: string | null; path?: string; checkedAt: string }> | undefined);
+        db.updateServerRuntime(req.user!.workspaceId, serverId, {
+          osInfo: typeof result.data.osInfo === 'string' ? result.data.osInfo : undefined,
+          arch: typeof result.data.arch === 'string' ? result.data.arch : undefined,
+          packageManager: typeof result.data.packageManager === 'string' ? result.data.packageManager : undefined,
+          latencyMs,
+          onboarded: true,
+          ...(tools ? { tools } : {}),
+        });
+      }
+      res.json({
+        ok: result.exitCode === 0,
+        latencyMs,
+        result,
+        logs,
+        server: db.getServer(req.user!.workspaceId, serverId),
+      });
+    } catch (err) {
+      res.status(502).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Agent job failed',
+        logs,
+      });
+    }
+  });
+
+  app.post('/api/servers/:id/revoke', (req: AuthenticatedRequest, res) => {
+    const serverId = String(req.params.id);
+    const revoked = db.revokeAgentServer(req.user!.workspaceId, serverId);
+    if (!revoked) {
+      res.status(404).json({ error: 'Agent server not found' });
+      return;
+    }
+    agentRelay.disconnectAndRevoke(serverId, 'Agent revoked by workspace operator');
+    db.appendAuditLog({
+      workspaceId: req.user!.workspaceId,
+      userId: req.user!.id,
+      userEmail: req.user!.email,
+      runId: null,
+      nodeId: null,
+      serverId: revoked.id,
+      serverName: revoked.name,
+      action: 'server.agent.revoke',
+      commandRedacted: `revoked agent key for ${revoked.name}`,
+    });
+    res.json({ server: revoked });
+  });
+
+  app.post('/api/servers/:id/rotate-key', (req: AuthenticatedRequest, res) => {
+    const serverId = String(req.params.id);
+    agentRelay.disconnectAndRevoke(serverId, 'Agent key rotated — re-enroll with new token');
+    const rotated = db.rotateAgentKey(req.user!.workspaceId, serverId);
+    if (!rotated) {
+      res.status(404).json({ error: 'Agent server not found' });
+      return;
+    }
+    const wsKey = db.getWorkspaceSigningKey(req.user!.workspaceId);
+    const commands = buildAgentCommands(
+      getRequestOrigin(req),
+      rotated.enrollToken,
+      wsKey?.fingerprint ?? null,
+      rotated.server.agentMode ?? 'recon-only',
+    );
+    db.appendAuditLog({
+      workspaceId: req.user!.workspaceId,
+      userId: req.user!.id,
+      userEmail: req.user!.email,
+      runId: null,
+      nodeId: null,
+      serverId: rotated.server.id,
+      serverName: rotated.server.name,
+      action: 'server.agent.rotate_key',
+      commandRedacted: `rotated agent key and issued fresh enrollment token for ${rotated.server.name}`,
+    });
+    res.json({
+      server: rotated.server,
+      enrollToken: rotated.enrollToken,
+      enrollTokenExpiresAt: rotated.enrollTokenExpiresAt,
+      workspaceTrustFingerprint: wsKey?.fingerprint ?? null,
+      ...commands,
+    });
+  });
+
+  // SSH server creation — disabled unconditionally when PUBLIC_MODE=true or ALLOW_BACKEND_SSH=false
   app.post('/api/servers', (req: AuthenticatedRequest, res) => {
+    if (!appConfig.allowBackendSsh) {
+      res.status(403).json({
+        error:
+          'Direct SSH from the backend is disabled in public mode. Use "Add server" to connect your server via the outbound ReconFlow agent.',
+      });
+      return;
+    }
     const parsed = CreateServerSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid server configuration' });
@@ -863,6 +1522,9 @@ async function bootstrap() {
       res.status(404).json({ error: 'Server not found' });
       return;
     }
+    if (server.connectionType === 'agent') {
+      agentRelay.disconnectAndRevoke(server.id, 'Server removed from workspace');
+    }
     db.deleteServer(req.user!.workspaceId, server.id);
     db.appendAuditLog({
       workspaceId: req.user!.workspaceId,
@@ -875,13 +1537,17 @@ async function bootstrap() {
       action: 'server.delete',
       commandRedacted: `removed server ${server.name}`,
     });
-    res.json({ ok: true });
+    res.json({ ok: true, uninstallCommand: 'sudo reconflow-agent uninstall || reconflow-agent uninstall' });
   });
 
   // ---- Guided Onboarding & Connection Checks (Stages A-H) ----
   const ToolIdEnum = z.enum(['go', 'subfinder', 'amass', 'gau', 'nuclei', 'dnsrecon', 'httpx', 'theHarvester']);
 
   app.post('/api/servers/:id/check-connection', async (req: AuthenticatedRequest, res) => {
+    if (!appConfig.allowBackendSsh) {
+      res.status(403).json({ error: 'Backend SSH checks are disabled in public mode. Use the ReconFlow agent.' });
+      return;
+    }
     const serverId = String(req.params.id);
     const server = db.getServer(req.user!.workspaceId, serverId);
     if (!server) {
@@ -915,6 +1581,10 @@ async function bootstrap() {
   });
 
   app.post('/api/servers/:id/preflight', async (req: AuthenticatedRequest, res) => {
+    if (!appConfig.allowBackendSsh) {
+      res.status(403).json({ error: 'Backend SSH preflight is disabled in public mode. Use the ReconFlow agent.' });
+      return;
+    }
     const serverId = String(req.params.id);
     const server = db.getServer(req.user!.workspaceId, serverId);
     if (!server) {
@@ -950,6 +1620,10 @@ async function bootstrap() {
   });
 
   app.post('/api/servers/:id/onboard', (req: AuthenticatedRequest, res) => {
+    if (!appConfig.allowBackendSsh) {
+      res.status(403).json({ error: 'Backend SSH onboarding is disabled in public mode. Use the ReconFlow agent.' });
+      return;
+    }
     const serverId = String(req.params.id);
     const server = db.getServer(req.user!.workspaceId, serverId);
     if (!server) {
@@ -1379,14 +2053,34 @@ async function bootstrap() {
   });
 
   const httpServer = http.createServer(app);
+  // Mount outbound-only Agent WebSocket Relay at /agent/connect
+  agentRelay.attach(httpServer);
 
   // Ensure unknown /api/* paths always return JSON 404 instead of SPA index.html
   app.all('/api/*', (_req, res) => {
     res.status(404).json({ error: 'API endpoint not found' });
   });
 
+  // ---- Temporary Landing Page Preview at /landing ----
+  const landingDistDir = path.resolve(process.cwd(), 'apps', 'landing', 'dist');
+  if (fs.existsSync(landingDistDir)) {
+    app.use((req, res, next) => {
+      const [pathname, query] = req.originalUrl.split('?');
+      if (pathname === '/landing') {
+        res.redirect(302, query ? `/landing/?${query}` : '/landing/');
+        return;
+      }
+      next();
+    });
+    app.use('/landing', express.static(landingDistDir));
+    app.get('/landing/*', (_req, res) => {
+      res.sendFile(path.join(landingDistDir, 'index.html'));
+    });
+  }
+
   // ---- Frontend Serving (Vite dev middleware or built dist/) ----
   if (!IS_PROD) {
+    const { createServer: createViteServer } = await import('vite');
     const disableHmr = process.env.DISABLE_HMR === 'true';
     const vite = await createViteServer({
       server: {
@@ -1410,33 +2104,49 @@ async function bootstrap() {
     });
   }
 
-  httpServer.listen(PORT, '0.0.0.0', () => {
+  httpServer.listen(PORT, appConfig.bindHost, () => {
     const storage = db.getStorageDiagnostics();
     console.log(
-      `[ReconFlow] listening on http://0.0.0.0:${PORT} (${IS_PROD ? 'prod' : 'dev'}, mode=${storage.deploymentMode}, db=${storage.dbPath})`,
+      `[ReconFlow] listening on http://${appConfig.bindHost}:${PORT} (${IS_PROD ? 'prod' : 'dev'}, dbEngine=${appConfig.databaseEngine}, publicMode=${appConfig.publicMode}, sshAllowed=${appConfig.allowBackendSsh}, fallbackDb=${storage.dbPath})`,
     );
   });
 
   // Graceful shutdown for Docker (`docker stop` / SIGTERM) and Ctrl+C (SIGINT):
-  // stop cron scheduler, drain HTTP server, and checkpoint SQLite WAL cleanly.
+  // stop cron scheduler, close agent WebSocket relay, drain HTTP server, close PG pool/LISTEN, and checkpoint SQLite.
   let shuttingDown = false;
   const shutdown = (signal: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
     console.log(`[ReconFlow] received ${signal}; shutting down cleanly...`);
     stopScheduler();
-    const forceTimer = setTimeout(() => {
-      try {
-        db.checkpointAndClose();
-      } finally {
-        process.exit(0);
+    agentRelay.close();
+    attachRealtimeHub(null);
+
+    const closeStorage = async () => {
+      if (pgRealtimeHub) {
+        try {
+          await pgRealtimeHub.close();
+        } catch {
+          // ignore
+        }
       }
+      if (pgPool) {
+        try {
+          await closePgPool(pgPool);
+        } catch {
+          // ignore
+        }
+      }
+      db.checkpointAndClose();
+    };
+
+    const forceTimer = setTimeout(() => {
+      void closeStorage().finally(() => process.exit(0));
     }, 10_000);
     forceTimer.unref?.();
     httpServer.close(() => {
       clearTimeout(forceTimer);
-      db.checkpointAndClose();
-      process.exit(0);
+      void closeStorage().finally(() => process.exit(0));
     });
   };
   process.on('SIGTERM', () => shutdown('SIGTERM'));

@@ -1,8 +1,5 @@
-import firebaseRulesPlugin from '@firebase/eslint-plugin-security-rules';
-
 export default [
   {
-    ignores: ['dist/**/*', 'node_modules/**/*', '.playwright-cli/**/*'],
+    ignores: ['dist/**/*', 'node_modules/**/*', '.playwright-cli/**/*', 'apps/landing/dist/**/*'],
   },
-  firebaseRulesPlugin.configs['flat/recommended'],
 ];

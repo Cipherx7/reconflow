@@ -107,9 +107,90 @@ function RecoveryKeyBanner() {
   );
 }
 
+function AdminPasswordGateScreen() {
+  const unlockAdminPassword = useReconStore((s) => s.unlockAdminPassword);
+  const [password, setPassword] = useState('');
+  const [error, setError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSubmitting(true);
+    setError(null);
+    try {
+      await unlockAdminPassword(password);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Incorrect password');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div className="h-full flex items-center justify-center bg-[var(--rf-bg)] text-[var(--rf-fg)] p-4">
+      <form
+        onSubmit={(e) => void handleSubmit(e)}
+        className="w-full max-w-sm rounded-lg border border-[var(--rf-line)] bg-[var(--rf-panel)] p-6 space-y-4 shadow-xl"
+        data-testid="admin-password-gate"
+      >
+        <div className="space-y-1">
+          <h1 className="text-[16px] font-semibold">ReconFlow Instance Locked</h1>
+          <p className="text-[12px] text-[var(--rf-mut)]">
+            Enter the administrator password configured via <code className="font-mono">ADMIN_PASSWORD</code>.
+          </p>
+        </div>
+        {error && (
+          <div className="rounded border border-[var(--rf-bad)]/50 bg-[var(--rf-bad)]/10 px-3 py-2 text-[12px] text-[var(--rf-bad)]">
+            {error}
+          </div>
+        )}
+        <label className="block text-[12px] text-[var(--rf-mut)]">
+          Password
+          <input
+            type="password"
+            required
+            autoFocus
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            className="mt-1 block w-full rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-3 py-2 font-mono text-[13px] text-[var(--rf-fg)] focus:border-[var(--rf-accent)] focus:outline-none"
+          />
+        </label>
+        <button
+          type="submit"
+          disabled={submitting}
+          className="w-full py-2 rounded-md bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] text-[13px] font-medium hover:brightness-105 disabled:opacity-50"
+        >
+          {submitting ? 'Verifying...' : 'Unlock ReconFlow'}
+        </button>
+      </form>
+    </div>
+  );
+}
+
+function UnauthenticatedExposureBanner() {
+  const showWarning = useReconStore((s) => s.runtimeConfig?.features.unauthenticatedExposureWarning);
+  if (!showWarning) return null;
+  return (
+    <div
+      role="alert"
+      data-testid="unauth-exposure-banner"
+      className="shrink-0 border-b border-[var(--rf-bad)]/50 bg-[var(--rf-bad)]/15 px-4 py-2 text-[12px] text-[var(--rf-fg)] flex items-center justify-between gap-3"
+    >
+      <span>
+        <strong className="text-[var(--rf-bad)]">Security warning:</strong> This self-hosted instance is running with{' '}
+        <code className="font-mono">AUTH_MODE=none</code> on a non-loopback address. Set{' '}
+        <code className="font-mono">AUTH_MODE=password</code> and <code className="font-mono">ADMIN_PASSWORD</code>, or bind to{' '}
+        <code className="font-mono">127.0.0.1</code> behind an authenticated reverse proxy.
+      </span>
+    </div>
+  );
+}
+
 function AppShell() {
   const view = useReconStore((s) => s.view);
   const loading = useReconStore((s) => s.loading);
+  const adminAuthRequired = useReconStore((s) => s.adminAuthRequired);
+  const adminUnlocked = useReconStore((s) => s.adminUnlocked);
   const toast = useReconStore((s) => s.toast);
   const setToast = useReconStore((s) => s.setToast);
   const bootstrap = useReconStore((s) => s.bootstrap);
@@ -141,9 +222,14 @@ function AppShell() {
     );
   }
 
+  if (adminAuthRequired && !adminUnlocked) {
+    return <AdminPasswordGateScreen />;
+  }
+
   return (
     <div className="h-full flex flex-col bg-[var(--rf-bg)] text-[var(--rf-fg)] overflow-hidden">
       <TopBar />
+      <UnauthenticatedExposureBanner />
       <RecoveryKeyBanner />
 
       {view === 'workspace' && <WorkspaceDashboard />}

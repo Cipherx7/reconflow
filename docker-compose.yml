@@ -1,42 +1,78 @@
 services:
+  postgres:
+    image: postgres:16.8-alpine
+    container_name: reconflow-postgres
+    environment:
+      - POSTGRES_DB=${POSTGRES_DB:-reconflow}
+      - POSTGRES_USER=${POSTGRES_USER:-reconflow}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env (e.g. openssl rand -hex 24)}
+    volumes:
+      - reconflow-pgdata:/var/lib/postgresql/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-reconflow} -d ${POSTGRES_DB:-reconflow}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
   reconflow:
     build:
       context: .
       dockerfile: Dockerfile
-    image: reconflow:self-hosted
+    image: reconflow:latest
     container_name: reconflow
+    depends_on:
+      postgres:
+        condition: service_healthy
     init: true
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=128m
     ports:
-      - "${PORT:-3000}:3000"
+      # Bound to loopback by default so an unauthenticated instance is never exposed on 0.0.0.0.
+      # For public/LAN access, enable the `proxy` profile (Caddy HTTPS) and set AUTH_MODE=password.
+      - "127.0.0.1:${HOST_PORT:-8080}:3000"
     environment:
       - NODE_ENV=production
       - PORT=3000
       - TZ=${TZ:-UTC}
-      - APP_URL=${APP_URL:-http://localhost:3000}
-      # Self-hosted mode stores all workspace data, workflows, drafts, immutable versions,
-      # run history, audit logs, and encrypted credentials on the persistent /data volume.
+      - APP_URL=${APP_URL:-http://127.0.0.1:8080}
       - RECONFLOW_SELF_HOSTED=true
+      - PUBLIC_MODE=${PUBLIC_MODE:-false}
+      - AUTH_MODE=${AUTH_MODE:-none}
+      - ADMIN_PASSWORD=${ADMIN_PASSWORD:-}
+      - ADMIN_PASSWORD_HASH=${ADMIN_PASSWORD_HASH:-}
+      - ALLOW_BACKEND_SSH=${ALLOW_BACKEND_SSH:-false}
+      - ENABLE_DIRECT_TRANSPORT=${ENABLE_DIRECT_TRANSPORT:-false}
+      - DATABASE_URL=${DATABASE_URL:-postgres://${POSTGRES_USER:-reconflow}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-reconflow}}
+      - REQUIRE_POSTGRES=${REQUIRE_POSTGRES:-true}
+      - DATABASE_SSL=${DATABASE_SSL:-disable}
+      - DATABASE_POOL_MAX=${DATABASE_POOL_MAX:-20}
+      - DATABASE_STATEMENT_TIMEOUT_MS=${DATABASE_STATEMENT_TIMEOUT_MS:-15000}
       - RECONFLOW_DATA_DIR=/data
-      - RECONFLOW_DB_PATH=/data/reconflow.sqlite
-      - RECONFLOW_TRANSPORT=${RECONFLOW_TRANSPORT:-ssh}
+      - RECONFLOW_TRANSPORT=${RECONFLOW_TRANSPORT:-agent}
       - RECONFLOW_ALLOW_MOCK=false
-      # Optional: provide a 64-char hex key (`openssl rand -hex 32`).
-      # If left blank, ReconFlow auto-generates and persists /data/.master.key (0600) in the volume.
       - RECONFLOW_MASTER_KEY=${RECONFLOW_MASTER_KEY:-}
-      # Optional: comma-separated extra CORS origins if hosting behind a separate frontend domain.
       - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-}
+      - AGENT_RELEASE_BASE_URL=${AGENT_RELEASE_BASE_URL:-}
+      - AGENT_LATEST_VERSION=${AGENT_LATEST_VERSION:-0.1.0}
     volumes:
-      # Named Docker volume (recommended — zero permission setup required):
       - reconflow-data:/data
-      # Alternatively, swap for a host bind mount (run `mkdir -p ./data && chown -R 1001:1001 ./data` first):
-      # - ./data:/data
     restart: unless-stopped
     stop_grace_period: 15s
     healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
-      interval: 30s
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/healthz').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 15s
       timeout: 5s
-      retries: 3
+      retries: 5
       start_period: 15s
     security_opt:
       - no-new-privileges:true
@@ -48,6 +84,31 @@ services:
         max-size: "10m"
         max-file: "3"
 
+  # Optional automatic HTTPS reverse proxy profile: `docker compose --profile proxy up -d`
+  proxy:
+    image: caddy:2.9.1-alpine
+    container_name: reconflow-proxy
+    profiles: ["proxy"]
+    depends_on:
+      reconflow:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      - RECONFLOW_DOMAIN=${RECONFLOW_DOMAIN:?Set RECONFLOW_DOMAIN in .env when using proxy profile}
+    volumes:
+      - ./deploy/docker/Caddyfile:/etc/caddy/Caddyfile:ro
+      - reconflow-caddy-data:/data
+      - reconflow-caddy-config:/config
+    restart: unless-stopped
+
 volumes:
+  reconflow-pgdata:
+    name: reconflow-pgdata
   reconflow-data:
     name: reconflow-data
+  reconflow-caddy-data:
+    name: reconflow-caddy-data
+  reconflow-caddy-config:
+    name: reconflow-caddy-config

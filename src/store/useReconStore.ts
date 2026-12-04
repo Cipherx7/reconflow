@@ -18,6 +18,19 @@ import {
   removeOfflineMutation,
 } from '../client/offlineQueue';
 import {
+  fetchRuntimeConfig,
+  type RuntimePublicConfig,
+} from '../client/runtimeConfig';
+import {
+  generateJobNonce,
+  generateWorkspaceSigningKeyPair,
+  signAgentJob,
+  signScheduleGrant,
+  unlockWorkspaceSigningKey,
+  type WorkspaceSigningKeyBundle,
+} from '../client/signingVault';
+import type { AgentJobType, AllowlistedTool } from '../../packages/core/agentProtocol';
+import {
   buildLocalWorkspaceSummary,
   createDefaultWorkflowSettings,
   createLocalWorkflowRecord,
@@ -44,9 +57,11 @@ import type {
   RateLimitDefaults,
   ReconItem,
   RunRecord,
+  ScheduleGrantSummary,
   ScopeConfig,
   ServerHealthSummary,
   ServerRecord,
+  ServerSystemFamily,
   StorageDiagnostics,
   WorkflowEdgeInstance,
   WorkflowGraph,
@@ -59,6 +74,32 @@ import type {
   WorkspaceRecord,
   WorkspaceUser,
 } from '../shared/types';
+
+export interface AgentEnrollResponse {
+  server: ServerRecord;
+  enrollToken: string;
+  enrollTokenExpiresAt: string;
+  workspaceTrustFingerprint: string | null;
+  checkCommand: string;
+  installCommand: string;
+  manualDownloadCommand: string;
+  uninstallCommand: string;
+}
+
+export interface AgentJobRunResponse {
+  ok: boolean;
+  latencyMs?: number;
+  error?: string;
+  result?: {
+    jobId: string;
+    exitCode: number;
+    durationMs: number;
+    data?: Record<string, unknown>;
+    error?: string;
+  };
+  logs?: Array<{ stream: 'stdout' | 'stderr'; line: string }>;
+  server?: ServerRecord | null;
+}
 
 export type AppView = 'workspace' | 'workflow' | 'servers' | 'runs' | 'templates' | 'settings';
 export type WorkflowEditorTab = 'graph' | 'settings' | 'runs' | 'versions';
@@ -182,6 +223,13 @@ interface ReconStoreState {
   pendingRunAction: (() => Promise<void>) | null;
   toast: { kind: 'ok' | 'err' | 'info'; message: string } | null;
 
+  // Runtime Deployment Config, Instance Password Gate & Workspace Signing Key
+  runtimeConfig: RuntimePublicConfig | null;
+  adminAuthRequired: boolean;
+  adminUnlocked: boolean;
+  workspaceSigningKey: WorkspaceSigningKeyBundle | null;
+  scheduleGrants: Record<string, ScheduleGrantSummary[]>;
+
   // Anonymous Recovery-Key Workspace Auth (zero sign-in / zero sign-up)
   workspaceId: string | null;
   recoveryKey: string | null;
@@ -270,14 +318,52 @@ interface ReconStoreState {
   setOnboardingModalServerId: (id: string | null) => void;
   closeAuthAckModal: () => void;
 
-  // Lifecycle & Recovery Key
+  // Lifecycle, Admin Gate & Recovery Key
   bootstrap: () => Promise<void>;
+  unlockAdminPassword: (password: string) => Promise<void>;
   applyHashRoute: () => Promise<void>;
   refreshWorkspaceSummary: () => Promise<void>;
   getRecoveryLink: () => string | null;
   rotateRecoveryKey: () => Promise<string>;
   downloadWorkspaceBackup: () => Promise<void>;
   flushOfflineQueue: () => Promise<void>;
+
+  // Agent Servers (Default Connection Method) & Signed Schedule Grants
+  createAgentServer: (payload: {
+    name: string;
+    systemFamily: ServerSystemFamily;
+    agentMode: 'recon-only' | 'allow-installs';
+    tags?: string[];
+  }) => Promise<AgentEnrollResponse>;
+  regenerateAgentEnrollToken: (
+    serverId: string,
+    agentMode?: 'recon-only' | 'allow-installs',
+  ) => Promise<AgentEnrollResponse>;
+  subscribeAgentStatus: (
+    serverId: string,
+    onUpdate: (evt: { state: string; server?: ServerRecord | null }) => void,
+  ) => () => void;
+  runSignedAgentJob: (
+    serverId: string,
+    spec: {
+      type: AgentJobType;
+      tool?: AllowlistedTool;
+      args?: string[];
+      stdinLines?: string[];
+      timeoutSec?: number;
+      targetVersion?: string;
+    },
+  ) => Promise<AgentJobRunResponse>;
+  revokeAgentServer: (serverId: string) => Promise<void>;
+  rotateAgentKey: (serverId: string) => Promise<AgentEnrollResponse>;
+  loadScheduleGrants: (workflowId: string) => Promise<ScheduleGrantSummary[]>;
+  createScheduleGrant: (
+    workflowId: string,
+    serverId: string,
+    cron: string,
+    opts?: { daysValid?: number; maxRuns?: number },
+  ) => Promise<ScheduleGrantSummary[]>;
+  revokeScheduleGrant: (grantId: string, workflowId: string) => Promise<void>;
 
   // Multi-Workflow Workspace Actions
   openWorkflow: (
@@ -1022,6 +1108,12 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
     pendingRunAction: null,
     toast: null,
 
+    runtimeConfig: null,
+    adminAuthRequired: false,
+    adminUnlocked: true,
+    workspaceSigningKey: null,
+    scheduleGrants: {},
+
     workspaceId: null,
     recoveryKey: null,
     authVerifier: null,
@@ -1384,10 +1476,16 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
           settings: { transportMode: 'mock' | 'ssh'; rateLimits: RateLimitDefaults };
           auditLogs: AuditEntry[];
           templates: WorkflowTemplate[];
+          signingKey?: { publicKeyPem: string; fingerprint: string; encryptedPrivateKey: string } | null;
+          runtimeConfig?: RuntimePublicConfig;
           allowMockTransport?: boolean;
           deploymentMode?: DeploymentMode;
           storage?: StorageDiagnostics;
         }>('/api/bootstrap', {}, { workspaceId, authVerifier });
+
+      // Load runtime /config.json first (zero build-time host baking)
+      const runtimeCfg = await fetchRuntimeConfig();
+      set({ runtimeConfig: runtimeCfg });
 
       // Step 0: Always guarantee a valid local recovery key & workspace ID first
       // (never leaves recoveryKey null / "Not initialized" even if backend is offline or static Vercel).
@@ -1411,6 +1509,23 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
         if (!hasBackend) {
           throw new BackendUnavailableError('No live ReconFlow backend detected; using browser-local workspace.');
         }
+
+        // Check AUTH_MODE=password gate before calling workspace APIs
+        try {
+          const gate = await apiFetch<{ required: boolean; unlocked: boolean }>('/api/admin-auth/status', {}, undefined, 0);
+          if (gate.required && !gate.unlocked) {
+            set({
+              adminAuthRequired: true,
+              adminUnlocked: false,
+              loading: false,
+            });
+            return;
+          }
+          set({ adminAuthRequired: gate.required, adminUnlocked: true });
+        } catch {
+          // ignore if endpoint not present on older backend
+        }
+
         let bootstrapData: Awaited<ReturnType<typeof fetchBootstrapFor>> | null = null;
 
         // 1. Recovery link in URL fragment (#recovery/<wsId>.<key>)
@@ -1477,8 +1592,35 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
         }
 
         const wf = bootstrapData.workflows[0] ?? null;
+
+        // Unlock or initialize browser-side ECDSA P-256 workspace signing key (zero-knowledge encrypted with recoveryKey)
+        let signingBundle: WorkspaceSigningKeyBundle | null = null;
+        try {
+          if (bootstrapData.signingKey) {
+            signingBundle = await unlockWorkspaceSigningKey(ensuredKey, bootstrapData.signingKey);
+          } else {
+            signingBundle = await generateWorkspaceSigningKeyPair(ensuredKey);
+            await apiFetch(
+              '/api/workspace/signing-key',
+              {
+                method: 'PUT',
+                body: JSON.stringify({
+                  publicKeyPem: signingBundle.publicKeyPem,
+                  fingerprint: signingBundle.fingerprint,
+                  encryptedPrivateKey: signingBundle.encryptedPrivateKey,
+                }),
+              },
+              { workspaceId: ensuredWsId, authVerifier: ensuredVerifier },
+            );
+          }
+        } catch {
+          // SubtleCrypto unavailable in insecure non-localhost HTTP context
+        }
+
         set({
           backendAvailable: true,
+          runtimeConfig: bootstrapData.runtimeConfig ?? runtimeCfg,
+          workspaceSigningKey: signingBundle,
           deploymentMode: bootstrapData.deploymentMode ?? 'cloud',
           storageInfo: bootstrapData.storage ?? null,
           workspaceId: ensuredWsId,
@@ -3283,6 +3425,224 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
       } catch {
         // ignore
       }
+    },
+
+    unlockAdminPassword: async (password) => {
+      await apiFetch<{ ok: boolean }>('/api/admin-auth/login', {
+        method: 'POST',
+        body: JSON.stringify({ password }),
+      });
+      set({ adminUnlocked: true });
+      await get().bootstrap();
+    },
+
+    createAgentServer: async (payload) => {
+      const res = await apiFetch<AgentEnrollResponse>(
+        '/api/servers/agent',
+        { method: 'POST', body: JSON.stringify(payload) },
+        getAuth(),
+      );
+      set((state) => ({
+        servers: [...state.servers, res.server],
+        selectedServerId: res.server.id,
+      }));
+      void get().refreshWorkspaceSummary();
+      return res;
+    },
+
+    regenerateAgentEnrollToken: async (serverId, agentMode) => {
+      const res = await apiFetch<AgentEnrollResponse>(
+        `/api/servers/${encodeURIComponent(serverId)}/enroll-token`,
+        { method: 'POST', body: JSON.stringify({ agentMode }) },
+        getAuth(),
+      );
+      set((state) => ({
+        servers: state.servers.map((s) => (s.id === serverId ? res.server : s)),
+      }));
+      return res;
+    },
+
+    subscribeAgentStatus: (serverId, onUpdate) => {
+      const ctrl = new AbortController();
+      void consumeSseStream(
+        `/api/servers/${encodeURIComponent(serverId)}/agent-status/stream`,
+        getAuth(),
+        ctrl.signal,
+        (raw) => {
+          const evt = raw as { state?: string; server?: ServerRecord | null };
+          if (evt.server) {
+            set((state) => ({
+              servers: state.servers.map((s) => (s.id === serverId ? evt.server! : s)),
+            }));
+          }
+          if (evt.state) {
+            onUpdate({ state: evt.state, server: evt.server });
+          }
+        },
+      );
+      return () => ctrl.abort();
+    },
+
+    runSignedAgentJob: async (serverId, spec) => {
+      const wsId = get().workspaceId;
+      let signingKey = get().workspaceSigningKey;
+      const recoveryKey = get().recoveryKey;
+      if (!wsId) throw new Error('Workspace is not initialized');
+      if (!signingKey && recoveryKey) {
+        signingKey = await generateWorkspaceSigningKeyPair(recoveryKey);
+        await apiFetch(
+          '/api/workspace/signing-key',
+          {
+            method: 'PUT',
+            body: JSON.stringify({
+              publicKeyPem: signingKey.publicKeyPem,
+              fingerprint: signingKey.fingerprint,
+              encryptedPrivateKey: signingKey.encryptedPrivateKey,
+            }),
+          },
+          getAuth(),
+        );
+        set({ workspaceSigningKey: signingKey });
+      }
+      if (!signingKey) {
+        throw new Error('Workspace signing key is unavailable in this browser context.');
+      }
+
+      const now = Date.now();
+      const jobArgs: Record<string, unknown> =
+        spec.type === 'tool_install' || spec.type === 'tool_update'
+          ? { target: spec.tool ?? 'subfinder', upgrade: spec.type === 'tool_update' }
+          : spec.type === 'agent_update'
+            ? {
+                version: spec.targetVersion ?? get().runtimeConfig?.latestAgentVersion ?? '0.1.0',
+                checksumsUrl: `${get().runtimeConfig?.agentReleaseBaseUrl ?? 'https://github.com/reconflow/reconflow/releases/download'}/v${spec.targetVersion ?? get().runtimeConfig?.latestAgentVersion ?? '0.1.0'}/SHA256SUMS`,
+              }
+            : spec.type === 'tool_run'
+              ? {
+                  targets: [],
+                  args: spec.args ?? [],
+                  ...(spec.stdinLines ? { stdinLines: spec.stdinLines } : {}),
+                  timeoutSec: spec.timeoutSec ?? 180,
+                  maxOutputBytes: 25 * 1024 * 1024,
+                }
+              : {};
+      const jobPayload = {
+        jobId: `job-${crypto.randomUUID().slice(0, 12)}`,
+        serverId,
+        workspaceKeyId: signingKey.fingerprint,
+        type: spec.type,
+        tool: spec.tool ?? null,
+        args: jobArgs,
+        nonce: generateJobNonce(),
+        issuedAt: new Date(now).toISOString(),
+        expiresAt: new Date(now + 5 * 60 * 1000).toISOString(),
+      };
+      const signed = await signAgentJob(signingKey.privateKeyCrypto, jobPayload);
+      const res = await apiFetch<AgentJobRunResponse>(
+        `/api/servers/${encodeURIComponent(serverId)}/agent-job`,
+        { method: 'POST', body: JSON.stringify(signed) },
+        getAuth(),
+      );
+      if (res.server) {
+        set((state) => ({
+          servers: state.servers.map((s) => (s.id === serverId ? res.server! : s)),
+        }));
+      }
+      return res;
+    },
+
+    revokeAgentServer: async (serverId) => {
+      const res = await apiFetch<{ server: ServerRecord }>(
+        `/api/servers/${encodeURIComponent(serverId)}/revoke`,
+        { method: 'POST' },
+        getAuth(),
+      );
+      set((state) => ({
+        servers: state.servers.map((s) => (s.id === serverId ? res.server : s)),
+      }));
+      showToast('info', `Revoked agent key for ${res.server.name}. Tunnel dropped immediately.`);
+    },
+
+    rotateAgentKey: async (serverId) => {
+      const res = await apiFetch<AgentEnrollResponse>(
+        `/api/servers/${encodeURIComponent(serverId)}/rotate-key`,
+        { method: 'POST' },
+        getAuth(),
+      );
+      set((state) => ({
+        servers: state.servers.map((s) => (s.id === serverId ? res.server : s)),
+      }));
+      showToast('info', `Rotated key for ${res.server.name}. Run the new enroll command on the server.`);
+      return res;
+    },
+
+    loadScheduleGrants: async (workflowId) => {
+      if (!get().backendAvailable) return [];
+      try {
+        const res = await apiFetch<{ grants: ScheduleGrantSummary[] }>(
+          `/api/workflows/${encodeURIComponent(workflowId)}/schedule-grants`,
+          {},
+          getAuth(),
+        );
+        set((state) => ({
+          scheduleGrants: { ...state.scheduleGrants, [workflowId]: res.grants },
+        }));
+        return res.grants;
+      } catch {
+        return [];
+      }
+    },
+
+    createScheduleGrant: async (workflowId, serverId, cron, opts) => {
+      const wsId = get().workspaceId;
+      const signingKey = get().workspaceSigningKey;
+      const wf = get().workflows.find((w) => w.id === workflowId) ?? get().workflow;
+      if (!wsId || !signingKey || !wf) {
+        throw new Error('Workspace signing key and workflow must be loaded before approving a schedule grant.');
+      }
+      const versionHash = await computeCanonicalVersionHash(wf);
+      const allowedTools = Array.from(
+        new Set(
+          wf.nodes
+            .map((n) => n.type)
+            .filter((t): t is AllowlistedTool =>
+              ['subfinder', 'amass', 'gau', 'nuclei', 'dnsrecon', 'httpx', 'theHarvester'].includes(t),
+            ),
+        ),
+      );
+      const daysValid = Math.min(90, Math.max(1, opts?.daysValid ?? 30));
+      const now = Date.now();
+      const payload = {
+        grantId: `grant-${crypto.randomUUID().slice(0, 12)}`,
+        workspaceId: wsId,
+        workspaceKeyId: signingKey.fingerprint,
+        workflowId,
+        workflowVersionHash: versionHash,
+        serverId,
+        allowedJobTypes: ['health', 'tool_run'] as Array<'health' | 'tool_run'>,
+        allowedTools: allowedTools.length > 0 ? allowedTools : (['subfinder'] as AllowlistedTool[]),
+        cron,
+        maxRuns: opts?.maxRuns ?? 120,
+        issuedAt: new Date(now).toISOString(),
+        expiresAt: new Date(now + daysValid * 24 * 60 * 60 * 1000).toISOString(),
+      };
+      const signed = await signScheduleGrant(signingKey.privateKeyCrypto, payload);
+      const res = await apiFetch<{ grants: ScheduleGrantSummary[] }>(
+        `/api/workflows/${encodeURIComponent(workflowId)}/schedule-grants`,
+        { method: 'POST', body: JSON.stringify(signed) },
+        getAuth(),
+      );
+      set((state) => ({
+        scheduleGrants: { ...state.scheduleGrants, [workflowId]: res.grants },
+      }));
+      showToast('ok', `Signed Schedule Grant approved (${daysValid} days validity).`);
+      return res.grants;
+    },
+
+    revokeScheduleGrant: async (grantId, workflowId) => {
+      await apiFetch(`/api/schedule-grants/${encodeURIComponent(grantId)}`, { method: 'DELETE' }, getAuth());
+      await get().loadScheduleGrants(workflowId);
+      showToast('info', 'Schedule grant revoked.');
     },
   };
 });

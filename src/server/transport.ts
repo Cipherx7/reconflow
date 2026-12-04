@@ -29,6 +29,7 @@ import {
   buildDetachedTailCommand,
   parseDetachedTailLine,
 } from './detachedScripts';
+import { resolveAndPinSshTarget } from './ssrfGuard';
 
 export interface CommandStreamHandlers {
   onStdout: (line: string) => void;
@@ -107,7 +108,7 @@ export interface ConnectionCheckOptions {
 }
 
 export interface ExecutionTransport {
-  readonly mode: 'mock' | 'ssh';
+  readonly mode: 'mock' | 'ssh' | 'agent' | 'direct';
   testConnection(
     server: ServerRecord,
     secrets: StoredServerSecrets,
@@ -808,7 +809,7 @@ export class MockTransport implements ExecutionTransport {
 export class SshTransport implements ExecutionTransport {
   readonly mode = 'ssh' as const;
 
-  private tcpProbeAndBanner(
+  private async tcpProbeAndBanner(
     host: string,
     port: number,
     timeoutMs = 10000,
@@ -819,6 +820,20 @@ export class SshTransport implements ExecutionTransport {
     errorCode?: string;
     errorMessage?: string;
   }> {
+    let pinnedIp: string;
+    try {
+      const resolved = await resolveAndPinSshTarget(host);
+      pinnedIp = resolved.pinnedIp;
+    } catch (err) {
+      return {
+        reachable: false,
+        banner: null,
+        connectMs: 0,
+        errorCode: 'SSRF_BLOCKED',
+        errorMessage: err instanceof Error ? err.message : 'SSH target blocked by security policy.',
+      };
+    }
+
     return new Promise((resolve) => {
       const started = Date.now();
       let settled = false;
@@ -879,15 +894,17 @@ export class SshTransport implements ExecutionTransport {
           errorMessage: err.message,
         });
       });
-      socket.connect(port, host);
+      socket.connect(port, pinnedIp);
     });
   }
 
-  private connect(
+  private async connect(
     server: ServerRecord,
     secrets: StoredServerSecrets,
     acceptNewHostKey = false,
   ): Promise<{ client: SshClient; hostKeyFingerprint: string; latencyMs: number; banner?: string }> {
+    // Enforce PUBLIC_MODE block + SSRF guard and pin resolved IP to eliminate DNS rebinding
+    const resolved = await resolveAndPinSshTarget(server.host);
     return new Promise((resolve, reject) => {
       const client = new SshClient();
       const started = Date.now();
@@ -908,7 +925,7 @@ export class SshTransport implements ExecutionTransport {
       });
 
       const config: Record<string, unknown> = {
-        host: server.host,
+        host: resolved.pinnedIp,
         port: server.port,
         username: server.username,
         readyTimeout: 15000,

@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <style>
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        width: 1200px;
+        height: 630px;
+        overflow: hidden;
+        background-color: #0C1218;
+        background-image: radial-gradient(circle, #34475A 1.5px, transparent 1.5px);
+        background-size: 24px 24px;
+        color: #DBE6EE;
+        font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+        display: flex;
+        flex-direction: column;
+        justify-content: space-between;
+        padding: 58px 68px;
+      }
+      .top {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+      }
+      .brand {
+        font-size: 30px;
+        font-weight: 700;
+        letter-spacing: -0.02em;
+      }
+      .sub {
+        font-size: 16px;
+        color: #8396A5;
+        margin-top: 4px;
+      }
+      .mono {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      }
+      .headline {
+        font-size: 56px;
+        font-weight: 700;
+        line-height: 1.08;
+        letter-spacing: -0.025em;
+        margin: 0;
+        max-width: 18ch;
+      }
+      .graph {
+        position: relative;
+        height: 160px;
+        display: flex;
+        align-items: center;
+        gap: 34px;
+      }
+      .node {
+        width: 224px;
+        background: #121B23;
+        border: 1.5px solid #25333F;
+        border-radius: 10px;
+        padding: 14px 16px;
+      }
+      .node.accent { border-color: #5AAEE8; }
+      .node.finding { border-color: #E0A53A; background: rgba(224, 165, 58, 0.08); }
+      .cat { font-size: 11px; letter-spacing: 0.08em; color: #8396A5; text-transform: uppercase; }
+      .title { font-size: 19px; font-weight: 600; margin-top: 6px; }
+      .meta { font-size: 13px; color: #8396A5; margin-top: 4px; }
+      .edge { width: 42px; height: 2px; background: #5AAEE8; flex-shrink: 0; }
+      .edge.warn { background: #E0A53A; }
+      .footer {
+        display: flex;
+        justify-content: space-between;
+        font-size: 15px;
+        color: #8396A5;
+        border-top: 1px solid #25333F;
+        padding-top: 18px;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="top">
+      <div>
+        <div class="brand">ReconFlow</div>
+        <div class="sub">Visual recon workflows for security testing</div>
+      </div>
+      <div class="mono" style="font-size:15px; color:#5AAEE8; border:1px solid #25333F; padding:8px 14px; border-radius:6px; background:#121B23;">
+        Open source · Runs on your own server
+      </div>
+    </div>
+
+    <h1 class="headline">Map the public footprint of a domain on one canvas.</h1>
+
+    <div class="graph">
+      <div class="node accent">
+        <div class="cat mono">INPUT</div>
+        <div class="title mono">Target</div>
+        <div class="meta mono">example.com</div>
+      </div>
+      <div class="edge"></div>
+      <div class="node">
+        <div class="cat mono">DISCOVERY</div>
+        <div class="title mono">subfinder</div>
+        <div class="meta mono">your-vps · 14 hosts</div>
+      </div>
+      <div class="edge"></div>
+      <div class="node">
+        <div class="cat mono">PROBE</div>
+        <div class="title mono">httpx</div>
+        <div class="meta mono">your-vps · 11 live</div>
+      </div>
+      <div class="edge warn"></div>
+      <div class="node finding">
+        <div class="cat mono" style="color:#E0A53A;">FINDING</div>
+        <div class="title mono">nuclei</div>
+        <div class="meta mono" style="color:#E0A53A;">1 exposure flagged</div>
+      </div>
+    </div>
+
+    <div class="footer mono">
+      <span>subfinder · amass · dnsrecon · gau · httpx · nuclei · JavaScript</span>
+      <span>Apache-2.0 · No trackers</span>
+    </div>
+  </body>
+</html>

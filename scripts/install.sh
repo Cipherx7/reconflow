@@ -1,0 +1,312 @@
+#!/bin/sh
+# ReconFlow Outbound Agent Installer (POSIX sh — idempotent, verifies SHA-256 checksums)
+# Usage:
+#   curl -fsSL https://<host>/install.sh | sh -s -- --server https://<host> --token <token> --trust-key <sha256:...> --mode recon-only
+set -eu
+
+SERVER_URL=""
+TOKEN=""
+TRUST_KEY=""
+MODE="recon-only"
+AGENT_VERSION="${RECONFLOW_AGENT_VERSION:-v0.1.0}"
+RELEASE_BASE="${RECONFLOW_AGENT_RELEASE_BASE:-https://github.com/reconflow/reconflow/releases/download}"
+USER_ONLY="false"
+DRY_RUN="false"
+DO_UNINSTALL="false"
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --server) SERVER_URL="${2:-}"; shift 2 ;;
+    --token) TOKEN="${2:-}"; shift 2 ;;
+    --trust-key) TRUST_KEY="${2:-}"; shift 2 ;;
+    --mode) MODE="${2:-recon-only}"; shift 2 ;;
+    --version) AGENT_VERSION="${2:-v0.1.0}"; shift 2 ;;
+    --release-base) RELEASE_BASE="${2:-}"; shift 2 ;;
+    --user-only) USER_ONLY="true"; shift 1 ;;
+    --dry-run) DRY_RUN="true"; shift 1 ;;
+    --uninstall) DO_UNINSTALL="true"; shift 1 ;;
+    -h|--help)
+      printf 'ReconFlow Agent Installer\n'
+      printf 'Flags:\n'
+      printf '  --server <url>       ReconFlow base URL (https://...)\n'
+      printf '  --token <token>      One-time enrollment token\n'
+      printf '  --trust-key <fp>     Expected workspace signing key fingerprint (sha256:...)\n'
+      printf '  --mode <mode>        recon-only (default) or allow-installs\n'
+      printf '  --version <ver>      Agent release version (default: %s)\n' "$AGENT_VERSION"
+      printf '  --user-only          Install in current user home directory without root\n'
+      printf '  --dry-run            Show planned actions without modifying the system\n'
+      printf '  --uninstall          Remove the agent service, config, and helper\n'
+      exit 0
+      ;;
+    *)
+      printf 'Unknown argument: %s\n' "$1" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [ "$DO_UNINSTALL" = "true" ]; then
+  if command -v reconflow-agent >/dev/null 2>&1; then
+    exec reconflow-agent uninstall
+  fi
+  printf 'Stopping service and cleaning up reconflow-agent files...\n'
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl disable --now reconflow-agent >/dev/null 2>&1 || true
+    rm -f /etc/systemd/system/reconflow-agent.service
+    systemctl daemon-reload >/dev/null 2>&1 || true
+  fi
+  rm -f /etc/sudoers.d/reconflow-agent /usr/local/lib/reconflow/install-helper /usr/local/bin/reconflow-agent
+  rm -rf /etc/reconflow-agent /var/lib/reconflow-agent
+  printf 'Uninstalled reconflow-agent.\n'
+  exit 0
+fi
+
+OS_NAME="$(uname -s 2>/dev/null || echo unknown)"
+if [ "$OS_NAME" != "Linux" ]; then
+  printf 'Error: ReconFlow Agent v1 supports Linux (and Windows WSL2). Detected: %s\n' "$OS_NAME" >&2
+  exit 1
+fi
+
+RAW_ARCH="$(uname -m 2>/dev/null || echo unknown)"
+case "$RAW_ARCH" in
+  x86_64|amd64) GOARCH="amd64" ;;
+  aarch64|arm64) GOARCH="arm64" ;;
+  *)
+    printf 'Error: Unsupported architecture %s (supported: amd64, arm64).\n' "$RAW_ARCH" >&2
+    exit 1
+    ;;
+esac
+
+if [ "$MODE" != "recon-only" ] && [ "$MODE" != "allow-installs" ]; then
+  printf 'Error: --mode must be recon-only or allow-installs (got: %s)\n' "$MODE" >&2
+  exit 2
+fi
+
+if [ -z "$SERVER_URL" ] || [ -z "$TOKEN" ]; then
+  printf 'Error: --server and --token are required.\n' >&2
+  exit 2
+fi
+
+# Determine privilege & install paths
+IS_ROOT="false"
+if [ "$(id -u)" = "0" ]; then
+  IS_ROOT="true"
+elif [ "$USER_ONLY" != "true" ] && command -v sudo >/dev/null 2>&1; then
+  printf 'Elevating via sudo for system-wide service installation (use --user-only to avoid sudo)...\n'
+  exec sudo -E sh "$0" --server "$SERVER_URL" --token "$TOKEN" --trust-key "$TRUST_KEY" --mode "$MODE" --version "$AGENT_VERSION" --release-base "$RELEASE_BASE"
+fi
+
+if [ "$IS_ROOT" = "true" ] && [ "$USER_ONLY" != "true" ]; then
+  BIN_DIR="/usr/local/bin"
+  CFG_DIR="/etc/reconflow-agent"
+  STATE_DIR="/var/lib/reconflow-agent"
+  RUN_USER="reconflow-agent"
+else
+  USER_ONLY="true"
+  BIN_DIR="${HOME}/.local/bin"
+  CFG_DIR="${HOME}/.config/reconflow-agent"
+  STATE_DIR="${HOME}/.local/share/reconflow-agent"
+  RUN_USER="$(id -un)"
+fi
+
+ASSET="reconflow-agent_linux_${GOARCH}"
+DOWNLOAD_DIR="${RELEASE_BASE%/}/agent-${AGENT_VERSION}"
+
+printf '\n=== ReconFlow Agent Installer Plan ===\n'
+printf '  Server URL:      %s\n' "$SERVER_URL"
+printf '  Permission mode: %s\n' "$MODE"
+printf '  Install scope:   %s (user=%s)\n' "$([ "$USER_ONLY" = "true" ] && echo "user-only" || echo "system service")" "$RUN_USER"
+printf '  Binary target:   %s/reconflow-agent\n' "$BIN_DIR"
+printf '  Config path:     %s/config.json (mode 0600)\n' "$CFG_DIR"
+printf '  State directory: %s\n' "$STATE_DIR"
+printf '  Release asset:   %s/%s\n' "$DOWNLOAD_DIR" "$ASSET"
+if [ -n "$TRUST_KEY" ]; then
+  printf '  Trust key FP:    %s\n' "$TRUST_KEY"
+fi
+printf '======================================\n\n'
+
+if [ "$DRY_RUN" = "true" ]; then
+  printf '[dry-run] No changes were made.\n'
+  exit 0
+fi
+
+fetch_url() {
+  src="$1"
+  dst="$2"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL --retry 2 --max-time 60 "$src" -o "$dst"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -q -T 60 -O "$dst" "$src"
+  else
+    printf 'Error: neither curl nor wget is installed.\n' >&2
+    exit 1
+  fi
+}
+
+sha256_file() {
+  target="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$target" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$target" | awk '{print $1}'
+  else
+    printf 'Error: sha256sum/shasum not found; refusing to install unverified binary.\n' >&2
+    exit 1
+  fi
+}
+
+TMPDIR="$(mktemp -d)"
+trap 'rm -rf "$TMPDIR"' EXIT
+
+printf 'Downloading %s and SHA256SUMS...\n' "$ASSET"
+fetch_url "${DOWNLOAD_DIR}/SHA256SUMS" "${TMPDIR}/SHA256SUMS"
+fetch_url "${DOWNLOAD_DIR}/${ASSET}" "${TMPDIR}/${ASSET}"
+
+EXPECTED_SHA="$(awk -v f="$ASSET" '{name=$2; sub(/^\*/,"",name); if(name==f){print $1; exit}}' "${TMPDIR}/SHA256SUMS")"
+if [ -z "$EXPECTED_SHA" ]; then
+  printf 'Error: %s not listed in SHA256SUMS. Aborting.\n' "$ASSET" >&2
+  exit 1
+fi
+
+ACTUAL_SHA="$(sha256_file "${TMPDIR}/${ASSET}")"
+if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+  printf 'SECURITY ABORT: SHA-256 mismatch!\n  Expected: %s\n  Actual:   %s\n' "$EXPECTED_SHA" "$ACTUAL_SHA" >&2
+  exit 1
+fi
+printf 'SHA-256 checksum verified: %s\n' "$ACTUAL_SHA"
+
+# Optional cosign signature verification if cosign is available
+if command -v cosign >/dev/null 2>&1; then
+  if fetch_url "${DOWNLOAD_DIR}/SHA256SUMS.sig" "${TMPDIR}/SHA256SUMS.sig" 2>/dev/null && \
+     fetch_url "${DOWNLOAD_DIR}/SHA256SUMS.pem" "${TMPDIR}/SHA256SUMS.pem" 2>/dev/null; then
+    cosign verify-blob \
+      --signature "${TMPDIR}/SHA256SUMS.sig" \
+      --certificate "${TMPDIR}/SHA256SUMS.pem" \
+      --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+      --certificate-identity-regexp "https://github.com/.+/reconflow/.+" \
+      "${TMPDIR}/SHA256SUMS"
+    printf 'Cosign signature verified.\n'
+  fi
+fi
+
+mkdir -p "$BIN_DIR" "$CFG_DIR" "$STATE_DIR"
+chmod 700 "$CFG_DIR" "$STATE_DIR"
+install -m 755 "${TMPDIR}/${ASSET}" "${BIN_DIR}/reconflow-agent"
+
+if [ "$USER_ONLY" != "true" ]; then
+  if ! id "$RUN_USER" >/dev/null 2>&1; then
+    if command -v useradd >/dev/null 2>&1; then
+      useradd --system --home-dir "$STATE_DIR" --shell /usr/sbin/nologin "$RUN_USER"
+    elif command -v adduser >/dev/null 2>&1; then
+      adduser -S -H -h "$STATE_DIR" -s /sbin/nologin "$RUN_USER"
+    fi
+  fi
+  chown -R "${RUN_USER}:${RUN_USER}" "$CFG_DIR" "$STATE_DIR"
+fi
+
+# Enroll agent with one-time token & pinned --trust-key fingerprint
+ENROLL_ARGS="enroll --server ${SERVER_URL} --token ${TOKEN} --mode ${MODE} --config ${CFG_DIR}/config.json --state-dir ${STATE_DIR}"
+if [ -n "$TRUST_KEY" ]; then
+  ENROLL_ARGS="${ENROLL_ARGS} --trust-key ${TRUST_KEY}"
+fi
+
+# shellcheck disable=SC2086
+"${BIN_DIR}/reconflow-agent" $ENROLL_ARGS
+chmod 600 "${CFG_DIR}/config.json" "${STATE_DIR}/agent.ed25519.key"
+if [ "$USER_ONLY" != "true" ]; then
+  chown -R "${RUN_USER}:${RUN_USER}" "$CFG_DIR" "$STATE_DIR"
+fi
+
+# Optional fixed-recipe root install helper when --mode allow-installs
+if [ "$USER_ONLY" != "true" ] && [ "$MODE" = "allow-installs" ]; then
+  mkdir -p /usr/local/lib/reconflow
+  cat > /usr/local/lib/reconflow/install-helper <<'EOF_HELPER'
+#!/bin/sh
+set -eu
+ACTION="${1:-}"
+case "$ACTION" in
+  install-base)
+    if command -v apt-get >/dev/null 2>&1; then
+      DEBIAN_FRONTEND=noninteractive apt-get update -qq
+      DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ca-certificates curl git tar gzip unzip libpcap-dev
+    elif command -v dnf >/dev/null 2>&1; then
+      dnf install -y -q ca-certificates curl git tar gzip unzip libpcap-devel
+    elif command -v pacman >/dev/null 2>&1; then
+      pacman -Sy --noconfirm --needed ca-certificates curl git tar gzip unzip libpcap
+    elif command -v apk >/dev/null 2>&1; then
+      apk add --no-cache ca-certificates curl git tar gzip unzip libpcap-dev
+    fi
+    ;;
+  install-go)
+    ARCH="$(uname -m)"
+    case "$ARCH" in
+      x86_64|amd64) GOARCH="amd64" ;;
+      aarch64|arm64) GOARCH="arm64" ;;
+      *) exit 1 ;;
+    esac
+    GO_JSON="$(curl -fsSL 'https://go.dev/dl/?mode=json')"
+    GO_VER="$(printf '%s' "$GO_JSON" | grep -oE '"version":[[:space:]]*"go[0-9]+\.[0-9]+(\.[0-9]+)?"' | head -n1 | cut -d'"' -f4)"
+    TARBALL="${GO_VER}.linux-${GOARCH}.tar.gz"
+    T="$(mktemp -d)"
+    trap 'rm -rf "$T"' EXIT
+    curl -fsSL "https://go.dev/dl/${TARBALL}" -o "${T}/${TARBALL}"
+    rm -rf /usr/local/go
+    tar -C /usr/local -xzf "${T}/${TARBALL}"
+    ln -sf /usr/local/go/bin/go /usr/local/bin/go
+    ;;
+  install-uv)
+    curl -fsSL https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh
+    ;;
+  *)
+    printf 'Unknown install-helper action: %s\n' "$ACTION" >&2
+    exit 2
+    ;;
+esac
+EOF_HELPER
+  chmod 755 /usr/local/lib/reconflow/install-helper
+  chown root:root /usr/local/lib/reconflow/install-helper
+  if [ -d /etc/sudoers.d ]; then
+    printf '# ReconFlow fixed-recipe installer (no arbitrary commands)\n%s ALL=(root) NOPASSWD: /usr/local/lib/reconflow/install-helper install-base, /usr/local/lib/reconflow/install-helper install-go, /usr/local/lib/reconflow/install-helper install-uv\n' "$RUN_USER" > /etc/sudoers.d/reconflow-agent
+    chmod 440 /etc/sudoers.d/reconflow-agent
+  fi
+fi
+
+# Start hardened systemd service when available
+if [ "$USER_ONLY" != "true" ] && [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+  cat > /etc/systemd/system/reconflow-agent.service <<EOF_UNIT
+[Unit]
+Description=ReconFlow Outbound Recon Agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=${RUN_USER}
+Group=${RUN_USER}
+ExecStart=${BIN_DIR}/reconflow-agent run --config ${CFG_DIR}/config.json
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+ReadWritePaths=${STATE_DIR}
+MemoryMax=1G
+CPUQuota=150%
+TasksMax=256
+
+[Install]
+WantedBy=multi-user.target
+EOF_UNIT
+  systemctl daemon-reload
+  systemctl enable --now reconflow-agent
+  printf '\nreconflow-agent systemd service is active and connecting to ReconFlow!\n'
+else
+  printf '\nInstalled %s/reconflow-agent.\n' "$BIN_DIR"
+  printf 'Start it in the foreground (or with your init manager):\n'
+  printf '  %s/reconflow-agent run --config %s/config.json\n' "$BIN_DIR" "$CFG_DIR"
+fi

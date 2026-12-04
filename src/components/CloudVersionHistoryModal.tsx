@@ -93,7 +93,7 @@ export function CloudVersionHistoryModal() {
           <div className="flex items-center gap-2 text-[var(--rf-mut)] min-w-0">
             <ShieldCheck className="w-3.5 h-3.5 text-[var(--rf-ok)] shrink-0" aria-hidden="true" />
             <span className="truncate">
-              Stored automatically in your cloud workspace — no sign-in required.
+              Stored automatically in your workspace — no sign-in required.
             </span>
           </div>
           <span className="font-mono text-[11px] text-[var(--rf-mut)] shrink-0">
@@ -117,7 +117,7 @@ export function CloudVersionHistoryModal() {
               <History className="w-5 h-5 text-[var(--rf-mut)] mx-auto" aria-hidden="true" />
               <p className="text-[13px] font-medium text-[var(--rf-fg)]">No revisions recorded yet</p>
               <p className="text-[12px] text-[var(--rf-mut)]">
-                Edits autosave to the cloud automatically. The last 20 revisions appear here for instant restore.
+                Snapshots appear here when a workflow runs or when you save a manual checkpoint.
               </p>
             </div>
           ) : (

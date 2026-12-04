@@ -362,10 +362,74 @@ export interface PreflightReport {
   missingSystemPackages: string[];
 }
 
+export type ServerConnectionType = 'agent' | 'ssh';
+export type AgentPermissionMode = 'recon-only' | 'allow-installs';
+export type ServerSystemFamily =
+  | 'ubuntu'
+  | 'debian'
+  | 'kali'
+  | 'fedora'
+  | 'rhel'
+  | 'fedora_rhel'
+  | 'alpine'
+  | 'arch'
+  | 'opensuse'
+  | 'other_linux'
+  | 'wsl2'
+  | 'windows_wsl2'
+  | 'macos'
+  | 'unknown';
+
+export interface AgentPreflightReport {
+  checkedAt: string;
+  os: string;
+  distro: string;
+  distroVersion?: string;
+  arch: string;
+  supported?: boolean;
+  initSystem: string;
+  packageManager?: string;
+  downloader?: string;
+  diskFreeMb: number;
+  ramTotalMb?: number;
+  diskOk?: boolean;
+  outboundHttpsOk?: boolean;
+  outboundWssOk?: boolean;
+  relayReachable?: boolean;
+  githubReachable?: boolean;
+  hasProxy?: boolean;
+  isRoot?: boolean;
+  runningAsRoot?: boolean;
+  hasSudo: boolean;
+  inContainer?: boolean;
+  isWsl?: boolean;
+  blockers?: string[];
+  warnings: string[];
+}
+
+export interface ScheduleGrantSummary {
+  grantId: string;
+  workflowId: string;
+  workflowVersionHash: string;
+  serverId: string;
+  cron: string;
+  allowedTools?: string[];
+  maxRuns: number;
+  runsUsed: number;
+  issuedAt: string;
+  expiresAt: string;
+  revokedAt: string | null;
+  revoked?: boolean;
+  daysRemaining: number;
+  expired: boolean;
+}
+
 export interface ServerRecord {
   id: string;
   workspaceId: string;
   name: string;
+  connectionType?: ServerConnectionType;
+  systemFamily?: ServerSystemFamily;
   host: string;
   port: number;
   username: string;
@@ -389,6 +453,19 @@ export interface ServerRecord {
   hasProviderConfig: boolean;
   lastSeenAt: string | null;
   createdAt: string;
+  // Agent-mode identity & status fields (Track B)
+  agentPublicKey?: string | null;
+  agentKeyFingerprint?: string | null;
+  agentVersion?: string | null;
+  agentMode?: AgentPermissionMode;
+  agentHostname?: string | null;
+  agentRunAsUser?: string | null;
+  agentInitSystem?: string | null;
+  agentRevokedAt?: string | null;
+  agentOnline?: boolean;
+  enrollTokenExpiresAt?: string | null;
+  enrollTokenUsedAt?: string | null;
+  preflightReport?: AgentPreflightReport | null;
 }
 
 export interface ServerHealthSummary {
@@ -570,7 +647,7 @@ export interface RunRecord {
   versionNumber?: number | null;
   status: WorkflowRunStatus;
   trigger?: RunTrigger;
-  transportMode: 'mock' | 'ssh';
+  transportMode: 'mock' | 'ssh' | 'agent' | 'direct';
   startedAt: string;
   finishedAt: string | null;
   durationMs: number | null;

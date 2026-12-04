@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Bell, CalendarClock, CheckCircle2, Pin, Plus, ShieldAlert, ShieldCheck, Trash2 } from 'lucide-react';
+import { Bell, CalendarClock, CheckCircle2, KeyRound, Pin, Plus, RefreshCw, ShieldAlert, ShieldCheck, Trash2 } from 'lucide-react';
 import { ScopeEngine } from '../shared/scope';
 import {
   describeSchedule,
@@ -15,6 +15,10 @@ export function WorkflowSettingsPanel() {
   const servers = useReconStore((s) => s.servers);
   const workflowVersions = useReconStore((s) => s.workflowVersions);
   const loadWorkflowVersions = useReconStore((s) => s.loadWorkflowVersions);
+  const scheduleGrants = useReconStore((s) => s.scheduleGrants);
+  const loadScheduleGrants = useReconStore((s) => s.loadScheduleGrants);
+  const createScheduleGrant = useReconStore((s) => s.createScheduleGrant);
+  const revokeScheduleGrant = useReconStore((s) => s.revokeScheduleGrant);
   const user = useReconStore((s) => s.user);
   const saveWorkflowSettings = useReconStore((s) => s.saveWorkflowSettings);
   const setToast = useReconStore((s) => s.setToast);
@@ -29,6 +33,8 @@ export function WorkflowSettingsPanel() {
   const [runTimeoutMin, setRunTimeoutMin] = useState(240);
   const [schedule, setSchedule] = useState('manual');
   const [schedulePinnedVersionId, setSchedulePinnedVersionId] = useState<string>('');
+  const [grantServerId, setGrantServerId] = useState<string>('');
+  const [grantBusy, setGrantBusy] = useState(false);
   const [runRetentionMaxCount, setRunRetentionMaxCount] = useState(200);
   const [runRetentionMaxDays, setRunRetentionMaxDays] = useState(90);
   const [notifyOnNew, setNotifyOnNew] = useState(true);
@@ -44,7 +50,8 @@ export function WorkflowSettingsPanel() {
   useEffect(() => {
     if (!workflow) return;
     void loadWorkflowVersions(workflow.id);
-  }, [workflow?.id, loadWorkflowVersions]);
+    void loadScheduleGrants(workflow.id);
+  }, [workflow?.id, loadWorkflowVersions, loadScheduleGrants]);
 
   useEffect(() => {
     if (!workflow) return;
@@ -505,38 +512,206 @@ export function WorkflowSettingsPanel() {
           </div>
 
           {schedule !== 'manual' && (
-            <div className="pt-2 border-t border-[var(--rf-line)] grid grid-cols-1 md:grid-cols-2 gap-3 items-end">
-              <label className="block text-[12px] text-[var(--rf-mut)]">
-                Version to run on schedule
-                <select
-                  value={schedulePinnedVersionId}
-                  onChange={(e) => {
-                    markDirty();
-                    setSchedulePinnedVersionId(e.target.value);
-                  }}
-                  data-testid="schedule-pin-select"
-                  className="mt-1 block w-full rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-3 py-1.5 text-[12.5px] text-[var(--rf-fg)]"
-                >
-                  <option value="">Latest draft (snapshot on change)</option>
-                  {workflowVersions.map((v) => (
-                    <option key={v.id} value={v.id}>
-                      Pin to v{v.number}
-                      {v.label ? ` — ${v.label}` : ''}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <div className="text-[11.5px] text-[var(--rf-mut)] flex items-center gap-1.5 pb-1.5">
-                {schedulePinnedVersionId ? (
-                  <>
-                    <Pin className="w-3.5 h-3.5 text-[var(--rf-accent)] shrink-0" aria-hidden="true" />
-                    <span>Pinned: draft edits will not change scheduled runs until unpinned.</span>
-                  </>
-                ) : (
-                  <span>Each scheduled run snapshots the current draft (or reuses the latest version if unchanged).</span>
-                )}
+            <>
+              <div className="pt-2 border-t border-[var(--rf-line)] grid grid-cols-1 md:grid-cols-2 gap-3 items-end">
+                <label className="block text-[12px] text-[var(--rf-mut)]">
+                  Version to run on schedule
+                  <select
+                    value={schedulePinnedVersionId}
+                    onChange={(e) => {
+                      markDirty();
+                      setSchedulePinnedVersionId(e.target.value);
+                    }}
+                    data-testid="schedule-pin-select"
+                    className="mt-1 block w-full rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-3 py-1.5 text-[12.5px] text-[var(--rf-fg)]"
+                  >
+                    <option value="">Latest draft (snapshot on change)</option>
+                    {workflowVersions.map((v) => (
+                      <option key={v.id} value={v.id}>
+                        Pin to v{v.number}
+                        {v.label ? ` — ${v.label}` : ''}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <div className="text-[11.5px] text-[var(--rf-mut)] flex items-center gap-1.5 pb-1.5">
+                  {schedulePinnedVersionId ? (
+                    <>
+                      <Pin className="w-3.5 h-3.5 text-[var(--rf-accent)] shrink-0" aria-hidden="true" />
+                      <span>Pinned: draft edits will not change scheduled runs until unpinned.</span>
+                    </>
+                  ) : (
+                    <span>Each scheduled run snapshots the current draft (or reuses the latest version if unchanged).</span>
+                  )}
+                </div>
               </div>
-            </div>
+
+              {/* Signed Schedule Grants for unattended agent execution */}
+              <div
+                className="pt-3 border-t border-[var(--rf-line)] space-y-3"
+                data-testid="schedule-grants-section"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <KeyRound className="w-3.5 h-3.5 text-[var(--rf-accent)]" aria-hidden="true" />
+                    <span className="font-mono text-[11px] uppercase tracking-wider text-[var(--rf-fg)]">
+                      Signed Schedule Grants (Agent Unattended Runs)
+                    </span>
+                  </div>
+                  <span className="font-mono text-[11px] text-[var(--rf-mut)]">
+                    30-day ECDSA P-256 browser signature
+                  </span>
+                </div>
+                <p className="text-[12px] text-[var(--rf-mut)]">
+                  Because the relay never holds your browser signing key, scheduled runs on Agent servers require a
+                  time-limited Schedule Grant signed by your browser. Agents verify the workflow hash, allowed tools,
+                  and expiry locally before running.
+                </p>
+
+                {(() => {
+                  const agentServers = servers.filter((s) => s.connectionType === 'agent');
+                  const effectiveServerId = grantServerId || defaultServerId || agentServers[0]?.id || '';
+                  const wfGrants = scheduleGrants[workflow.id] ?? [];
+                  const expiringSoon = wfGrants.filter((g) => !g.revokedAt && !g.revoked && g.daysRemaining <= 7);
+
+                  const handleIssueGrant = async (targetServerId: string) => {
+                    if (!targetServerId) return;
+                    setGrantBusy(true);
+                    try {
+                      await createScheduleGrant(workflow.id, targetServerId, schedule, { daysValid: 30, maxRuns: 500 });
+                    } catch (err) {
+                      setToast({
+                        kind: 'err',
+                        message: err instanceof Error ? err.message : 'Failed to sign Schedule Grant',
+                      });
+                    } finally {
+                      setGrantBusy(false);
+                    }
+                  };
+
+                  return (
+                    <div className="space-y-3">
+                      {expiringSoon.length > 0 && (
+                        <div
+                          className="rounded-md border border-[var(--rf-warn)]/60 bg-[var(--rf-warn)]/10 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[12px]"
+                          data-testid="schedule-grant-expiry-banner"
+                        >
+                          <span className="text-[var(--rf-fg)]">
+                            {expiringSoon[0].expired
+                              ? 'A Schedule Grant has expired — scheduled agent runs are paused until renewed.'
+                              : `Schedule Grant expires in ${expiringSoon[0].daysRemaining} day(s) — renew to keep scheduled runs active.`}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={grantBusy}
+                            onClick={() => void handleIssueGrant(expiringSoon[0].serverId)}
+                            className="inline-flex items-center gap-1.5 rounded border border-[var(--rf-warn)]/70 bg-[var(--rf-panel)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--rf-fg)] hover:border-[var(--rf-accent)]"
+                          >
+                            <RefreshCw className="w-3 h-3" aria-hidden="true" />
+                            Renew (30d)
+                          </button>
+                        </div>
+                      )}
+
+                      {agentServers.length === 0 ? (
+                        <div className="rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-3 py-2.5 text-[12px] text-[var(--rf-mut)]">
+                          No Agent servers enrolled yet. Add an Agent server from the Servers tab to sign a Schedule Grant.
+                        </div>
+                      ) : (
+                        <div className="flex flex-wrap items-end gap-2.5">
+                          <label className="block flex-1 min-w-[200px] text-[12px] text-[var(--rf-mut)]">
+                            Target Agent server
+                            <select
+                              value={effectiveServerId}
+                              onChange={(e) => {
+                                e.stopPropagation();
+                                setGrantServerId(e.target.value);
+                              }}
+                              data-testid="schedule-grant-server-select"
+                              className="mt-1 block w-full rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-3 py-1.5 text-[12.5px] text-[var(--rf-fg)]"
+                            >
+                              {agentServers.map((s) => (
+                                <option key={s.id} value={s.id}>
+                                  {s.name} (agent@{s.host})
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                          <button
+                            type="button"
+                            disabled={grantBusy || !effectiveServerId || !scheduleValidation.valid}
+                            onClick={() => void handleIssueGrant(effectiveServerId)}
+                            data-testid="approve-schedule-grant-btn"
+                            className="inline-flex items-center gap-1.5 rounded-md border border-[var(--rf-accent)] bg-[var(--rf-accent)]/15 px-3 py-1.5 text-[12px] font-medium text-[var(--rf-fg)] hover:bg-[var(--rf-accent)]/25 disabled:opacity-50"
+                          >
+                            <KeyRound className="w-3.5 h-3.5" aria-hidden="true" />
+                            {grantBusy ? 'Signing…' : 'Sign 30-day Schedule Grant'}
+                          </button>
+                        </div>
+                      )}
+
+                      {wfGrants.length > 0 && (
+                        <div className="space-y-1.5">
+                          {wfGrants.map((g) => {
+                            const srv = servers.find((s) => s.id === g.serverId);
+                            const isRevoked = Boolean(g.revokedAt || g.revoked);
+                            const statusLabel = isRevoked
+                              ? 'REVOKED'
+                              : g.expired
+                                ? 'EXPIRED'
+                                : `${g.daysRemaining}d left`;
+                            const statusColor = isRevoked || g.expired
+                              ? 'text-[var(--rf-bad)] border-[var(--rf-bad)]/40'
+                              : g.daysRemaining <= 7
+                                ? 'text-[var(--rf-warn)] border-[var(--rf-warn)]/40'
+                                : 'text-[var(--rf-ok)] border-[var(--rf-ok)]/40';
+                            return (
+                              <div
+                                key={g.grantId}
+                                className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-3 py-2 text-[12px]"
+                              >
+                                <div className="min-w-0 space-y-0.5">
+                                  <div className="flex items-center gap-2">
+                                    <span className="font-medium text-[var(--rf-fg)]">
+                                      {srv ? srv.name : g.serverId}
+                                    </span>
+                                    <span className={`font-mono text-[10.5px] px-1.5 py-0.5 rounded border ${statusColor}`}>
+                                      {statusLabel}
+                                    </span>
+                                  </div>
+                                  <div className="font-mono text-[11px] text-[var(--rf-mut)] truncate">
+                                    cron: {g.cron} · tools: {(g.allowedTools ?? []).join(', ') || 'allowlisted'} · runs: {g.runsUsed}/{g.maxRuns} · expires {new Date(g.expiresAt).toLocaleDateString()}
+                                  </div>
+                                </div>
+                                {!isRevoked && (
+                                  <div className="flex items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      disabled={grantBusy}
+                                      onClick={() => void handleIssueGrant(g.serverId)}
+                                      className="rounded border border-[var(--rf-line)] bg-[var(--rf-panel)] px-2 py-1 text-[11px] text-[var(--rf-fg)] hover:border-[var(--rf-accent)]"
+                                    >
+                                      Renew
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => void revokeScheduleGrant(g.grantId, workflow.id)}
+                                      className="rounded border border-[var(--rf-bad)]/40 px-2 py-1 text-[11px] text-[var(--rf-bad)] hover:bg-[var(--rf-bad)]/10"
+                                    >
+                                      Revoke
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
+              </div>
+            </>
           )}
         </section>
 

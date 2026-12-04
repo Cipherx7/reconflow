@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>ReconFlow — Visual recon workflows for security testing</title>
+    <meta
+      name="description"
+      content="Wire subdomain discovery, HTTP probing, and non-intrusive checks onto a visual canvas. Tools run on your own server. Open source and self-hostable."
+    />
+    <meta name="color-scheme" content="dark light" />
+    <meta name="theme-color" content="#0C1218" />
+    <link rel="canonical" href="https://YOUR-LANDING-URL/" />
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230C1218'/%3E%3Ccircle cx='9' cy='16' r='3' fill='%235AAEE8'/%3E%3Ccircle cx='23' cy='10' r='2.5' fill='%23DBE6EE'/%3E%3Ccircle cx='23' cy='22' r='2.5' fill='%23E0A53A'/%3E%3Cpath d='M12 16 C16 16 17 10 20.5 10 M12 16 C16 16 17 22 20.5 22' stroke='%235AAEE8' stroke-width='1.5' fill='none'/%3E%3C/svg%3E"
+    />
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="ReconFlow" />
+    <meta property="og:url" content="https://YOUR-LANDING-URL/" />
+    <meta property="og:title" content="ReconFlow — Visual recon workflows for security testing" />
+    <meta
+      property="og:description"
+      content="Wire subdomain discovery, HTTP probing, and non-intrusive checks onto a visual canvas. Tools run on your own server. Open source and self-hostable."
+    />
+    <meta property="og:image" content="https://YOUR-LANDING-URL/og-image.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta
+      property="og:image:alt"
+      content="ReconFlow dark dot-grid canvas showing a Target node connected to subfinder, httpx, and nuclei with one highlighted finding."
+    />
+
+    <!-- Twitter / X -->
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="ReconFlow — Visual recon workflows for security testing" />
+    <meta
+      name="twitter:description"
+      content="Visual recon workflows for security testing. Tools run on your own server. Open source and self-hostable."
+    />
+    <meta name="twitter:image" content="https://YOUR-LANDING-URL/og-image.png" />
+
+    <!-- Structured Data -->
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "SoftwareApplication",
+        "name": "ReconFlow",
+        "applicationCategory": "SecurityApplication",
+        "operatingSystem": "Linux, Web",
+        "description": "Visual, node-based workflow builder for the reconnaissance phase of authorised security testing and bug bounty programmes. Tools run on your own server.",
+        "url": "https://YOUR-LANDING-URL/",
+        "license": "https://www.apache.org/licenses/LICENSE-2.0",
+        "isAccessibleForFree": true,
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "USD"
+        }
+      }
+    </script>
+
+    <!-- Pre-paint theme selection (no cookies, respects manual preference or prefers-color-scheme) -->
+    <script>
+      (function () {
+        try {
+          var saved = window.localStorage.getItem('rf-landing-theme');
+          var theme =
+            saved === 'light' || saved === 'dark'
+              ? saved
+              : window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches
+                ? 'light'
+                : 'dark';
+          document.documentElement.setAttribute('data-theme', theme);
+        } catch (_) {
+          document.documentElement.setAttribute('data-theme', 'dark');
+        }
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="root"><!--PRERENDER_OUTLET--></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

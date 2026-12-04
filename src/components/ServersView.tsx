@@ -16,6 +16,7 @@ import {
 import { CORE_TOOL_BINARIES } from '../shared/nodes';
 import type { ServerRecord } from '../shared/types';
 import { useReconStore } from '../store/useReconStore';
+import { AddServerWizard } from './AddServerWizard';
 import { ServerOnboardingWizard } from './ServerOnboardingWizard';
 
 function ServerCredsModal({
@@ -292,6 +293,8 @@ export function ServersView() {
   const servers = useReconStore((s) => s.servers);
   const serversHealth = useReconStore((s) => s.serversHealth);
   const workflows = useReconStore((s) => s.workflows);
+  const runtimeConfig = useReconStore((s) => s.runtimeConfig);
+  const workspaceSigningKey = useReconStore((s) => s.workspaceSigningKey);
   const onboardingSessions = useReconStore((s) => s.onboardingSessions);
   const connectionReports = useReconStore((s) => s.connectionReports);
   const onboardingWizardServerId = useReconStore((s) => s.onboardingWizardServerId);
@@ -302,14 +305,25 @@ export function ServersView() {
   const deleteServer = useReconStore((s) => s.deleteServer);
   const checkServerTools = useReconStore((s) => s.checkServerTools);
   const updateServerTool = useReconStore((s) => s.updateServerTool);
+  const runSignedAgentJob = useReconStore((s) => s.runSignedAgentJob);
+  const revokeAgentServer = useReconStore((s) => s.revokeAgentServer);
+  const rotateAgentKey = useReconStore((s) => s.rotateAgentKey);
   const openWorkflow = useReconStore((s) => s.openWorkflow);
   const setToast = useReconStore((s) => s.setToast);
 
+  const [addServerWizardOpen, setAddServerWizardOpen] = useState(false);
+  const [wizardInitialServer, setWizardInitialServer] = useState<ServerRecord | null>(null);
+  const [wizardInitialEnroll, setWizardInitialEnroll] = useState<import('../store/useReconStore').AgentEnrollResponse | null>(null);
   const [credsModalOpen, setCredsModalOpen] = useState(false);
   const [editingServer, setEditingServer] = useState<ServerRecord | null>(null);
   const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
   const [busyTool, setBusyTool] = useState<string | null>(null);
   const [checkingTools, setCheckingTools] = useState(false);
+  const [updatingAgent, setUpdatingAgent] = useState(false);
+  const [uninstallModalCmd, setUninstallModalCmd] = useState<string | null>(null);
+
+  const sshAllowed = Boolean(runtimeConfig?.allowBackendSsh && !runtimeConfig?.publicMode);
+  const latestAgentVer = runtimeConfig?.latestAgentVersion ?? '0.1.0';
 
   const selectedServer = useMemo(
     () => servers.find((s) => s.id === selectedServerId) ?? servers[0] ?? null,
@@ -342,17 +356,31 @@ export function ServersView() {
     [onboardingWizardServerId, servers],
   );
 
-  const statusDotClass = (status: string) => {
-    if (status === 'online') return 'bg-[var(--rf-ok)]';
-    if (status === 'offline') return 'bg-[var(--rf-bad)]';
+  const statusDotClass = (srv: ServerRecord) => {
+    if (srv.agentRevokedAt) return 'bg-[var(--rf-bad)]';
+    if (srv.status === 'online') return 'bg-[var(--rf-ok)]';
+    if (srv.status === 'offline') return 'bg-[var(--rf-bad)]';
     return 'bg-[var(--rf-warn)]';
   };
 
-  const statusLabel = (status: string) => {
-    if (status === 'online') return { text: 'online', cls: 'text-[var(--rf-ok)] border-[var(--rf-ok)]/50 bg-[var(--rf-ok)]/10' };
-    if (status === 'onboarding') return { text: 'onboarding', cls: 'text-[var(--rf-warn)] border-[var(--rf-warn)]/50 bg-[var(--rf-warn)]/10' };
-    if (status === 'offline') return { text: 'offline', cls: 'text-[var(--rf-bad)] border-[var(--rf-bad)]/50 bg-[var(--rf-bad)]/10' };
-    return { text: 'needs onboarding', cls: 'text-[var(--rf-warn)] border-[var(--rf-warn)]/50 bg-[var(--rf-warn)]/10' };
+  const statusLabel = (srv: ServerRecord) => {
+    if (srv.agentRevokedAt) return { text: 'revoked', cls: 'text-[var(--rf-bad)] border-[var(--rf-bad)]/50 bg-[var(--rf-bad)]/10' };
+    if (srv.status === 'online') return { text: 'online', cls: 'text-[var(--rf-ok)] border-[var(--rf-ok)]/50 bg-[var(--rf-ok)]/10' };
+    if (srv.status === 'onboarding') {
+      return {
+        text: srv.connectionType === 'agent' ? 'waiting for agent' : 'onboarding',
+        cls: 'text-[var(--rf-warn)] border-[var(--rf-warn)]/50 bg-[var(--rf-warn)]/10',
+      };
+    }
+    if (srv.status === 'offline') return { text: 'offline', cls: 'text-[var(--rf-bad)] border-[var(--rf-bad)]/50 bg-[var(--rf-bad)]/10' };
+    return { text: 'needs setup', cls: 'text-[var(--rf-warn)] border-[var(--rf-warn)]/50 bg-[var(--rf-warn)]/10' };
+  };
+
+  const formatServerSubtitle = (srv: ServerRecord) => {
+    if (srv.connectionType === 'agent') {
+      return `agent@${srv.agentHostname || (srv.host !== 'pending-enrollment' ? srv.host : 'pending')}`;
+    }
+    return `${srv.username}@${srv.host}`;
   };
 
   const handleListKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
@@ -372,6 +400,11 @@ export function ServersView() {
     }
   };
 
+  const isAgent = selectedServer?.connectionType === 'agent';
+  const agentUpdateAvailable = Boolean(
+    isAgent && selectedServer?.agentVersion && selectedServer.agentVersion !== latestAgentVer,
+  );
+
   const detailContent = selectedServer ? (
     <div className="space-y-5" data-testid="server-detail-panel">
       {/* Detail Header */}
@@ -380,60 +413,155 @@ export function ServersView() {
           <div className="flex items-center gap-2.5 flex-wrap">
             <h2 className="font-mono text-[16px] font-semibold text-[var(--rf-fg)]">{selectedServer.name}</h2>
             <span
-              className={`px-2 py-0.5 rounded-full border font-mono text-[11px] ${statusLabel(selectedServer.status).cls}`}
+              className={`px-2 py-0.5 rounded-full border font-mono text-[11px] ${statusLabel(selectedServer).cls}`}
             >
-              {statusLabel(selectedServer.status).text}
+              {statusLabel(selectedServer).text}
             </span>
+            <span className="px-2 py-0.5 rounded border border-[var(--rf-line)] bg-[var(--rf-bg)] font-mono text-[10.5px] text-[var(--rf-mut)]">
+              {isAgent ? `agent · ${selectedServer.agentMode ?? 'recon-only'}` : 'ssh (self-host)'}
+            </span>
+            {agentUpdateAvailable && (
+              <span className="px-2 py-0.5 rounded border border-[var(--rf-warn)]/50 bg-[var(--rf-warn)]/10 font-mono text-[10.5px] text-[var(--rf-warn)]">
+                Update available (v{latestAgentVer})
+              </span>
+            )}
           </div>
           <div className="mt-1 font-mono text-[12px] text-[var(--rf-mut)]">
-            {selectedServer.username}@{selectedServer.host}:{selectedServer.port}
-            {selectedServer.jumpHost ? ` via ${selectedServer.jumpHost}` : ''}
+            {isAgent
+              ? `${formatServerSubtitle(selectedServer)}${selectedServer.agentVersion ? ` · v${selectedServer.agentVersion}` : ''}`
+              : `${selectedServer.username}@${selectedServer.host}:${selectedServer.port}${selectedServer.jumpHost ? ` via ${selectedServer.jumpHost}` : ''}`}
           </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {isAgent ? (
+            <>
+              <button
+                type="button"
+                disabled={checkingTools}
+                onClick={async () => {
+                  setCheckingTools(true);
+                  try {
+                    const res = await runSignedAgentJob(selectedServer.id, { type: 'system_info', timeoutSec: 30 });
+                    if (res.ok) {
+                      setToast({ kind: 'ok', message: `Agent verified (${res.latencyMs ?? 0}ms) & tool cache refreshed.` });
+                    } else {
+                      setToast({ kind: 'err', message: res.error || 'Agent probe failed' });
+                    }
+                  } catch (err) {
+                    setToast({ kind: 'err', message: err instanceof Error ? err.message : 'Agent check failed' });
+                  } finally {
+                    setCheckingTools(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] text-[12.5px] font-medium hover:brightness-105 whitespace-nowrap disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${checkingTools ? 'animate-spin' : ''}`} aria-hidden="true" />
+                Re-run checks
+              </button>
+              <button
+                type="button"
+                disabled={updatingAgent}
+                onClick={async () => {
+                  setUpdatingAgent(true);
+                  try {
+                    const res = await runSignedAgentJob(selectedServer.id, {
+                      type: 'agent_update',
+                      targetVersion: `v${latestAgentVer}`,
+                      timeoutSec: 120,
+                    });
+                    if (res.ok) {
+                      setToast({ kind: 'ok', message: `Requested agent update to v${latestAgentVer}.` });
+                    } else {
+                      setToast({ kind: 'err', message: res.error || 'Agent update failed' });
+                    }
+                  } catch (err) {
+                    setToast({ kind: 'err', message: err instanceof Error ? err.message : 'Agent update failed' });
+                  } finally {
+                    setUpdatingAgent(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] text-[12.5px] text-[var(--rf-fg)] hover:border-[var(--rf-accent)] whitespace-nowrap disabled:opacity-50"
+              >
+                Update agent
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    const rotated = await rotateAgentKey(selectedServer.id);
+                    setWizardInitialServer(rotated.server);
+                    setWizardInitialEnroll(rotated);
+                    setAddServerWizardOpen(true);
+                  } catch (err) {
+                    setToast({ kind: 'err', message: err instanceof Error ? err.message : 'Key rotation failed' });
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] text-[12.5px] text-[var(--rf-fg)] hover:border-[var(--rf-accent)] whitespace-nowrap"
+              >
+                <KeyRound className="w-3.5 h-3.5" aria-hidden="true" />
+                Rotate key
+              </button>
+              {!selectedServer.agentRevokedAt && (
+                <button
+                  type="button"
+                  onClick={() => void revokeAgentServer(selectedServer.id)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-[var(--rf-warn)]/60 text-[12.5px] text-[var(--rf-warn)] hover:bg-[var(--rf-warn)]/10 whitespace-nowrap"
+                >
+                  Revoke
+                </button>
+              )}
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={() => openOnboardingWizard(selectedServer.id, { autoCheck: !activeConnectionReport?.ok })}
+                data-testid="open-setup-wizard-btn"
+                className="px-3 py-1.5 rounded-md bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] text-[12.5px] font-medium whitespace-nowrap hover:brightness-105"
+              >
+                {selectedServer.onboarded ? 'Setup wizard / re-check' : 'Check connection & setup'}
+              </button>
+              <button
+                type="button"
+                disabled={checkingTools}
+                onClick={async () => {
+                  setCheckingTools(true);
+                  try {
+                    await checkServerTools(selectedServer.id);
+                  } catch (err) {
+                    setToast({ kind: 'err', message: err instanceof Error ? err.message : 'Tool check failed' });
+                  } finally {
+                    setCheckingTools(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] text-[12.5px] text-[var(--rf-fg)] hover:border-[var(--rf-accent)] whitespace-nowrap disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${checkingTools ? 'animate-spin' : ''}`} aria-hidden="true" />
+                Check tools
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingServer(selectedServer);
+                  setCredsModalOpen(true);
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] text-[12.5px] text-[var(--rf-fg)] hover:border-[var(--rf-accent)] whitespace-nowrap"
+              >
+                <Edit3 className="w-3.5 h-3.5" aria-hidden="true" />
+                Edit creds
+              </button>
+            </>
+          )}
           <button
             type="button"
-            onClick={() => openOnboardingWizard(selectedServer.id, { autoCheck: !activeConnectionReport?.ok })}
-            data-testid="open-setup-wizard-btn"
-            className="px-3 py-1.5 rounded-md bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] text-[12.5px] font-medium whitespace-nowrap hover:brightness-105"
-          >
-            {selectedServer.onboarded ? 'Setup wizard / re-check' : 'Check connection & setup'}
-          </button>
-          <button
-            type="button"
-            disabled={checkingTools}
             onClick={async () => {
-              setCheckingTools(true);
-              try {
-                await checkServerTools(selectedServer.id);
-              } catch (err) {
-                setToast({ kind: 'err', message: err instanceof Error ? err.message : 'Tool check failed' });
-              } finally {
-                setCheckingTools(false);
-              }
-            }}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] text-[12.5px] text-[var(--rf-fg)] hover:border-[var(--rf-accent)] whitespace-nowrap disabled:opacity-50"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${checkingTools ? 'animate-spin' : ''}`} aria-hidden="true" />
-            Check tools
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setEditingServer(selectedServer);
-              setCredsModalOpen(true);
-            }}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] text-[12.5px] text-[var(--rf-fg)] hover:border-[var(--rf-accent)] whitespace-nowrap"
-          >
-            <Edit3 className="w-3.5 h-3.5" aria-hidden="true" />
-            Edit creds
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              void deleteServer(selectedServer.id);
+              const wasAgent = selectedServer.connectionType === 'agent';
+              await deleteServer(selectedServer.id);
               setMobileDetailOpen(false);
+              if (wasAgent) {
+                setUninstallModalCmd('sudo reconflow-agent uninstall || reconflow-agent uninstall');
+              }
             }}
             aria-label={`Remove ${selectedServer.name}`}
             className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-[var(--rf-line)] text-[12.5px] text-[var(--rf-mut)] hover:text-[var(--rf-bad)] hover:border-[var(--rf-bad)]/60"
@@ -470,45 +598,82 @@ export function ServersView() {
           <div className="text-[var(--rf-mut)]">max {selectedServer.maxConcurrency} concurrent</div>
         </div>
         <div className="rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] p-3">
-          <div className="text-[10px] uppercase text-[var(--rf-mut)]">Tags</div>
-          <div className="mt-1 text-[var(--rf-fg)] truncate">
-            {selectedServer.tags.length > 0 ? selectedServer.tags.join(', ') : 'none'}
+          <div className="text-[10px] uppercase text-[var(--rf-mut)]">
+            {isAgent ? 'Agent Mode / User' : 'Tags'}
           </div>
-          <div className="text-[var(--rf-mut)]">PM: {selectedServer.packageManager ?? '—'}</div>
+          <div className="mt-1 text-[var(--rf-fg)] truncate">
+            {isAgent
+              ? selectedServer.agentMode ?? 'recon-only'
+              : selectedServer.tags.length > 0
+                ? selectedServer.tags.join(', ')
+                : 'none'}
+          </div>
+          <div className="text-[var(--rf-mut)]">
+            {isAgent ? `user: ${selectedServer.agentRunAsUser ?? 'reconflow-agent'}` : `PM: ${selectedServer.packageManager ?? '—'}`}
+          </div>
         </div>
       </div>
 
       {/* Cryptographic Trust & Credential Summary */}
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-[12px]">
-        <div className="rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] p-3 space-y-1">
-          <div className="font-mono text-[10.5px] uppercase text-[var(--rf-mut)] flex items-center gap-1.5">
-            <KeyRound className="w-3.5 h-3.5" aria-hidden="true" />
-            Browser-encrypted credential
+      {isAgent ? (
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-[12px]">
+          <div className="rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] p-3 space-y-1">
+            <div className="font-mono text-[10.5px] uppercase text-[var(--rf-mut)] flex items-center gap-1.5">
+              <KeyRound className="w-3.5 h-3.5" aria-hidden="true" />
+              Agent Ed25519 Identity
+            </div>
+            <div className="font-mono text-[var(--rf-fg)] truncate">
+              {selectedServer.agentKeyFingerprint ?? 'Pending one-time enrollment'}
+            </div>
+            <div className="text-[var(--rf-mut)]">
+              Outbound WSS challenge-response · zero SSH keys stored.
+            </div>
           </div>
-          <div className="font-mono text-[var(--rf-fg)]">{selectedServer.credentialFingerprint}</div>
-          <div className="text-[var(--rf-mut)]">
-            PBKDF2 + AES-256-GCM ciphertext · {selectedServer.authType.replace('_', ' ')}
-            {selectedServer.hasProviderConfig ? ' · provider YAML stored' : ''}
+          <div className="rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] p-3 space-y-1">
+            <div className="font-mono text-[10.5px] uppercase text-[var(--rf-mut)] flex items-center gap-1.5">
+              <Shield className="w-3.5 h-3.5" aria-hidden="true" />
+              Workspace Signing Trust (ECDSA P-256)
+            </div>
+            <div className="font-mono text-[var(--rf-fg)] truncate">
+              {workspaceSigningKey?.fingerprint ?? 'Browser signing key active'}
+            </div>
+            <div className="text-[var(--rf-mut)]">
+              Every job is signed in your browser and verified by the agent before execution.
+            </div>
           </div>
         </div>
-        <div className="rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] p-3 space-y-1">
-          <div className="font-mono text-[10.5px] uppercase text-[var(--rf-mut)] flex items-center gap-1.5">
-            <Shield className="w-3.5 h-3.5" aria-hidden="true" />
-            SSH Host Key (TOFU)
+      ) : (
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-[12px]">
+          <div className="rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] p-3 space-y-1">
+            <div className="font-mono text-[10.5px] uppercase text-[var(--rf-mut)] flex items-center gap-1.5">
+              <KeyRound className="w-3.5 h-3.5" aria-hidden="true" />
+              Browser-encrypted credential
+            </div>
+            <div className="font-mono text-[var(--rf-fg)]">{selectedServer.credentialFingerprint}</div>
+            <div className="text-[var(--rf-mut)]">
+              PBKDF2 + AES-256-GCM ciphertext · {selectedServer.authType.replace('_', ' ')}
+              {selectedServer.hasProviderConfig ? ' · provider YAML stored' : ''}
+            </div>
           </div>
-          <div className="font-mono text-[var(--rf-fg)] truncate">
-            {selectedServer.hostKeyFingerprint ?? 'Pending first SSH verification'}
-          </div>
-          <div className="text-[var(--rf-mut)]">
-            {selectedServer.hostKeyTrusted
-              ? 'Pinned fingerprint active — unexpected host key changes are refused.'
-              : 'Will pin on first successful SSH handshake.'}
+          <div className="rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] p-3 space-y-1">
+            <div className="font-mono text-[10.5px] uppercase text-[var(--rf-mut)] flex items-center gap-1.5">
+              <Shield className="w-3.5 h-3.5" aria-hidden="true" />
+              SSH Host Key (TOFU)
+            </div>
+            <div className="font-mono text-[var(--rf-fg)] truncate">
+              {selectedServer.hostKeyFingerprint ?? 'Pending first SSH verification'}
+            </div>
+            <div className="text-[var(--rf-mut)]">
+              {selectedServer.hostKeyTrusted
+                ? 'Pinned fingerprint active — unexpected host key changes are refused.'
+                : 'Will pin on first successful SSH handshake.'}
+            </div>
           </div>
         </div>
-      </div>
+      )}
 
-      {/* Guided Setup Status Summary Card (opens full wizard instead of dumping raw logs) */}
-      {(activeOnboarding || activeConnectionReport) && (
+      {/* Guided Setup Status Summary Card (SSH mode) */}
+      {!isAgent && (activeOnboarding || activeConnectionReport) && (
         <div className="rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] p-4 flex flex-wrap items-center justify-between gap-3">
           <div className="min-w-0 space-y-1">
             <div className="font-mono text-[11px] uppercase tracking-wider text-[var(--rf-mut)]">
@@ -573,6 +738,7 @@ export function ServersView() {
           {CORE_TOOL_BINARIES.map((bin) => {
             const info = selectedServer.tools[bin];
             const installed = Boolean(info?.installed);
+            const canAgentInstall = !isAgent || selectedServer.agentMode === 'allow-installs';
             return (
               <div
                 key={bin}
@@ -593,18 +759,32 @@ export function ServersView() {
                 </div>
                 <button
                   type="button"
-                  disabled={busyTool === bin}
+                  disabled={busyTool === bin || !canAgentInstall}
+                  title={!canAgentInstall ? 'Agent is in recon-only mode' : undefined}
                   onClick={async () => {
                     setBusyTool(bin);
                     try {
-                      await updateServerTool(selectedServer.id, bin);
+                      if (isAgent) {
+                        const res = await runSignedAgentJob(selectedServer.id, {
+                          type: installed ? 'tool_update' : 'tool_install',
+                          tool: bin as import('../../packages/core/agentProtocol').AllowlistedTool,
+                          timeoutSec: 300,
+                        });
+                        if (res.ok) {
+                          setToast({ kind: 'ok', message: `Installed / updated ${bin} via signed agent job.` });
+                        } else {
+                          setToast({ kind: 'err', message: res.error || `Failed to install ${bin}` });
+                        }
+                      } else {
+                        await updateServerTool(selectedServer.id, bin);
+                      }
                     } catch (err) {
                       setToast({ kind: 'err', message: err instanceof Error ? err.message : `Failed to install ${bin}` });
                     } finally {
                       setBusyTool(null);
                     }
                   }}
-                  className="px-2 py-1 rounded border border-[var(--rf-line)] text-[11px] text-[var(--rf-mut)] hover:text-[var(--rf-fg)] hover:border-[var(--rf-accent)] shrink-0"
+                  className="px-2 py-1 rounded border border-[var(--rf-line)] text-[11px] text-[var(--rf-mut)] hover:text-[var(--rf-fg)] hover:border-[var(--rf-accent)] shrink-0 disabled:opacity-40"
                 >
                   {busyTool === bin ? '...' : installed ? 'Update' : 'Install'}
                 </button>
@@ -623,21 +803,37 @@ export function ServersView() {
         <div>
           <h1 className="text-[18px] font-semibold text-[var(--rf-fg)]">Servers</h1>
           <p className="mt-0.5 text-[12.5px] text-[var(--rf-mut)]">
-            Bring Your Own Server (BYOS). Every tool runs over SSH on servers you own.
+            Bring Your Own Server (BYOS). Connect servers you own via the outbound ReconFlow agent — zero inbound ports or stored SSH keys.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => {
-            setEditingServer(null);
-            setCredsModalOpen(true);
-          }}
-          data-testid="add-server-creds-btn"
-          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] text-[13px] font-medium hover:brightness-105 whitespace-nowrap"
-        >
-          <Plus className="w-3.5 h-3.5" aria-hidden="true" />
-          Add server creds
-        </button>
+        <div className="flex items-center gap-2 flex-wrap">
+          {sshAllowed && (
+            <button
+              type="button"
+              onClick={() => {
+                setEditingServer(null);
+                setCredsModalOpen(true);
+              }}
+              data-testid="connect-via-ssh-btn"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] text-[12.5px] text-[var(--rf-mut)] hover:text-[var(--rf-fg)] hover:border-[var(--rf-accent)] whitespace-nowrap"
+            >
+              Connect via SSH (self-host)
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              setWizardInitialServer(null);
+              setWizardInitialEnroll(null);
+              setAddServerWizardOpen(true);
+            }}
+            data-testid="add-server-btn"
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] text-[13px] font-medium hover:brightness-105 whitespace-nowrap"
+          >
+            <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+            Add server
+          </button>
+        </div>
       </div>
 
       {/* Empty State vs Master-Detail Split */}
@@ -645,27 +841,43 @@ export function ServersView() {
         <div className="flex-1 flex items-center justify-center p-6" data-testid="servers-empty-state">
           <div className="max-w-md text-center rounded-lg border border-[var(--rf-line)] bg-[var(--rf-panel)] p-8 space-y-3">
             <h2 className="text-[15px] font-semibold text-[var(--rf-fg)]">
-              No servers yet. Add server creds to run any node.
+              No servers yet. Add a server to run any node.
             </h2>
             <p className="text-[12.5px] text-[var(--rf-mut)]">
-              Credentials are encrypted in your browser before cloud sync. ReconFlow never runs scanning tools on its own host.
+              Install the lightweight outbound agent on your Linux host (or Windows WSL2). ReconFlow never runs scanning tools on its own host and never needs your SSH keys.
             </p>
-            <button
-              type="button"
-              onClick={() => {
-                setEditingServer(null);
-                setCredsModalOpen(true);
-              }}
-              className="mt-1 inline-flex items-center gap-1.5 px-4 py-2 rounded-md bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] text-[13px] font-medium hover:brightness-105"
-            >
-              <Plus className="w-3.5 h-3.5" aria-hidden="true" />
-              Add server creds
-            </button>
+            <div className="pt-1 flex items-center justify-center gap-2 flex-wrap">
+              <button
+                type="button"
+                onClick={() => {
+                  setWizardInitialServer(null);
+                  setWizardInitialEnroll(null);
+                  setAddServerWizardOpen(true);
+                }}
+                data-testid="empty-add-server-btn"
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-md bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] text-[13px] font-medium hover:brightness-105"
+              >
+                <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                Add server
+              </button>
+              {sshAllowed && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingServer(null);
+                    setCredsModalOpen(true);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md border border-[var(--rf-line)] text-[12.5px] text-[var(--rf-mut)] hover:text-[var(--rf-fg)]"
+                >
+                  Connect via SSH (self-host)
+                </button>
+              )}
+            </div>
           </div>
         </div>
       ) : (
         <div className="flex-1 min-h-0 flex overflow-hidden">
-          {/* Left Master List Column — Cards show ONLY name (+ tiny status dot) and monospace user@host */}
+          {/* Left Master List Column — Cards show ONLY name (+ tiny status dot) and monospace agent@hostname or user@host */}
           <aside
             tabIndex={0}
             onKeyDown={handleListKeyDown}
@@ -693,7 +905,7 @@ export function ServersView() {
                 >
                   <div className="flex items-center gap-2 min-w-0">
                     <span
-                      className={`w-1.5 h-1.5 rounded-full shrink-0 ${statusDotClass(srv.status)}`}
+                      className={`w-1.5 h-1.5 rounded-full shrink-0 ${statusDotClass(srv)}`}
                       aria-hidden="true"
                     />
                     <span className="text-[13.5px] font-medium text-[var(--rf-fg)] truncate">
@@ -701,7 +913,7 @@ export function ServersView() {
                     </span>
                   </div>
                   <div className="mt-1 font-mono text-[11.5px] text-[var(--rf-mut)] truncate">
-                    {srv.username}@{srv.host}
+                    {formatServerSubtitle(srv)}
                   </div>
                 </button>
               );
@@ -741,6 +953,18 @@ export function ServersView() {
         </div>
       )}
 
+      {addServerWizardOpen && (
+        <AddServerWizard
+          initialServer={wizardInitialServer}
+          initialEnroll={wizardInitialEnroll}
+          onClose={() => {
+            setAddServerWizardOpen(false);
+            setWizardInitialServer(null);
+            setWizardInitialEnroll(null);
+          }}
+        />
+      )}
+
       {wizardServer && (
         <ServerOnboardingWizard
           server={wizardServer}
@@ -760,6 +984,38 @@ export function ServersView() {
             setEditingServer(null);
           }}
         />
+      )}
+
+      {uninstallModalCmd && (
+        <div
+          className="fixed inset-0 z-[65] bg-black/65 flex items-center justify-center p-4"
+          onClick={() => setUninstallModalCmd(null)}
+          role="dialog"
+          aria-modal="true"
+          aria-label="Uninstall agent from server"
+        >
+          <div
+            className="w-full max-w-lg rounded-lg border border-[var(--rf-line)] bg-[var(--rf-panel)] p-5 space-y-3 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 className="text-[14px] font-semibold text-[var(--rf-fg)]">Server removed from ReconFlow</h3>
+            <p className="text-[12px] text-[var(--rf-mut)]">
+              The agent&apos;s tunnel was dropped and its key revoked. To also remove the agent service and config from the server itself, run:
+            </p>
+            <pre className="rounded border border-[var(--rf-line)] bg-[var(--rf-bg)] p-2.5 font-mono text-[11.5px] text-[var(--rf-fg)] select-all">
+              {uninstallModalCmd}
+            </pre>
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={() => setUninstallModalCmd(null)}
+                className="px-3.5 py-1.5 rounded-md bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] text-[12.5px] font-medium"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

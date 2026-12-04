@@ -506,12 +506,48 @@ export class ReconDatabase {
         ip TEXT NOT NULL,
         created_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS schedule_grants (
+        grant_id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        workflow_id TEXT NOT NULL,
+        server_id TEXT NOT NULL,
+        workflow_version_hash TEXT NOT NULL,
+        cron TEXT NOT NULL,
+        max_runs INTEGER NOT NULL DEFAULT 1000,
+        runs_used INTEGER NOT NULL DEFAULT 0,
+        issued_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        revoked_at TEXT,
+        grant_json TEXT NOT NULL
+      );
     `);
 
     // Additive columns on existing tables (preserving existing user rows)
     this.ensureColumn('workspaces', 'recovery_key_hash', 'TEXT');
     this.ensureColumn('workspaces', 'created_by_ip', 'TEXT');
+    this.ensureColumn('workspaces', 'signing_public_key_pem', 'TEXT');
+    this.ensureColumn('workspaces', 'signing_key_fingerprint', 'TEXT');
+    this.ensureColumn('workspaces', 'signing_private_key_encrypted', 'TEXT');
+    this.ensureColumn('workspaces', 'signing_key_updated_at', 'TEXT');
+
     this.ensureColumn('servers', 'client_encrypted_secrets', 'TEXT');
+    this.ensureColumn('servers', 'connection_type', "TEXT NOT NULL DEFAULT 'ssh'");
+    this.ensureColumn('servers', 'system_family', "TEXT NOT NULL DEFAULT 'unknown'");
+    this.ensureColumn('servers', 'agent_public_key', 'TEXT');
+    this.ensureColumn('servers', 'agent_key_fingerprint', 'TEXT');
+    this.ensureColumn('servers', 'agent_version', 'TEXT');
+    this.ensureColumn('servers', 'agent_mode', "TEXT NOT NULL DEFAULT 'recon-only'");
+    this.ensureColumn('servers', 'agent_hostname', 'TEXT');
+    this.ensureColumn('servers', 'agent_run_as_user', 'TEXT');
+    this.ensureColumn('servers', 'agent_init_system', 'TEXT');
+    this.ensureColumn('servers', 'agent_revoked_at', 'TEXT');
+    this.ensureColumn('servers', 'agent_online', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn('servers', 'enroll_token_hash', 'TEXT');
+    this.ensureColumn('servers', 'enroll_token_expires_at', 'TEXT');
+    this.ensureColumn('servers', 'enroll_token_used_at', 'TEXT');
+    this.ensureColumn('servers', 'preflight_report_json', 'TEXT');
+
     this.ensureColumn('workflows', 'target_label', "TEXT NOT NULL DEFAULT ''");
     this.ensureColumn('workflows', 'settings_json', 'TEXT');
     this.ensureColumn('workflows', 'created_at', 'TEXT');
@@ -537,6 +573,8 @@ export class ReconDatabase {
       CREATE INDEX IF NOT EXISTS idx_activities_ws ON activities (workspace_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_wf_versions_wf ON workflow_versions (workspace_id, workflow_id, number DESC, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_ws_creations_ip ON workspace_creations (ip, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_servers_enroll_hash ON servers (enroll_token_hash);
+      CREATE INDEX IF NOT EXISTS idx_schedule_grants_wf ON schedule_grants (workspace_id, workflow_id);
     `);
 
     // Automatically migrate legacy autosave version clutter if present (idempotent, backed up first)
@@ -760,12 +798,68 @@ export class ReconDatabase {
     this.db.prepare('DELETE FROM sessions WHERE token = ?').run(token);
   }
 
+  // ---- Workspace Signing Keys (Zero-Knowledge ECDSA P-256) ----
+  getWorkspaceSigningKey(workspaceId: string): {
+    publicKeyPem: string;
+    fingerprint: string;
+    encryptedPrivateKey: string;
+    updatedAt: string;
+  } | null {
+    const row = this.db
+      .prepare(
+        `SELECT signing_public_key_pem, signing_key_fingerprint, signing_private_key_encrypted, signing_key_updated_at
+         FROM workspaces WHERE id = ?`,
+      )
+      .get(workspaceId) as
+      | {
+          signing_public_key_pem: string | null;
+          signing_key_fingerprint: string | null;
+          signing_private_key_encrypted: string | null;
+          signing_key_updated_at: string | null;
+        }
+      | undefined;
+    if (!row || !row.signing_public_key_pem || !row.signing_key_fingerprint || !row.signing_private_key_encrypted) {
+      return null;
+    }
+    return {
+      publicKeyPem: row.signing_public_key_pem,
+      fingerprint: row.signing_key_fingerprint,
+      encryptedPrivateKey: row.signing_private_key_encrypted,
+      updatedAt: row.signing_key_updated_at ?? new Date().toISOString(),
+    };
+  }
+
+  setWorkspaceSigningKey(
+    workspaceId: string,
+    key: { publicKeyPem: string; fingerprint: string; encryptedPrivateKey: string; updatedAt?: string },
+  ): void {
+    const updatedAt = key.updatedAt ?? new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE workspaces
+         SET signing_public_key_pem = ?, signing_key_fingerprint = ?, signing_private_key_encrypted = ?, signing_key_updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(key.publicKeyPem, key.fingerprint, key.encryptedPrivateKey, updatedAt, workspaceId);
+  }
+
   // ---- Servers ----
   private mapServerRow(row: Record<string, unknown>): ServerRecord {
+    const connType = row.connection_type === 'agent' ? 'agent' : 'ssh';
+    let preflightReport: ServerRecord['preflightReport'] = null;
+    if (typeof row.preflight_report_json === 'string' && row.preflight_report_json) {
+      try {
+        preflightReport = JSON.parse(row.preflight_report_json) as ServerRecord['preflightReport'];
+      } catch {
+        preflightReport = null;
+      }
+    }
     return {
       id: String(row.id),
       workspaceId: String(row.workspace_id),
       name: String(row.name),
+      connectionType: connType,
+      systemFamily: (row.system_family ? String(row.system_family) : 'unknown') as ServerRecord['systemFamily'],
       host: String(row.host),
       port: Number(row.port),
       username: String(row.username),
@@ -788,6 +882,18 @@ export class ReconDatabase {
       hasProviderConfig: Boolean(row.has_provider_config),
       lastSeenAt: row.last_seen_at ? String(row.last_seen_at) : null,
       createdAt: String(row.created_at),
+      agentPublicKey: row.agent_public_key ? String(row.agent_public_key) : null,
+      agentKeyFingerprint: row.agent_key_fingerprint ? String(row.agent_key_fingerprint) : null,
+      agentVersion: row.agent_version ? String(row.agent_version) : null,
+      agentMode: row.agent_mode === 'allow-installs' ? 'allow-installs' : 'recon-only',
+      agentHostname: row.agent_hostname ? String(row.agent_hostname) : null,
+      agentRunAsUser: row.agent_run_as_user ? String(row.agent_run_as_user) : null,
+      agentInitSystem: row.agent_init_system ? String(row.agent_init_system) : null,
+      agentRevokedAt: row.agent_revoked_at ? String(row.agent_revoked_at) : null,
+      agentOnline: Boolean(row.agent_online),
+      enrollTokenExpiresAt: row.enroll_token_expires_at ? String(row.enroll_token_expires_at) : null,
+      enrollTokenUsedAt: row.enroll_token_used_at ? String(row.enroll_token_used_at) : null,
+      preflightReport,
     };
   }
 
@@ -803,6 +909,347 @@ export class ReconDatabase {
       .prepare('SELECT * FROM servers WHERE workspace_id = ? AND id = ?')
       .get(workspaceId, serverId) as Record<string, unknown> | undefined;
     return row ? this.mapServerRow(row) : null;
+  }
+
+  getServerByIdAnyWorkspace(serverId: string): ServerRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM servers WHERE id = ?')
+      .get(serverId) as Record<string, unknown> | undefined;
+    return row ? this.mapServerRow(row) : null;
+  }
+
+  createAgentServer(
+    workspaceId: string,
+    input: {
+      name: string;
+      systemFamily?: ServerRecord['systemFamily'];
+      agentMode?: 'recon-only' | 'allow-installs';
+      tags?: string[];
+      maxConcurrency?: number;
+      enrollTokenTtlMs?: number;
+    },
+  ): { server: ServerRecord; enrollToken: string; enrollTokenExpiresAt: string } {
+    const id = `srv-${crypto.randomUUID().slice(0, 8)}`;
+    const now = new Date();
+    const ttlMs = input.enrollTokenTtlMs ?? 15 * 60 * 1000;
+    const expiresAt = new Date(now.getTime() + ttlMs).toISOString();
+    const rawToken = `rfe_${crypto.randomBytes(32).toString('base64url')}`;
+    const tokenHash = crypto.createHash('sha256').update(rawToken, 'utf8').digest('hex');
+
+    this.db
+      .prepare(
+        `INSERT INTO servers (
+          id, workspace_id, name, connection_type, system_family, host, port, username, auth_type,
+          encrypted_secrets, client_encrypted_secrets, credential_fingerprint, host_key_fingerprint,
+          host_key_trusted, jump_host, tags_json, status, onboarded, max_concurrency, tools_json,
+          has_provider_config, created_at, agent_mode, agent_online, enroll_token_hash, enroll_token_expires_at
+        ) VALUES (?, ?, ?, 'agent', ?, ?, 443, 'agent', 'private_key', '', NULL, 'agent-pending', NULL, 1, NULL, ?, 'onboarding', 0, ?, '{}', 0, ?, ?, 0, ?, ?)`,
+      )
+      .run(
+        id,
+        workspaceId,
+        input.name.trim(),
+        input.systemFamily ?? 'unknown',
+        'pending-enrollment',
+        JSON.stringify(input.tags ?? []),
+        input.maxConcurrency ?? 3,
+        now.toISOString(),
+        input.agentMode ?? 'recon-only',
+        tokenHash,
+        expiresAt,
+      );
+
+    return {
+      server: this.getServer(workspaceId, id)!,
+      enrollToken: rawToken,
+      enrollTokenExpiresAt: expiresAt,
+    };
+  }
+
+  regenerateAgentEnrollToken(
+    workspaceId: string,
+    serverId: string,
+    opts?: { agentMode?: 'recon-only' | 'allow-installs'; ttlMs?: number },
+  ): { server: ServerRecord; enrollToken: string; enrollTokenExpiresAt: string } | null {
+    const current = this.getServer(workspaceId, serverId);
+    if (!current || current.connectionType !== 'agent') return null;
+    const ttlMs = opts?.ttlMs ?? 15 * 60 * 1000;
+    const expiresAt = new Date(Date.now() + ttlMs).toISOString();
+    const rawToken = `rfe_${crypto.randomBytes(32).toString('base64url')}`;
+    const tokenHash = crypto.createHash('sha256').update(rawToken, 'utf8').digest('hex');
+
+    this.db
+      .prepare(
+        `UPDATE servers SET
+          enroll_token_hash = ?,
+          enroll_token_expires_at = ?,
+          enroll_token_used_at = NULL,
+          agent_mode = COALESCE(?, agent_mode),
+          agent_revoked_at = NULL
+         WHERE workspace_id = ? AND id = ?`,
+      )
+      .run(tokenHash, expiresAt, opts?.agentMode ?? null, workspaceId, serverId);
+
+    return {
+      server: this.getServer(workspaceId, serverId)!,
+      enrollToken: rawToken,
+      enrollTokenExpiresAt: expiresAt,
+    };
+  }
+
+  findServerByEnrollToken(rawToken: string): {
+    server: ServerRecord;
+    expired: boolean;
+    alreadyUsed: boolean;
+  } | null {
+    const tokenHash = crypto.createHash('sha256').update(rawToken.trim(), 'utf8').digest('hex');
+    const row = this.db
+      .prepare('SELECT * FROM servers WHERE enroll_token_hash = ?')
+      .get(tokenHash) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    const server = this.mapServerRow(row);
+    const expiresAtMs = server.enrollTokenExpiresAt ? Date.parse(server.enrollTokenExpiresAt) : 0;
+    const expired = !expiresAtMs || Date.now() > expiresAtMs;
+    const alreadyUsed = Boolean(server.enrollTokenUsedAt);
+    return { server, expired, alreadyUsed };
+  }
+
+  completeAgentEnrollment(
+    serverId: string,
+    input: {
+      agentPublicKey: string;
+      agentKeyFingerprint: string;
+      osInfo: string;
+      arch: string;
+      hostname: string;
+      initSystem: string;
+      agentVersion: string;
+      runAsUser: string;
+      mode: 'recon-only' | 'allow-installs';
+      packageManager?: string | null;
+    },
+  ): ServerRecord | null {
+    const now = new Date().toISOString();
+    const res = this.db
+      .prepare(
+        `UPDATE servers SET
+          host = ?,
+          username = 'agent',
+          credential_fingerprint = ?,
+          agent_public_key = ?,
+          agent_key_fingerprint = ?,
+          agent_version = ?,
+          agent_mode = ?,
+          agent_hostname = ?,
+          agent_run_as_user = ?,
+          agent_init_system = ?,
+          agent_revoked_at = NULL,
+          os_info = ?,
+          arch = ?,
+          package_manager = COALESCE(?, package_manager),
+          status = 'online',
+          agent_online = 1,
+          last_seen_at = ?,
+          enroll_token_used_at = ?,
+          enroll_token_hash = NULL
+         WHERE id = ? AND enroll_token_used_at IS NULL`,
+      )
+      .run(
+        input.hostname,
+        input.agentKeyFingerprint,
+        input.agentPublicKey,
+        input.agentKeyFingerprint,
+        input.agentVersion,
+        input.mode,
+        input.hostname,
+        input.runAsUser,
+        input.initSystem,
+        input.osInfo,
+        input.arch,
+        input.packageManager ?? null,
+        now,
+        now,
+        serverId,
+      );
+    if (res.changes === 0) return null;
+    return this.getServerByIdAnyWorkspace(serverId);
+  }
+
+  saveAgentPreflightReport(serverId: string, report: ServerRecord['preflightReport']): ServerRecord | null {
+    this.db
+      .prepare('UPDATE servers SET preflight_report_json = ? WHERE id = ?')
+      .run(report ? JSON.stringify(report) : null, serverId);
+    return this.getServerByIdAnyWorkspace(serverId);
+  }
+
+  setAgentConnectionState(
+    serverId: string,
+    online: boolean,
+    patch?: { latencyMs?: number | null; agentVersion?: string | null },
+  ): ServerRecord | null {
+    const now = new Date().toISOString();
+    const current = this.getServerByIdAnyWorkspace(serverId);
+    if (!current) return null;
+    const nextStatus: ServerStatus = current.agentRevokedAt
+      ? 'needs_attention'
+      : online
+        ? 'online'
+        : 'offline';
+    this.db
+      .prepare(
+        `UPDATE servers SET
+          agent_online = ?,
+          status = ?,
+          last_seen_at = CASE WHEN ? = 1 THEN ? ELSE last_seen_at END,
+          latency_ms = COALESCE(?, latency_ms),
+          agent_version = COALESCE(?, agent_version)
+         WHERE id = ?`,
+      )
+      .run(
+        online ? 1 : 0,
+        nextStatus,
+        online ? 1 : 0,
+        now,
+        patch?.latencyMs ?? null,
+        patch?.agentVersion ?? null,
+        serverId,
+      );
+    return this.getServerByIdAnyWorkspace(serverId);
+  }
+
+  revokeAgentServer(workspaceId: string, serverId: string): ServerRecord | null {
+    const now = new Date().toISOString();
+    const res = this.db
+      .prepare(
+        `UPDATE servers SET
+          agent_revoked_at = ?,
+          agent_online = 0,
+          status = 'needs_attention',
+          enroll_token_hash = NULL
+         WHERE workspace_id = ? AND id = ? AND connection_type = 'agent'`,
+      )
+      .run(now, workspaceId, serverId);
+    if (res.changes === 0) return null;
+    return this.getServer(workspaceId, serverId);
+  }
+
+  rotateAgentKey(workspaceId: string, serverId: string): { server: ServerRecord; enrollToken: string; enrollTokenExpiresAt: string } | null {
+    const current = this.getServer(workspaceId, serverId);
+    if (!current || current.connectionType !== 'agent') return null;
+    this.db
+      .prepare(
+        `UPDATE servers SET
+          agent_public_key = NULL,
+          agent_key_fingerprint = NULL,
+          agent_online = 0,
+          agent_revoked_at = NULL,
+          status = 'onboarding'
+         WHERE workspace_id = ? AND id = ?`,
+      )
+      .run(workspaceId, serverId);
+    return this.regenerateAgentEnrollToken(workspaceId, serverId);
+  }
+
+  // ---- Schedule Grants (Signed unattended execution authorization) ----
+  saveScheduleGrant(
+    workspaceId: string,
+    grant: {
+      payload: {
+        grantId: string;
+        workflowId: string;
+        serverId: string;
+        workflowVersionHash: string;
+        cron: string;
+        maxRuns: number;
+        issuedAt: string;
+        expiresAt: string;
+      };
+      signature: string;
+      alg: 'ES256';
+    },
+  ): void {
+    this.db
+      .prepare(
+        `INSERT INTO schedule_grants (
+          grant_id, workspace_id, workflow_id, server_id, workflow_version_hash,
+          cron, max_runs, runs_used, issued_at, expires_at, revoked_at, grant_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, NULL, ?)
+        ON CONFLICT(grant_id) DO UPDATE SET
+          workflow_version_hash = excluded.workflow_version_hash,
+          cron = excluded.cron,
+          max_runs = excluded.max_runs,
+          expires_at = excluded.expires_at,
+          revoked_at = NULL,
+          grant_json = excluded.grant_json`,
+      )
+      .run(
+        grant.payload.grantId,
+        workspaceId,
+        grant.payload.workflowId,
+        grant.payload.serverId,
+        grant.payload.workflowVersionHash,
+        grant.payload.cron,
+        grant.payload.maxRuns,
+        grant.payload.issuedAt,
+        grant.payload.expiresAt,
+        JSON.stringify(grant),
+      );
+  }
+
+  listScheduleGrants(workspaceId: string, workflowId?: string): Array<{
+    grantId: string;
+    workflowId: string;
+    workflowVersionHash: string;
+    serverId: string;
+    cron: string;
+    maxRuns: number;
+    runsUsed: number;
+    issuedAt: string;
+    expiresAt: string;
+    revokedAt: string | null;
+    daysRemaining: number;
+    expired: boolean;
+    signedGrant: unknown;
+  }> {
+    const rows = (workflowId
+      ? this.db
+          .prepare('SELECT * FROM schedule_grants WHERE workspace_id = ? AND workflow_id = ? ORDER BY issued_at DESC')
+          .all(workspaceId, workflowId)
+      : this.db
+          .prepare('SELECT * FROM schedule_grants WHERE workspace_id = ? ORDER BY issued_at DESC')
+          .all(workspaceId)) as Array<Record<string, unknown>>;
+    const now = Date.now();
+    return rows.map((r) => {
+      const expiresAt = String(r.expires_at);
+      const diffMs = Date.parse(expiresAt) - now;
+      const daysRemaining = Math.max(0, Math.ceil(diffMs / (24 * 60 * 60 * 1000)));
+      return {
+        grantId: String(r.grant_id),
+        workflowId: String(r.workflow_id),
+        workflowVersionHash: String(r.workflow_version_hash),
+        serverId: String(r.server_id),
+        cron: String(r.cron),
+        maxRuns: Number(r.max_runs),
+        runsUsed: Number(r.runs_used),
+        issuedAt: String(r.issued_at),
+        expiresAt,
+        revokedAt: r.revoked_at ? String(r.revoked_at) : null,
+        daysRemaining,
+        expired: diffMs <= 0 || Boolean(r.revoked_at) || Number(r.runs_used) >= Number(r.max_runs),
+        signedGrant: JSON.parse(String(r.grant_json)),
+      };
+    });
+  }
+
+  revokeScheduleGrant(workspaceId: string, grantId: string): boolean {
+    const res = this.db
+      .prepare('UPDATE schedule_grants SET revoked_at = ? WHERE workspace_id = ? AND grant_id = ?')
+      .run(new Date().toISOString(), workspaceId, grantId);
+    return res.changes > 0;
+  }
+
+  incrementScheduleGrantRuns(grantId: string): void {
+    this.db.prepare('UPDATE schedule_grants SET runs_used = runs_used + 1 WHERE grant_id = ?').run(grantId);
   }
 
   getServerDecryptedSecrets(workspaceId: string, serverId: string): StoredServerSecrets | null {
@@ -834,9 +1281,10 @@ export class ReconDatabase {
       tags: string[];
       maxConcurrency: number;
       providerConfigYaml?: string;
+      idOverride?: string;
     },
   ): ServerRecord {
-    const id = `srv-${crypto.randomUUID().slice(0, 8)}`;
+    const id = input.idOverride ?? `srv-${crypto.randomUUID().slice(0, 8)}`;
     const now = new Date().toISOString();
 
     let serverEncrypted = '';

@@ -43,6 +43,7 @@ import {
   type DetachedLaunchInfo,
   type ExecutionTransport,
 } from './transport';
+import type { Realtime } from '../../packages/core/providers';
 
 export interface RunStreamEvent {
   type: 'snapshot' | 'log' | 'node_update' | 'run_status';
@@ -80,6 +81,15 @@ const workspaceBus = new EventEmitter();
 workspaceBus.setMaxListeners(100);
 const activeRuns = new Map<string, ActiveRunControl>();
 const liveRunCache = new Map<string, RunRecord>();
+let externalRealtime: Realtime | null = null;
+
+/**
+ * Attaches a PostgreSQL LISTEN/NOTIFY Realtime hub so SSE subscribers on
+ * multiple server replicas receive live workspace and run progress updates.
+ */
+export function attachRealtimeHub(hub: Realtime | null): void {
+  externalRealtime = hub;
+}
 
 // ---- Global Cross-Workflow Per-Server Concurrency Queue ----
 class ServerConcurrencyPool {
@@ -350,20 +360,37 @@ export function subscribeWorkspace(
 ): () => void {
   const channel = `ws:${workspaceId}`;
   workspaceBus.on(channel, listener);
+  const unsubRemote = externalRealtime
+    ? externalRealtime.subscribe<WorkspaceStreamEvent>(channel, (evt) => {
+        if (evt.payload) listener(evt.payload);
+      })
+    : null;
   listener({
     type: 'workspace_snapshot',
     workspaceId,
     payload: buildWorkspaceSnapshot(workspaceId),
   });
-  return () => workspaceBus.off(channel, listener);
+  return () => {
+    workspaceBus.off(channel, listener);
+    unsubRemote?.();
+  };
+}
+
+function broadcastWorkspaceEvent(evt: WorkspaceStreamEvent): void {
+  const channel = `ws:${evt.workspaceId}`;
+  if (externalRealtime) {
+    externalRealtime.publish(channel, evt.type, evt);
+  } else {
+    workspaceBus.emit(channel, evt);
+  }
 }
 
 export function emitWorkspaceSnapshot(workspaceId: string): void {
-  workspaceBus.emit(`ws:${workspaceId}`, {
+  broadcastWorkspaceEvent({
     type: 'workspace_snapshot',
     workspaceId,
     payload: buildWorkspaceSnapshot(workspaceId),
-  } satisfies WorkspaceStreamEvent);
+  });
 }
 
 export function emitWorkspaceWorkflowUpdate(workspaceId: string, workflowId: string): void {
@@ -373,7 +400,7 @@ export function emitWorkspaceWorkflowUpdate(workspaceId: string, workflowId: str
     return;
   }
   const summary = buildWorkflowSummary(workspaceId, wf);
-  workspaceBus.emit(`ws:${workspaceId}`, {
+  broadcastWorkspaceEvent({
     type: 'workflow_update',
     workspaceId,
     payload: {
@@ -381,24 +408,24 @@ export function emitWorkspaceWorkflowUpdate(workspaceId: string, workflowId: str
       summary: buildWorkspaceSnapshot(workspaceId).summary,
       serversHealth: buildServersHealth(workspaceId),
     },
-  } satisfies WorkspaceStreamEvent);
+  });
 }
 
 export function emitWorkspaceServersHealth(workspaceId: string): void {
-  workspaceBus.emit(`ws:${workspaceId}`, {
+  broadcastWorkspaceEvent({
     type: 'servers_health',
     workspaceId,
     payload: buildServersHealth(workspaceId),
-  } satisfies WorkspaceStreamEvent);
+  });
 }
 
 export function recordWorkspaceActivity(entry: Omit<ActivityEntry, 'id' | 'createdAt'>): ActivityEntry {
   const saved = db.appendActivity(entry);
-  workspaceBus.emit(`ws:${entry.workspaceId}`, {
+  broadcastWorkspaceEvent({
     type: 'activity',
     workspaceId: entry.workspaceId,
     payload: saved,
-  } satisfies WorkspaceStreamEvent);
+  });
   return saved;
 }
 
@@ -406,15 +433,28 @@ export function recordWorkspaceActivity(entry: Omit<ActivityEntry, 'id' | 'creat
 export function subscribeRun(runId: string, listener: (evt: RunStreamEvent) => void): () => void {
   const channel = `run:${runId}`;
   runBus.on(channel, listener);
+  const unsubRemote = externalRealtime
+    ? externalRealtime.subscribe<RunStreamEvent>(channel, (evt) => {
+        if (evt.payload) listener(evt.payload);
+      })
+    : null;
   const current = liveRunCache.get(runId);
   if (current) {
     listener({ type: 'snapshot', runId, payload: current });
   }
-  return () => runBus.off(channel, listener);
+  return () => {
+    runBus.off(channel, listener);
+    unsubRemote?.();
+  };
 }
 
 function emitEvent(runId: string, type: RunStreamEvent['type'], payload: unknown): void {
-  runBus.emit(`run:${runId}`, { type, runId, payload } satisfies RunStreamEvent);
+  const evt: RunStreamEvent = { type, runId, payload };
+  if (externalRealtime) {
+    externalRealtime.publish(`run:${runId}`, type, evt);
+  } else {
+    runBus.emit(`run:${runId}`, evt);
+  }
 }
 
 export function pauseRun(runId: string): boolean {
@@ -1525,7 +1565,7 @@ export async function startWorkflowRun(options: StartRunOptions): Promise<RunRec
 async function dispatchWorkflowNotifications(
   graph: WorkflowGraph,
   run: RunRecord,
-  transportMode: 'mock' | 'ssh',
+  transportMode: 'mock' | 'ssh' | 'agent' | 'direct',
 ): Promise<void> {
   const channels = graph.settings?.notifyChannels ?? [];
   const added = run.diff?.added ?? [];
@@ -1535,7 +1575,7 @@ async function dispatchWorkflowNotifications(
     if (!ch.enabled || !ch.endpointUrl.trim()) continue;
     try {
       const safeUrl = validateSafeWebhookUrl(ch.endpointUrl.trim());
-      if (transportMode === 'ssh') {
+      if (transportMode !== 'mock') {
         await fetch(safeUrl.toString(), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },

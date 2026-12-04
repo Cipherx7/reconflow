@@ -1,0 +1,81 @@
+name: Release ReconFlow Agent (Signed Binaries)
+
+on:
+  push:
+    tags:
+      - "agent-v*"
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Agent version (e.g. 0.1.0)"
+        required: true
+        default: "0.1.0"
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  build-and-sign:
+    name: Build linux/amd64 + linux/arm64, SHA256SUMS, Cosign
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+          cache-dependency-path: apps/agent/go.sum
+
+      - uses: sigstore/cosign-installer@v3
+
+      - name: Determine release version
+        id: ver
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            V="${{ inputs.version }}"
+          else
+            V="${GITHUB_REF_NAME#agent-}"
+            V="${V#v}"
+          fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+
+      - name: Run Go agent tests
+        working-directory: apps/agent
+        run: |
+          go vet ./...
+          go test -race ./...
+
+      - name: Build static binaries
+        working-directory: apps/agent
+        run: |
+          mkdir -p dist
+          V="${{ steps.ver.outputs.version }}"
+          LDFLAGS="-s -w -X main.Version=${V}"
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$LDFLAGS" -o "dist/reconflow-agent-linux-amd64" ./cmd/reconflow-agent
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "$LDFLAGS" -o "dist/reconflow-agent-linux-arm64" ./cmd/reconflow-agent
+
+      - name: Generate SHA256SUMS and sign with keyless Cosign (OIDC)
+        working-directory: apps/agent/dist
+        run: |
+          sha256sum reconflow-agent-linux-amd64 reconflow-agent-linux-arm64 > SHA256SUMS
+          cosign sign-blob --yes --output-signature SHA256SUMS.sig --output-certificate SHA256SUMS.pem SHA256SUMS
+          for bin in reconflow-agent-linux-amd64 reconflow-agent-linux-arm64; do
+            cosign sign-blob --yes --output-signature "${bin}.sig" --output-certificate "${bin}.pem" "${bin}"
+          done
+
+      - name: Attach signed artifacts to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            apps/agent/dist/reconflow-agent-linux-amd64
+            apps/agent/dist/reconflow-agent-linux-amd64.sig
+            apps/agent/dist/reconflow-agent-linux-amd64.pem
+            apps/agent/dist/reconflow-agent-linux-arm64
+            apps/agent/dist/reconflow-agent-linux-arm64.sig
+            apps/agent/dist/reconflow-agent-linux-arm64.pem
+            apps/agent/dist/SHA256SUMS
+            apps/agent/dist/SHA256SUMS.sig
+            apps/agent/dist/SHA256SUMS.pem

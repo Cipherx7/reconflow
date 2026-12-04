@@ -130,31 +130,32 @@ test('self-hosted mode fails loudly on unwritable storage path instead of silent
   }
 });
 
-test('Docker configuration files enforce secret hygiene, lockfile-safe builds, persistent /data volume, and healthchecks', () => {
+test('Docker configuration files enforce PostgreSQL default service, secret hygiene, non-root runtime, and healthchecks', () => {
   const dockerignore = fs.readFileSync(path.join(ROOT_DIR, '.dockerignore'), 'utf8');
   for (const required of ['.master.key', '.env', 'data/', '*.sqlite', 'node_modules/', 'dist/']) {
     assert.ok(dockerignore.includes(required), `.dockerignore must exclude ${required}`);
   }
 
   const dockerfile = fs.readFileSync(path.join(ROOT_DIR, 'Dockerfile'), 'utf8');
-  assert.ok(dockerfile.includes('RECONFLOW_SELF_HOSTED=true'), 'Dockerfile must enable RECONFLOW_SELF_HOSTED=true');
   assert.ok(dockerfile.includes('RECONFLOW_DATA_DIR=/data'), 'Dockerfile must set RECONFLOW_DATA_DIR=/data');
   assert.ok(dockerfile.includes('VOLUME ["/data"]'), 'Dockerfile must declare VOLUME ["/data"]');
   assert.ok(dockerfile.includes('HEALTHCHECK'), 'Dockerfile must include a HEALTHCHECK');
+  assert.ok(dockerfile.includes('USER reconflow'), 'Dockerfile must run as non-root user');
+  assert.ok(dockerfile.includes('tini'), 'Dockerfile must use tini for SIGTERM handling');
   assert.ok(dockerfile.includes('./node_modules/.bin/tsx'), 'Dockerfile must invoke local tsx binary directly');
   assert.ok(!dockerfile.includes('["npx", "tsx"'), 'Dockerfile must not rely on npx at runtime as non-root user');
   assert.ok(
-    dockerfile.includes('if [ -f package-lock.json ]'),
-    'Dockerfile must handle lockfile-less builds without failing on npm ci',
+    dockerfile.includes('node scripts/check-no-google.mjs'),
+    'Dockerfile must run clean bundle verification at build time',
   );
 
   const compose = fs.readFileSync(path.join(ROOT_DIR, 'docker-compose.yml'), 'utf8');
-  assert.ok(compose.includes('RECONFLOW_SELF_HOSTED=true'), 'docker-compose.yml must enable self-hosted mode');
-  assert.ok(compose.includes('reconflow-data:/data'), 'docker-compose.yml must mount persistent /data volume');
+  assert.ok(compose.includes('postgres:16.8-alpine'), 'docker-compose.yml must include PostgreSQL service by default');
+  assert.ok(!compose.includes('profiles: ["postgres"]'), 'PostgreSQL must be a default service, not behind a profile');
+  assert.ok(compose.includes('pg_isready'), 'PostgreSQL service must define a pg_isready healthcheck');
+  assert.ok(compose.includes('condition: service_healthy'), 'App must wait for PostgreSQL to be healthy');
+  assert.ok(compose.includes('reconflow-pgdata:/var/lib/postgresql/data'), 'PostgreSQL must mount named volume');
+  assert.ok(compose.includes('DATABASE_URL='), 'App service must configure DATABASE_URL');
   assert.ok(compose.includes('init: true'), 'docker-compose.yml must enable init: true for clean signal forwarding');
   assert.ok(compose.includes('healthcheck:'), 'docker-compose.yml must define a healthcheck');
-  assert.ok(
-    compose.includes('RECONFLOW_MASTER_KEY=${RECONFLOW_MASTER_KEY:-}'),
-    'docker-compose.yml must allow zero-config auto-generated /data/.master.key when RECONFLOW_MASTER_KEY is unset',
-  );
 });

@@ -6,18 +6,26 @@
 .master.key
 *.pem
 *.key
+service-account*.json
+serviceAccountKey.json
 
 # Local database & runtime state (mounted at /data in container)
 data/
+backups/
+*.dump
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
 *.db
+*.db-*
 
 # Dependencies & build artifacts (rebuilt cleanly in builder stage)
 node_modules/
 dist/
 server.js
+apps/agent/bin/
+apps/landing/dist/
+apps/landing/node_modules/
 
 # Git, IDE, AI Studio & test artifacts
 .git/
