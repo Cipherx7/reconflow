@@ -3,7 +3,7 @@
 
 FROM golang:1.24.2-bookworm AS builder
 WORKDIR /src
-COPY go.mod ./
+COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
 ARG TARGETOS=linux
