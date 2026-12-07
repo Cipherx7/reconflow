@@ -233,11 +233,16 @@ test('interactive scripts/setup.sh generates .env (mode 0600), sets COMPOSE_PROF
       'ReconFlow Prod',           // Display name
     ].join('\n') + '\n';
 
-    execFileSync('sh', ['scripts/setup.sh', '--no-start', '--output', caddyEnvPath], {
-      cwd: ROOT_DIR,
-      input: caddyAnswers,
-      encoding: 'utf8',
-    });
+    const caddyRun = execFileSync(
+      'sh',
+      ['scripts/setup.sh', '--no-start', '--skip-dns', '--output', caddyEnvPath],
+      {
+        cwd: ROOT_DIR,
+        input: caddyAnswers,
+        encoding: 'utf8',
+        stdio: ['pipe', 'pipe', 'pipe'],
+      },
+    );
 
     const caddyStat = fs.statSync(caddyEnvPath);
     assert.equal(caddyStat.mode & 0o777, 0o600, '.env must be written with mode 0600');
@@ -251,6 +256,12 @@ test('interactive scripts/setup.sh generates .env (mode 0600), sets COMPOSE_PROF
     assert.match(caddyEnv.POSTGRES_PASSWORD, /^[0-9a-f]{48}$/);
     assert.match(caddyEnv.RECONFLOW_MASTER_KEY, /^[0-9a-f]{64}$/);
     assert.equal(caddyEnv.APP_NAME, 'ReconFlow Prod');
+    assert.ok(caddyRun.includes('Home Page / Workspace UI:  https://recon.example.org/'));
+    assert.ok(caddyRun.includes('Health Check (App + DB):   https://recon.example.org/healthz'));
+    assert.ok(caddyRun.includes('BYOS Agent WebSocket:      wss://recon.example.org/agent/connect'));
+    assert.ok(caddyRun.includes('Agent Installer Script:    https://recon.example.org/install.sh'));
+    assert.ok(caddyRun.includes('WHAT YOU NEED TO DO NEXT'));
+    assert.ok(caddyRun.includes('Automatic HTTPS (Caddy)'));
 
     // 2. Re-run on existing .env preserves POSTGRES_PASSWORD & RECONFLOW_MASTER_KEY and creates backup
     const rerunAnswers = [
@@ -268,11 +279,15 @@ test('interactive scripts/setup.sh generates .env (mode 0600), sets COMPOSE_PROF
       '',                         // Default display name
     ].join('\n') + '\n';
 
-    execFileSync('sh', ['scripts/setup.sh', '--no-start', '--output', caddyEnvPath], {
-      cwd: ROOT_DIR,
-      input: rerunAnswers,
-      encoding: 'utf8',
-    });
+    const nginxRun = execFileSync(
+      'sh',
+      ['scripts/setup.sh', '--no-start', '--skip-dns', '--output', caddyEnvPath],
+      {
+        cwd: ROOT_DIR,
+        input: rerunAnswers,
+        encoding: 'utf8',
+      },
+    );
 
     const backups = fs.readdirSync(tmpDir).filter((f) => f.startsWith('caddy.env.bak.'));
     assert.equal(backups.length, 1, 're-running setup must save a timestamped backup');
@@ -287,10 +302,40 @@ test('interactive scripts/setup.sh generates .env (mode 0600), sets COMPOSE_PROF
     assert.equal(nginxEnv.PUBLIC_MODE, 'true');
     assert.equal(nginxEnv.ADMIN_PASSWORD, 'CustomSuperStrongPass123!');
     assert.equal(nginxEnv.TZ, 'Asia/Kolkata');
+    assert.ok(nginxRun.includes('Nginx UI Admin Dashboard:  http://<your-server-ip>:8080/'));
+    assert.ok(nginxRun.includes('Configure your site in Nginx UI'));
 
     const generatedVhost = fs.readFileSync(path.join(tmpDir, 'nginx-reconflow.conf'), 'utf8');
     assert.ok(generatedVhost.includes('server_name ops.example.org;'), 'must render Nginx site config with chosen domain');
+    assert.ok(generatedVhost.includes('proxy_pass http://reconflow:3000;'), 'Nginx UI vhost must proxy to container reconflow:3000');
     assert.ok(!generatedVhost.includes('reconflow.yourdomain.com'), 'rendered Nginx config must replace placeholder domain');
+
+    // 3. Existing host reverse proxy mode rewrites generated Nginx upstream to http://127.0.0.1:<HOST_PORT>
+    const hostProxyDir = path.join(tmpDir, 'hostproxy');
+    fs.mkdirSync(hostProxyDir, { recursive: true });
+    const hostProxyEnvPath = path.join(hostProxyDir, 'host.env');
+    const hostProxyAnswers = [
+      '4',                  // Behind existing reverse proxy
+      'edge.example.org',   // Domain
+      '9091',               // Local loopback port
+      '1',                  // Private
+      'n',                  // No password gate
+      '1',                  // Bundled PG
+      'UTC',                // Timezone
+      '',                   // Default name
+    ].join('\n') + '\n';
+
+    execFileSync(
+      'sh',
+      ['scripts/setup.sh', '--no-start', '--skip-dns', '--output', hostProxyEnvPath],
+      { cwd: ROOT_DIR, input: hostProxyAnswers, encoding: 'utf8' },
+    );
+    const hostVhost = fs.readFileSync(path.join(hostProxyDir, 'nginx-reconflow.conf'), 'utf8');
+    assert.ok(hostVhost.includes('server_name edge.example.org;'));
+    assert.ok(hostVhost.includes('proxy_pass http://127.0.0.1:9091;'), 'host proxy vhost must proxy to 127.0.0.1:<HOST_PORT>');
+
+    const scriptSource = fs.readFileSync(path.join(ROOT_DIR, 'scripts/setup.sh'), 'utf8');
+    assert.ok(scriptSource.includes('|  _ \\ ___  ___ ___'), 'setup.sh must include the ReconFlow ASCII art banner');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
