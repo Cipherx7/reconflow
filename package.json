@@ -13,6 +13,7 @@
     "migrate:versions": "tsx src/server/migrateVersionsCli.ts",
     "migrate:versions:dry-run": "tsx src/server/migrateVersionsCli.ts --dry-run",
     "db:migrate": "tsx src/server/pg/migrateCli.ts",
+    "docker:init": "sh scripts/docker-env.sh",
     "docker:up": "docker compose up -d --build",
     "docker:down": "docker compose down",
     "docker:logs": "docker compose logs -f reconflow",

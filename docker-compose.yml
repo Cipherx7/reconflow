@@ -45,12 +45,14 @@ services:
       - PORT=3000
       - TZ=${TZ:-UTC}
       - APP_URL=${APP_URL:-http://127.0.0.1:8080}
+      - APP_NAME=${APP_NAME:-ReconFlow}
       - RECONFLOW_SELF_HOSTED=true
       - PUBLIC_MODE=${PUBLIC_MODE:-false}
       - AUTH_MODE=${AUTH_MODE:-none}
       - ADMIN_PASSWORD=${ADMIN_PASSWORD:-}
       - ADMIN_PASSWORD_HASH=${ADMIN_PASSWORD_HASH:-}
       - ALLOW_BACKEND_SSH=${ALLOW_BACKEND_SSH:-false}
+      - SSH_ALLOW_PRIVATE_RANGES=${SSH_ALLOW_PRIVATE_RANGES:-false}
       - ENABLE_DIRECT_TRANSPORT=${ENABLE_DIRECT_TRANSPORT:-false}
       - DATABASE_URL=${DATABASE_URL:-postgres://${POSTGRES_USER:-reconflow}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-reconflow}}
       - REQUIRE_POSTGRES=${REQUIRE_POSTGRES:-true}
@@ -62,7 +64,9 @@ services:
       - RECONFLOW_ALLOW_MOCK=false
       - RECONFLOW_MASTER_KEY=${RECONFLOW_MASTER_KEY:-}
       - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-}
-      - AGENT_RELEASE_BASE_URL=${AGENT_RELEASE_BASE_URL:-}
+      - RELAY_PUBLIC_URL=${RELAY_PUBLIC_URL:-}
+      - AGENT_RELEASE_REPO=${AGENT_RELEASE_REPO:-reconflow/reconflow}
+      - AGENT_RELEASE_BASE_URL=${AGENT_RELEASE_BASE_URL:-https://github.com/reconflow/reconflow/releases/download}
       - AGENT_LATEST_VERSION=${AGENT_LATEST_VERSION:-0.1.0}
     volumes:
       - reconflow-data:/data

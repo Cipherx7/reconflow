@@ -43,7 +43,7 @@ jobs:
         run: npm audit --audit-level=high || true
 
       - name: POSIX shell script syntax check
-        run: sh -n scripts/install.sh scripts/check.sh scripts/backup.sh scripts/restore.sh
+        run: sh -n scripts/install.sh scripts/check.sh scripts/backup.sh scripts/restore.sh scripts/docker-env.sh
 
       - name: TypeScript typecheck
         run: npm run lint

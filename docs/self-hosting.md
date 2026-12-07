@@ -5,8 +5,11 @@ ReconFlow runs as a single Node.js container (HTTP API + WebSocket agent relay +
 ## 1. Quick Start (Docker Compose + Bundled PostgreSQL)
 
 ```bash
-cp .env.example .env
-# Edit .env and set POSTGRES_PASSWORD (for example: openssl rand -hex 24)
+# Automatically generates .env (mode 0600) with all defaults + strong random secrets
+sh scripts/docker-env.sh
+# Optional: enable password gate and/or HTTPS domain:
+# sh scripts/docker-env.sh --domain recon.example.com --password
+
 docker compose up -d
 # Open http://127.0.0.1:8080
 ```
