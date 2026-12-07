@@ -63,6 +63,20 @@ DATABASE_URL="postgres://user:password@db.example.com:5432/reconflow?sslmode=req
 
 Caddy automatically obtains TLS certificates via Let's Encrypt and forwards WebSocket (`/agent/connect`) and SSE streams (`flush_interval -1`) to ReconFlow.
 
+### Alternative: Nginx UI (`uozi/nginx-ui:latest`) Reverse Proxy
+
+If you prefer managing Nginx and TLS (including DNS-01 certificates) through a web dashboard instead of Caddy:
+
+```bash
+# Uses named volumes for /etc/nginx (empty on first start), /etc/nginx-ui (plugins), and /var/www
+docker compose --profile nginx-ui up -d
+```
+
+- Published ports default to `80:80` and `443:443` (override with `NGINX_UI_HTTP_PORT` and `NGINX_UI_HTTPS_PORT` in `.env`, e.g., `8081` and `8443`).
+- Open Nginx UI at `http://<your-server-ip>:<NGINX_UI_HTTP_PORT>` to complete first-run setup.
+- Create a site using the WebSocket + SSE template in `deploy/docker/nginx-reconflow.conf.example`, proxying to `http://reconflow:3000`.
+- Do not enable both `--profile proxy` (Caddy) and `--profile nginx-ui` at the same time on ports `80`/`443`.
+
 ## 4. Scaling to Multiple Instances
 
 When running more than one ReconFlow instance behind a load balancer against the same PostgreSQL database:
