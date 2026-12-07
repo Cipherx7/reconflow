@@ -116,3 +116,41 @@ export async function pingPgPool(pool: pg.Pool): Promise<DatabaseHealthResult> {
 export async function closePgPool(pool: pg.Pool): Promise<void> {
   await pool.end();
 }
+
+/**
+ * Returns an actionable troubleshooting hint for known PostgreSQL startup errors
+ * (e.g. SQLSTATE 28P01 password mismatch on an already-initialized Docker volume)
+ * without ever exposing passwords or connection credentials.
+ */
+export function formatPgStartupErrorHint(err: unknown): string | null {
+  if (!err || typeof err !== 'object') return null;
+  const record = err as { code?: unknown; message?: unknown; cause?: unknown };
+  const cause = record.cause && typeof record.cause === 'object'
+    ? (record.cause as { code?: unknown; message?: unknown })
+    : null;
+  const code = typeof record.code === 'string'
+    ? record.code
+    : typeof cause?.code === 'string'
+      ? cause.code
+      : '';
+  const message = typeof record.message === 'string'
+    ? record.message
+    : typeof cause?.message === 'string'
+      ? cause.message
+      : '';
+
+  if (code === '28P01' || /password authentication failed/i.test(message)) {
+    return [
+      '[ReconFlow] PostgreSQL authentication failed (SQLSTATE 28P01).',
+      '  Likely cause: the persistent Docker volume `reconflow-pgdata` was initialized earlier with a different POSTGRES_PASSWORD than what is currently in `.env`.',
+      '  PostgreSQL ignores POSTGRES_PASSWORD changes after the data directory already exists.',
+      '  Fix option 1 (keep existing data — update PostgreSQL password to match `.env`):',
+      '    docker compose exec postgres psql -U "${POSTGRES_USER:-reconflow}" -d "${POSTGRES_DB:-reconflow}" -c "ALTER USER ${POSTGRES_USER:-reconflow} WITH PASSWORD \'<POSTGRES_PASSWORD from .env>\';"',
+      '    docker compose restart reconflow',
+      '  Fix option 2 (fresh install only — wipe the volume and re-initialize from `.env`):',
+      '    docker compose down -v && docker compose up -d',
+    ].join('\n');
+  }
+
+  return null;
+}

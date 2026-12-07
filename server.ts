@@ -82,6 +82,7 @@ import {
   runPgMigrations,
 } from './packages/provider-postgres/index';
 import type pg from 'pg';
+import { formatPgStartupErrorHint } from './src/server/pg/pool';
 import type { PostgresRealtimeHub } from './src/server/pg/realtime';
 
 const appConfig = loadAndValidateConfig();
@@ -2154,6 +2155,10 @@ async function bootstrap() {
 }
 
 bootstrap().catch((err) => {
+  const hint = formatPgStartupErrorHint(err);
+  if (hint) {
+    console.error(hint);
+  }
   console.error('[ReconFlow] fatal startup error:', err);
   process.exit(1);
 });

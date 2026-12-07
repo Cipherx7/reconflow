@@ -22,6 +22,7 @@ ENABLE_PASSWORD="false"
 PUBLIC_MODE="false"
 TZ_VAL="UTC"
 FORCE="false"
+ROTATE_SECRETS="false"
 
 usage() {
   cat <<'EOF'
@@ -34,7 +35,8 @@ Options:
   --port <port>        Local host port mapped to container 3000 (default: 8080)
   --tz <timezone>      Container timezone (default: UTC, e.g. America/New_York, Asia/Kolkata)
   --output <path>      Output file path (default: .env)
-  --force              Overwrite existing output file (saves a timestamped .bak copy first)
+  --force              Overwrite existing output file (saves a .bak copy and preserves POSTGRES_PASSWORD & RECONFLOW_MASTER_KEY by default)
+  --rotate-secrets     With --force, rotate POSTGRES_PASSWORD and RECONFLOW_MASTER_KEY instead of preserving existing values
   -h, --help           Show this help message
 EOF
 }
@@ -71,6 +73,10 @@ while [ "$#" -gt 0 ]; do
       ;;
     --force)
       FORCE="true"
+      shift
+      ;;
+    --rotate-secrets)
+      ROTATE_SECRETS="true"
       shift
       ;;
     -h|--help)
@@ -111,20 +117,57 @@ rand_hex() {
   fi
 }
 
+extract_env_value() {
+  file="$1"
+  key="$2"
+  awk -F= -v k="$key" '$1 == k { sub(/^[^=]*=/, ""); print; exit }' "$file" 2>/dev/null || true
+}
+
 if [ -f "$OUT_FILE" ] && [ "$FORCE" != "true" ]; then
   echo "[docker-env] ${OUT_FILE} already exists. Refusing to overwrite (pass --force to regenerate)." >&2
   exit 1
 fi
 
+EXISTING_PG_PASS=""
+EXISTING_MASTER_KEY=""
+HAD_EXISTING_ENV="false"
+
 if [ -f "$OUT_FILE" ] && [ "$FORCE" = "true" ]; then
+  HAD_EXISTING_ENV="true"
+  EXISTING_PG_PASS="$(extract_env_value "$OUT_FILE" "POSTGRES_PASSWORD")"
+  EXISTING_MASTER_KEY="$(extract_env_value "$OUT_FILE" "RECONFLOW_MASTER_KEY")"
   BACKUP="${OUT_FILE}.bak.$(date -u +%Y%m%dT%H%M%SZ)"
   cp "$OUT_FILE" "$BACKUP"
   chmod 600 "$BACKUP" 2>/dev/null || true
   echo "[docker-env] Backed up existing ${OUT_FILE} to ${BACKUP}"
 fi
 
-POSTGRES_PASSWORD="$(rand_hex 24)"
-RECONFLOW_MASTER_KEY="$(rand_hex 32)"
+PG_PASS_ROTATED="false"
+MASTER_KEY_ROTATED="false"
+PG_PASS_STATUS="auto-generated"
+MASTER_KEY_STATUS="auto-generated (64 hex chars)"
+
+if [ "$HAD_EXISTING_ENV" = "true" ] && [ "$ROTATE_SECRETS" != "true" ] && [ -n "$EXISTING_PG_PASS" ]; then
+  POSTGRES_PASSWORD="$EXISTING_PG_PASS"
+  PG_PASS_STATUS="preserved from previous ${OUT_FILE}"
+else
+  POSTGRES_PASSWORD="$(rand_hex 24)"
+  if [ "$HAD_EXISTING_ENV" = "true" ] && [ "$ROTATE_SECRETS" = "true" ] && [ -n "$EXISTING_PG_PASS" ]; then
+    PG_PASS_ROTATED="true"
+    PG_PASS_STATUS="ROTATED (new password generated)"
+  fi
+fi
+
+if [ "$HAD_EXISTING_ENV" = "true" ] && [ "$ROTATE_SECRETS" != "true" ] && [ -n "$EXISTING_MASTER_KEY" ]; then
+  RECONFLOW_MASTER_KEY="$EXISTING_MASTER_KEY"
+  MASTER_KEY_STATUS="preserved from previous ${OUT_FILE}"
+else
+  RECONFLOW_MASTER_KEY="$(rand_hex 32)"
+  if [ "$HAD_EXISTING_ENV" = "true" ] && [ "$ROTATE_SECRETS" = "true" ] && [ -n "$EXISTING_MASTER_KEY" ]; then
+    MASTER_KEY_ROTATED="true"
+    MASTER_KEY_STATUS="ROTATED (new 64 hex chars generated)"
+  fi
+fi
 
 AUTH_MODE="none"
 ADMIN_PASSWORD=""
@@ -202,14 +245,29 @@ echo "[docker-env] Generated ${OUT_FILE} (mode 0600)."
 echo "  APP_URL:          ${APP_URL}"
 echo "  AUTH_MODE:        ${AUTH_MODE}"
 echo "  PUBLIC_MODE:      ${PUBLIC_MODE}"
-echo "  POSTGRES_USER:    reconflow (password auto-generated)"
-echo "  MASTER_KEY:       auto-generated (64 hex chars)"
+echo "  POSTGRES_USER:    reconflow (${PG_PASS_STATUS})"
+echo "  MASTER_KEY:       ${MASTER_KEY_STATUS}"
 if [ -n "$ADMIN_PASSWORD" ]; then
   echo "  ADMIN_PASSWORD:   ${ADMIN_PASSWORD}  <-- save this now"
 fi
+if [ "$PG_PASS_ROTATED" = "true" ] || [ "$MASTER_KEY_ROTATED" = "true" ]; then
+  echo ""
+  echo "WARNING: Secrets were rotated (--rotate-secrets)."
+  if [ "$PG_PASS_ROTATED" = "true" ]; then
+    echo "  If the 'reconflow-pgdata' Docker volume was already initialized, PostgreSQL will reject"
+    echo "  the new password (error 28P01) until you either:"
+    echo "    1) Sync the existing DB user password (keeps existing data):"
+    echo "       docker compose exec postgres psql -U reconflow -d reconflow -c \"ALTER USER reconflow WITH PASSWORD '<new POSTGRES_PASSWORD from ${OUT_FILE}>';\""
+    echo "    2) Or reset for a fresh install (DELETES existing database volume):"
+    echo "       docker compose down -v && docker compose up -d"
+  fi
+  if [ "$MASTER_KEY_ROTATED" = "true" ]; then
+    echo "  Rotating RECONFLOW_MASTER_KEY also makes previously server-encrypted credentials undecryptable."
+  fi
+fi
 echo ""
 if [ -n "$DOMAIN" ]; then
-  echo "Next step: docker compose --profile proxy up -d"
+  echo "Next step: docker compose up -d"
 else
   echo "Next step: docker compose up -d"
 fi

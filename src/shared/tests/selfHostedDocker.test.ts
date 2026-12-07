@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { isSelfHostedMode, ReconDatabase, resolveStorageConfig } from '../../server/db';
+import { formatPgStartupErrorHint } from '../../server/pg/pool';
 
 const ROOT_DIR = process.cwd();
 
@@ -148,6 +149,10 @@ test('Docker configuration files enforce PostgreSQL default service, secret hygi
   assert.ok(dockerfile.includes('HEALTHCHECK'), 'Dockerfile must include a HEALTHCHECK');
   assert.ok(dockerfile.includes('USER reconflow'), 'Dockerfile must run as non-root user');
   assert.ok(dockerfile.includes('tini'), 'Dockerfile must use tini for SIGTERM handling');
+  assert.ok(
+    dockerfile.includes('ENTRYPOINT ["/usr/bin/tini", "-s", "--"]'),
+    'Dockerfile must pass -s to tini so subreaper mode avoids PID 1 warnings under docker-compose init: true',
+  );
   assert.ok(dockerfile.includes('./node_modules/.bin/tsx'), 'Dockerfile must invoke local tsx binary directly');
   assert.ok(!dockerfile.includes('["npx", "tsx"'), 'Dockerfile must not rely on npx at runtime as non-root user');
   assert.ok(
@@ -289,4 +294,65 @@ test('interactive scripts/setup.sh generates .env (mode 0600), sets COMPOSE_PROF
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('scripts/docker-env.sh --force preserves secrets by default and warns on --rotate-secrets', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rf-docker-env-'));
+  const envPath = path.join(tmpDir, '.env');
+  try {
+    execFileSync('sh', ['scripts/docker-env.sh', '--output', envPath, '--port', '8080'], {
+      cwd: ROOT_DIR,
+      encoding: 'utf8',
+    });
+    const initial = parseEnvFile(fs.readFileSync(envPath, 'utf8'));
+    assert.match(initial.POSTGRES_PASSWORD, /^[0-9a-f]{48}$/);
+    assert.match(initial.RECONFLOW_MASTER_KEY, /^[0-9a-f]{64}$/);
+
+    // Regenerate with --force (without --rotate-secrets): secrets MUST stay identical
+    const preserveOut = execFileSync(
+      'sh',
+      ['scripts/docker-env.sh', '--output', envPath, '--force', '--port', '9090'],
+      { cwd: ROOT_DIR, encoding: 'utf8' },
+    );
+    const preserved = parseEnvFile(fs.readFileSync(envPath, 'utf8'));
+    assert.equal(preserved.POSTGRES_PASSWORD, initial.POSTGRES_PASSWORD);
+    assert.equal(preserved.RECONFLOW_MASTER_KEY, initial.RECONFLOW_MASTER_KEY);
+    assert.equal(preserved.HOST_PORT, '9090');
+    assert.equal(preserved.APP_URL, 'http://127.0.0.1:9090');
+    assert.ok(preserveOut.includes('preserved'), 'stdout should confirm secrets were preserved');
+
+    // Regenerate with --force --rotate-secrets: secrets MUST rotate and print ALTER USER + down -v guidance
+    const rotateOut = execFileSync(
+      'sh',
+      ['scripts/docker-env.sh', '--output', envPath, '--force', '--rotate-secrets', '--port', '9090'],
+      { cwd: ROOT_DIR, encoding: 'utf8' },
+    );
+    const rotated = parseEnvFile(fs.readFileSync(envPath, 'utf8'));
+    assert.notEqual(rotated.POSTGRES_PASSWORD, initial.POSTGRES_PASSWORD);
+    assert.notEqual(rotated.RECONFLOW_MASTER_KEY, initial.RECONFLOW_MASTER_KEY);
+    assert.ok(rotateOut.includes('ALTER USER'), 'rotation warning must include ALTER USER command');
+    assert.ok(rotateOut.includes('docker compose down -v'), 'rotation warning must include docker compose down -v option');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('formatPgStartupErrorHint returns actionable Docker recovery guidance for SQLSTATE 28P01 only', () => {
+  const hintDirect = formatPgStartupErrorHint({
+    code: '28P01',
+    message: 'password authentication failed for user "reconflow"',
+  });
+  assert.ok(hintDirect, 'must return hint for 28P01');
+  assert.ok(hintDirect.includes('reconflow-pgdata'));
+  assert.ok(hintDirect.includes('ALTER USER'));
+  assert.ok(hintDirect.includes('docker compose down -v'));
+
+  const hintNested = formatPgStartupErrorHint({
+    message: 'wrapped error',
+    cause: { code: '28P01', message: 'password authentication failed' },
+  });
+  assert.ok(hintNested, 'must return hint when 28P01 is on error.cause');
+
+  assert.equal(formatPgStartupErrorHint({ code: 'ECONNREFUSED', message: 'connect ECONNREFUSED' }), null);
+  assert.equal(formatPgStartupErrorHint(null), null);
 });
