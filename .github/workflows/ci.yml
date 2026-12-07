@@ -34,7 +34,7 @@ jobs:
           node-version: "22.14.0"
 
       - name: Install dependencies
-        run: npm install --no-audit --no-fund
+        run: npm ci --no-audit --no-fund
 
       - name: Secret & private identifier check
         run: node scripts/check-secrets.mjs
@@ -43,7 +43,7 @@ jobs:
         run: npm audit --audit-level=high || true
 
       - name: POSIX shell script syntax check
-        run: sh -n scripts/install.sh scripts/check.sh scripts/backup.sh scripts/restore.sh scripts/docker-env.sh
+        run: sh -n scripts/install.sh scripts/check.sh scripts/backup.sh scripts/restore.sh scripts/docker-env.sh scripts/setup.sh
 
       - name: TypeScript typecheck
         run: npm run lint

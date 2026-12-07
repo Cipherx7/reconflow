@@ -2,16 +2,19 @@
 
 ReconFlow runs as a single Node.js container (HTTP API + WebSocket agent relay + static UI) backed by **PostgreSQL** on any Linux server, VM, VPS, or container platform (Docker, Render, Fly.io, Railway).
 
-## 1. Quick Start (Docker Compose + Bundled PostgreSQL)
+## 1. Quick Start (Interactive Production Wizard)
+
+Run the interactive setup script — it asks simple questions (domain, Caddy HTTPS vs Nginx UI vs local, password protection, bundled vs external PostgreSQL, timezone), generates `.env` (`chmod 600`) with `COMPOSE_PROFILES`, and starts Docker Compose using that exact `.env`:
 
 ```bash
-# Automatically generates .env (mode 0600) with all defaults + strong random secrets
-sh scripts/docker-env.sh
-# Optional: enable password gate and/or HTTPS domain:
-# sh scripts/docker-env.sh --domain recon.example.com --password
+sh scripts/setup.sh
+```
 
+For headless/CI provisioning, you can also use the non-interactive flag script:
+
+```bash
+sh scripts/docker-env.sh --domain recon.example.com --password
 docker compose up -d
-# Open http://127.0.0.1:8080
 ```
 
 What happens automatically:
@@ -36,8 +39,10 @@ docker run -d \
   -e ADMIN_PASSWORD="replace-with-strong-passphrase" \
   -e RECONFLOW_MASTER_KEY="$(openssl rand -hex 32)" \
   -v reconflow-data:/data \
-  ghcr.io/YOUR-ORG/reconflow:latest
+  ghcr.io/reconflow/reconflow:latest
 ```
+
+> If you bind-mount a host directory to `/data` instead of using a named Docker volume, ensure it is writable by UID/GID `1001` (`chown -R 1001:1001 ./data`).
 
 To run migrations manually before starting a new release:
 
@@ -63,7 +68,7 @@ DATABASE_URL="postgres://user:password@db.example.com:5432/reconflow?sslmode=req
 
 Caddy automatically obtains TLS certificates via Let's Encrypt and forwards WebSocket (`/agent/connect`) and SSE streams (`flush_interval -1`) to ReconFlow.
 
-### Alternative: Nginx UI (`uozi/nginx-ui:latest`) Reverse Proxy
+### Alternative: Nginx UI (`uozi/nginx-ui:v3.0.7`) Reverse Proxy
 
 If you prefer managing Nginx and TLS (including DNS-01 certificates) through a web dashboard instead of Caddy:
 
@@ -82,7 +87,7 @@ docker compose --profile nginx-ui up -d
 When running more than one ReconFlow instance behind a load balancer against the same PostgreSQL database:
 - Startup migrations serialize safely via PostgreSQL advisory locks.
 - Live workspace and run SSE updates fan out across all instances automatically via PostgreSQL `LISTEN`/`NOTIFY` (`reconflow_events` channel), with reconnect and polling fallback.
-- Ensure your reverse proxy supports WebSocket upgrades on `/agent/connect` and disables buffering on SSE routes (`/api/workspace/stream`, `/api/runs/:id/stream`).
+- Ensure your reverse proxy supports WebSocket upgrades on `/agent/connect` and disables buffering on all SSE routes (`/api/workspace/stream`, `/api/runs/:id/stream`, `/api/servers/:id/onboard/stream`, `/api/servers/:id/agent-status/stream`).
 
 ## 5. Connecting Your Recon Servers
 

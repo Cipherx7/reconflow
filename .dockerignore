@@ -3,6 +3,7 @@
 .env.*
 !.env.example
 !.env.docker.example
+deploy/docker/nginx-reconflow.conf
 .master.key
 *.pem
 *.key

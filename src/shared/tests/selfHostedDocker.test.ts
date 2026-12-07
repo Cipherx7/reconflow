@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { isSelfHostedMode, ReconDatabase, resolveStorageConfig } from '../../server/db';
 
 const ROOT_DIR = process.cwd();
@@ -137,6 +138,11 @@ test('Docker configuration files enforce PostgreSQL default service, secret hygi
   }
 
   const dockerfile = fs.readFileSync(path.join(ROOT_DIR, 'Dockerfile'), 'utf8');
+  assert.ok(fs.existsSync(path.join(ROOT_DIR, 'package-lock.json')), 'package-lock.json must exist for deterministic npm ci builds');
+  assert.ok(dockerfile.includes('npm ci --no-audit --no-fund'), 'Dockerfile must use pinned npm ci');
+  assert.ok(dockerfile.includes('npm prune --omit=dev'), 'Dockerfile must prune devDependencies before copying node_modules to runner');
+  assert.ok(dockerfile.includes('COPY --from=prod-deps'), 'Dockerfile runner must copy pruned production node_modules');
+  assert.ok(!dockerfile.includes('YOUR-ORG'), 'Dockerfile must not contain placeholder YOUR-ORG in OCI labels');
   assert.ok(dockerfile.includes('RECONFLOW_DATA_DIR=/data'), 'Dockerfile must set RECONFLOW_DATA_DIR=/data');
   assert.ok(dockerfile.includes('VOLUME ["/data"]'), 'Dockerfile must declare VOLUME ["/data"]');
   assert.ok(dockerfile.includes('HEALTHCHECK'), 'Dockerfile must include a HEALTHCHECK');
@@ -149,6 +155,15 @@ test('Docker configuration files enforce PostgreSQL default service, secret hygi
     'Dockerfile must run clean bundle verification at build time',
   );
 
+  const pkg = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'package.json'), 'utf8')) as {
+    dependencies: Record<string, string>;
+    devDependencies: Record<string, string>;
+  };
+  assert.ok(pkg.dependencies.tsx, 'tsx must be in runtime dependencies so npm prune --omit=dev keeps it');
+  assert.ok(!pkg.dependencies.vite, 'vite must be in devDependencies so Docker runner omits it');
+  assert.ok(!pkg.dependencies.eslint, 'eslint must be in devDependencies so Docker runner omits it');
+  assert.ok(!pkg.dependencies['pg-mem'], 'pg-mem must be in devDependencies so Docker runner omits it');
+
   const compose = fs.readFileSync(path.join(ROOT_DIR, 'docker-compose.yml'), 'utf8');
   assert.ok(compose.includes('postgres:16.8-alpine'), 'docker-compose.yml must include PostgreSQL service by default');
   assert.ok(!compose.includes('profiles: ["postgres"]'), 'PostgreSQL must be a default service, not behind a profile');
@@ -156,6 +171,122 @@ test('Docker configuration files enforce PostgreSQL default service, secret hygi
   assert.ok(compose.includes('condition: service_healthy'), 'App must wait for PostgreSQL to be healthy');
   assert.ok(compose.includes('reconflow-pgdata:/var/lib/postgresql/data'), 'PostgreSQL must mount named volume');
   assert.ok(compose.includes('DATABASE_URL='), 'App service must configure DATABASE_URL');
+  assert.ok(
+    compose.includes('APP_URL=${APP_URL:-http://127.0.0.1:${HOST_PORT:-8080}}'),
+    'docker-compose.yml must derive default APP_URL from HOST_PORT',
+  );
   assert.ok(compose.includes('init: true'), 'docker-compose.yml must enable init: true for clean signal forwarding');
   assert.ok(compose.includes('healthcheck:'), 'docker-compose.yml must define a healthcheck');
+  assert.ok(!compose.includes('uozi/nginx-ui:latest'), 'nginx-ui image must be pinned to a specific version tag');
+  assert.ok(compose.includes('uozi/nginx-ui:v3.0.7'), 'nginx-ui image must use pinned v3.0.7 tag');
+  const noNewPrivMatches = compose.match(/no-new-privileges:true/g) ?? [];
+  assert.ok(
+    noNewPrivMatches.length >= 4,
+    `All 4 services (postgres, reconflow, proxy, nginx-ui) must set no-new-privileges:true (found ${noNewPrivMatches.length})`,
+  );
+
+  const nginxConf = fs.readFileSync(path.join(ROOT_DIR, 'deploy/docker/nginx-reconflow.conf.example'), 'utf8');
+  assert.ok(!nginxConf.includes('ociwebhook.dpdns.org'), 'nginx example must not hardcode a personal domain');
+  assert.ok(nginxConf.includes('reconflow.yourdomain.com'), 'nginx example must use a generic placeholder domain');
+  const sseLocationMatch = nginxConf.match(/location ~ (\S+)/);
+  assert.ok(sseLocationMatch, 'nginx example must define an SSE regex location');
+  const sseRegex = new RegExp(sseLocationMatch[1]);
+  for (const route of [
+    '/api/workspace/stream',
+    '/api/runs/run-123/stream',
+    '/api/servers/srv-123/onboard/stream',
+    '/api/servers/srv-123/agent-status/stream',
+  ]) {
+    assert.ok(sseRegex.test(route), `nginx SSE location regex must match ${route}`);
+  }
+});
+
+function parseEnvFile(content: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const line of content.split(/\r?\n/)) {
+    if (!line || line.startsWith('#')) continue;
+    const eq = line.indexOf('=');
+    if (eq === -1) continue;
+    out[line.slice(0, eq)] = line.slice(eq + 1);
+  }
+  return out;
+}
+
+test('interactive scripts/setup.sh generates .env (mode 0600), sets COMPOSE_PROFILES, renders Nginx vhost, and preserves secrets on re-run', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rf-setup-wizard-'));
+  try {
+    // 1. Caddy HTTPS production flow (auto-generated password, bundled PG, normalized URL domain)
+    const caddyEnvPath = path.join(tmpDir, 'caddy.env');
+    const caddyAnswers = [
+      '1',                        // Caddy automatic HTTPS
+      'https://Recon.Example.Org/', // tests automatic normalization
+      '1',                        // Private self-hosted
+      'y',                        // Enable password gate
+      '',                         // Auto-generate strong password
+      '1',                        // Bundled PostgreSQL
+      'UTC',                      // Timezone
+      'ReconFlow Prod',           // Display name
+    ].join('\n') + '\n';
+
+    execFileSync('sh', ['scripts/setup.sh', '--no-start', '--output', caddyEnvPath], {
+      cwd: ROOT_DIR,
+      input: caddyAnswers,
+      encoding: 'utf8',
+    });
+
+    const caddyStat = fs.statSync(caddyEnvPath);
+    assert.equal(caddyStat.mode & 0o777, 0o600, '.env must be written with mode 0600');
+    const caddyEnv = parseEnvFile(fs.readFileSync(caddyEnvPath, 'utf8'));
+    assert.equal(caddyEnv.COMPOSE_PROFILES, 'proxy');
+    assert.equal(caddyEnv.RECONFLOW_DOMAIN, 'recon.example.org');
+    assert.equal(caddyEnv.APP_URL, 'https://recon.example.org');
+    assert.equal(caddyEnv.ALLOWED_ORIGINS, 'https://recon.example.org');
+    assert.equal(caddyEnv.AUTH_MODE, 'password');
+    assert.ok(caddyEnv.ADMIN_PASSWORD.length >= 24, 'auto-generated admin password must be strong');
+    assert.match(caddyEnv.POSTGRES_PASSWORD, /^[0-9a-f]{48}$/);
+    assert.match(caddyEnv.RECONFLOW_MASTER_KEY, /^[0-9a-f]{64}$/);
+    assert.equal(caddyEnv.APP_NAME, 'ReconFlow Prod');
+
+    // 2. Re-run on existing .env preserves POSTGRES_PASSWORD & RECONFLOW_MASTER_KEY and creates backup
+    const rerunAnswers = [
+      'y',                        // Confirm reconfigure
+      'y',                        // Preserve existing PG password + master key
+      '2',                        // Switch to Nginx UI
+      'ops.example.org',          // Domain
+      '8080',                     // Nginx UI HTTP port (collides with default 8080 -> HOST_PORT auto-bumps to 8082)
+      '8443',                     // Nginx UI HTTPS port
+      '2',                        // Public multi-user
+      'y',                        // Enable password
+      'CustomSuperStrongPass123!', // Custom password
+      '1',                        // Bundled PostgreSQL
+      'Asia/Kolkata',             // Timezone
+      '',                         // Default display name
+    ].join('\n') + '\n';
+
+    execFileSync('sh', ['scripts/setup.sh', '--no-start', '--output', caddyEnvPath], {
+      cwd: ROOT_DIR,
+      input: rerunAnswers,
+      encoding: 'utf8',
+    });
+
+    const backups = fs.readdirSync(tmpDir).filter((f) => f.startsWith('caddy.env.bak.'));
+    assert.equal(backups.length, 1, 're-running setup must save a timestamped backup');
+
+    const nginxEnv = parseEnvFile(fs.readFileSync(caddyEnvPath, 'utf8'));
+    assert.equal(nginxEnv.POSTGRES_PASSWORD, caddyEnv.POSTGRES_PASSWORD, 'must preserve existing POSTGRES_PASSWORD');
+    assert.equal(nginxEnv.RECONFLOW_MASTER_KEY, caddyEnv.RECONFLOW_MASTER_KEY, 'must preserve existing RECONFLOW_MASTER_KEY');
+    assert.equal(nginxEnv.COMPOSE_PROFILES, 'nginx-ui');
+    assert.equal(nginxEnv.NGINX_UI_HTTP_PORT, '8080');
+    assert.equal(nginxEnv.NGINX_UI_HTTPS_PORT, '8443');
+    assert.equal(nginxEnv.HOST_PORT, '8082', 'must auto-bump HOST_PORT to avoid colliding with NGINX_UI_HTTP_PORT=8080');
+    assert.equal(nginxEnv.PUBLIC_MODE, 'true');
+    assert.equal(nginxEnv.ADMIN_PASSWORD, 'CustomSuperStrongPass123!');
+    assert.equal(nginxEnv.TZ, 'Asia/Kolkata');
+
+    const generatedVhost = fs.readFileSync(path.join(tmpDir, 'nginx-reconflow.conf'), 'utf8');
+    assert.ok(generatedVhost.includes('server_name ops.example.org;'), 'must render Nginx site config with chosen domain');
+    assert.ok(!generatedVhost.includes('reconflow.yourdomain.com'), 'rendered Nginx config must replace placeholder domain');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

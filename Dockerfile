@@ -9,12 +9,11 @@ RUN apt-get update \
   && apt-get install -y --no-install-recommends python3 make g++ \
   && rm -rf /var/lib/apt/lists/*
 
-COPY package.json package-lock.json* ./
-RUN if [ -f package-lock.json ]; then \
-      npm ci --no-audit --no-fund; \
-    else \
-      npm install --no-audit --no-fund; \
-    fi
+COPY package.json package-lock.json ./
+RUN npm ci --no-audit --no-fund
+
+FROM deps AS prod-deps
+RUN npm prune --omit=dev
 
 FROM deps AS builder
 COPY . .
@@ -29,6 +28,7 @@ ARG GID=1001
 ARG VERSION=dev
 ARG VCS_REF=unknown
 ARG BUILD_DATE=unknown
+ARG SOURCE_URL=https://github.com/reconflow/reconflow
 
 LABEL org.opencontainers.image.title="ReconFlow" \
       org.opencontainers.image.description="Visual node-based reconnaissance workflow builder backed by PostgreSQL (BYOS Agent + Relay)" \
@@ -36,7 +36,7 @@ LABEL org.opencontainers.image.title="ReconFlow" \
       org.opencontainers.image.revision="${VCS_REF}" \
       org.opencontainers.image.created="${BUILD_DATE}" \
       org.opencontainers.image.licenses="Apache-2.0" \
-      org.opencontainers.image.source="https://github.com/YOUR-ORG/reconflow"
+      org.opencontainers.image.source="${SOURCE_URL}"
 
 # Install tini for proper PID 1 signal forwarding (SIGTERM graceful shutdown) and ca-certificates
 RUN apt-get update \
@@ -63,7 +63,7 @@ RUN groupadd -g "${GID}" reconflow \
 
 COPY --from=builder --chown=reconflow:reconflow /app/package.json ./package.json
 COPY --from=builder --chown=reconflow:reconflow /app/tsconfig.json ./tsconfig.json
-COPY --from=builder --chown=reconflow:reconflow /app/node_modules ./node_modules
+COPY --from=prod-deps --chown=reconflow:reconflow /app/node_modules ./node_modules
 COPY --from=builder --chown=reconflow:reconflow /app/dist ./dist
 COPY --from=builder --chown=reconflow:reconflow /app/packages ./packages
 COPY --from=builder --chown=reconflow:reconflow /app/scripts/install.sh ./scripts/install.sh

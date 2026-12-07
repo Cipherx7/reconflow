@@ -1,13 +1,13 @@
-# Reference Nginx site configuration for ReconFlow behind `uozi/nginx-ui:latest`
+# Reference Nginx site configuration for ReconFlow behind `uozi/nginx-ui`
 #
-# Paste this into Nginx UI -> Sites -> Add Site (replace `ociwebhook.dpdns.org` with your domain,
+# Paste this into Nginx UI -> Sites -> Add Site (replace `reconflow.yourdomain.com` with your domain,
 # then enable Let's Encrypt TLS inside Nginx UI).
 # Inside the Docker Compose network, ReconFlow is reachable at `http://reconflow:3000`.
 
 server {
     listen 80;
     listen [::]:80;
-    server_name ociwebhook.dpdns.org;
+    server_name reconflow.yourdomain.com;
 
     # Security headers
     add_header X-Content-Type-Options "nosniff" always;
@@ -28,8 +28,8 @@ server {
         proxy_send_timeout 3600s;
     }
 
-    # Live SSE streams (disable proxy buffering so logs & progress arrive immediately)
-    location ~ ^/api/(workspace/stream|runs/[^/]+/stream|servers/[^/]+/onboard/stream) {
+    # Live SSE streams (disable proxy buffering so logs, agent status & progress arrive immediately)
+    location ~ ^/api/(workspace/stream|runs/[^/]+/stream|servers/[^/]+/(onboard|agent-status)/stream)$ {
         proxy_pass http://reconflow:3000;
         proxy_http_version 1.1;
         proxy_set_header Connection "";

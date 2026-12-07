@@ -6,18 +6,19 @@ Drag reconnaissance nodes (`subfinder`, `amass`, `gau`, `httpx`, `nuclei`, `dnsr
 
 > **Live hosted instance:** `https://YOUR-LIVE-SITE` *(replace before publishing)*
 
-## Quick Start (Docker + PostgreSQL — 3 Commands)
+## Quick Start (Docker + PostgreSQL — Interactive Setup)
 
 One single architecture everywhere — Node server (API + WebSocket relay + static UI) backed by **PostgreSQL**:
 
 ```bash
-cp .env.example .env
-# Edit .env and set POSTGRES_PASSWORD (e.g. openssl rand -hex 24)
-docker compose up -d
-# Open http://127.0.0.1:8080 in your browser
+# Interactive setup wizard: asks simple questions, generates .env (mode 0600),
+# selects your reverse proxy (Caddy HTTPS, Nginx UI, or local), and starts Docker Compose:
+sh scripts/setup.sh
 ```
 
-Docker Compose starts PostgreSQL 16 (`reconflow-pgdata` named volume) and waits until it is healthy. ReconFlow automatically runs advisory-locked SQL migrations on boot and exposes `/healthz` with a live database ping.
+Prefer non-interactive automation? Run `sh scripts/docker-env.sh --domain recon.example.com --password && docker compose up -d`.
+
+Docker Compose reads `.env` automatically (including `COMPOSE_PROFILES`), starts PostgreSQL 16 (`reconflow-pgdata` named volume), waits until it is healthy, runs advisory-locked SQL migrations on boot, and exposes `/healthz` with a live database ping.
 
 ## Deployment Options (One Codebase, Any Host)
 
