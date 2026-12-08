@@ -1365,27 +1365,27 @@ async function bootstrap() {
     });
   });
 
-  app.post('/api/servers/:id/agent-job', async (req: AuthenticatedRequest, res) => {
+  const verifySignedAgentJobRequest = (req: AuthenticatedRequest, res: express.Response) => {
     const serverId = String(req.params.id);
     const server = db.getServer(req.user!.workspaceId, serverId);
     if (!server || server.connectionType !== 'agent') {
       res.status(404).json({ error: 'Agent server not found' });
-      return;
+      return null;
     }
     const parsed = SignedAgentJobSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid signed agent job' });
-      return;
+      return null;
     }
     if (parsed.data.payload.serverId !== serverId) {
       res.status(403).json({ error: 'Signed job serverId does not match target server.' });
-      return;
+      return null;
     }
     const wsKey = db.getWorkspaceSigningKey(req.user!.workspaceId);
     if (wsKey) {
       if (parsed.data.payload.workspaceKeyId !== wsKey.fingerprint) {
         res.status(403).json({ error: 'Signed job workspaceKeyId does not match workspace signing key.' });
-        return;
+        return null;
       }
       const sigOk = verifyEcdsaP256Signature(
         wsKey.publicKeyPem,
@@ -1394,33 +1394,59 @@ async function bootstrap() {
       );
       if (!sigOk) {
         res.status(400).json({ error: 'Browser job signature verification failed.' });
-        return;
+        return null;
       }
     }
+    return { serverId, server, signedJob: parsed.data };
+  };
+
+  const applyAgentJobServerState = (
+    workspaceId: string,
+    serverId: string,
+    jobType: string,
+    result: { exitCode: number; data?: Record<string, unknown> },
+    latencyMs: number,
+  ) => {
+    if (jobType === 'health' && result.exitCode === 0) {
+      db.setAgentConnectionState(serverId, true, { latencyMs });
+    }
+    if (jobType === 'system_info' && result.data) {
+      const tools = result.data.tools as
+        | Record<string, { installed: boolean; version: string | null; path?: string; checkedAt: string }>
+        | undefined;
+      db.updateServerRuntime(workspaceId, serverId, {
+        osInfo: typeof result.data.osInfo === 'string' ? result.data.osInfo : undefined,
+        arch: typeof result.data.arch === 'string' ? result.data.arch : undefined,
+        packageManager: typeof result.data.packageManager === 'string' ? result.data.packageManager : undefined,
+        latencyMs,
+        onboarded: true,
+        ...(tools ? { tools } : {}),
+      });
+    }
+    if ((jobType === 'tool_install' || jobType === 'tool_update') && result.exitCode === 0 && result.data?.tools) {
+      const tools = result.data.tools as Record<
+        string,
+        { installed: boolean; version: string | null; path?: string; checkedAt: string }
+      >;
+      db.updateServerRuntime(workspaceId, serverId, { tools });
+    }
+  };
+
+  app.post('/api/servers/:id/agent-job', async (req: AuthenticatedRequest, res) => {
+    const verified = verifySignedAgentJobRequest(req, res);
+    if (!verified) return;
+    const { serverId, signedJob } = verified;
 
     const logs: Array<{ stream: 'stdout' | 'stderr'; line: string }> = [];
     const started = Date.now();
     try {
-      const result = await agentRelay.submitSignedJob(parsed.data, {
+      const result = await agentRelay.submitSignedJob(signedJob, {
         onLog: (stream, line) => {
-          if (logs.length < 500) logs.push({ stream, line });
+          if (logs.length < 1000) logs.push({ stream, line });
         },
       });
       const latencyMs = Math.max(1, Date.now() - started);
-      if (parsed.data.payload.type === 'health' && result.exitCode === 0) {
-        db.setAgentConnectionState(serverId, true, { latencyMs });
-      }
-      if (parsed.data.payload.type === 'system_info' && result.data) {
-        const tools = (result.data.tools as Record<string, { installed: boolean; version: string | null; path?: string; checkedAt: string }> | undefined);
-        db.updateServerRuntime(req.user!.workspaceId, serverId, {
-          osInfo: typeof result.data.osInfo === 'string' ? result.data.osInfo : undefined,
-          arch: typeof result.data.arch === 'string' ? result.data.arch : undefined,
-          packageManager: typeof result.data.packageManager === 'string' ? result.data.packageManager : undefined,
-          latencyMs,
-          onboarded: true,
-          ...(tools ? { tools } : {}),
-        });
-      }
+      applyAgentJobServerState(req.user!.workspaceId, serverId, signedJob.payload.type, result, latencyMs);
       res.json({
         ok: result.exitCode === 0,
         latencyMs,
@@ -1434,6 +1460,104 @@ async function bootstrap() {
         error: err instanceof Error ? err.message : 'Agent job failed',
         logs,
       });
+    }
+  });
+
+  app.post('/api/servers/:id/agent-job/stream', async (req: AuthenticatedRequest, res) => {
+    const verified = verifySignedAgentJobRequest(req, res);
+    if (!verified) return;
+    const { serverId, server, signedJob } = verified;
+
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    let closed = false;
+    const writeSse = (payload: Record<string, unknown>) => {
+      if (closed || res.writableEnded) return;
+      res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    };
+
+    const keepAlive = setInterval(() => {
+      if (!closed && !res.writableEnded) {
+        res.write(': keep-alive\n\n');
+      }
+    }, 15_000);
+    keepAlive.unref?.();
+
+    req.on('close', () => {
+      closed = true;
+      clearInterval(keepAlive);
+    });
+
+    const logs: Array<{ stream: 'stdout' | 'stderr'; line: string }> = [];
+    const started = Date.now();
+    const agentOnline = agentRelay.isAgentConnected(serverId);
+    writeSse({
+      event: 'start',
+      jobId: signedJob.payload.jobId,
+      type: signedJob.payload.type,
+      tool: signedJob.payload.tool ?? null,
+      serverId,
+      serverName: server.name,
+      agentOnline,
+      ts: new Date().toISOString(),
+    });
+
+    try {
+      const result = await agentRelay.submitSignedJob(signedJob, {
+        onAck: (seq) => {
+          writeSse({
+            event: 'ack',
+            jobId: signedJob.payload.jobId,
+            seq,
+            ts: new Date().toISOString(),
+          });
+        },
+        onLog: (stream, line) => {
+          if (logs.length < 1500) logs.push({ stream, line });
+          writeSse({
+            event: 'log',
+            jobId: signedJob.payload.jobId,
+            stream,
+            line,
+            ts: new Date().toISOString(),
+          });
+        },
+        onProgress: (percent, message) => {
+          writeSse({
+            event: 'progress',
+            jobId: signedJob.payload.jobId,
+            percent,
+            message,
+            ts: new Date().toISOString(),
+          });
+        },
+      });
+      const latencyMs = Math.max(1, Date.now() - started);
+      applyAgentJobServerState(req.user!.workspaceId, serverId, signedJob.payload.type, result, latencyMs);
+      writeSse({
+        event: 'done',
+        ok: result.exitCode === 0,
+        latencyMs,
+        result,
+        logs,
+        error: result.exitCode === 0 ? undefined : result.error || `Job exited with code ${result.exitCode}`,
+        server: db.getServer(req.user!.workspaceId, serverId),
+      });
+    } catch (err) {
+      writeSse({
+        event: 'done',
+        ok: false,
+        latencyMs: Math.max(1, Date.now() - started),
+        error: err instanceof Error ? err.message : 'Agent job failed',
+        logs,
+      });
+    } finally {
+      clearInterval(keepAlive);
+      if (!res.writableEnded) res.end();
     }
   });
 

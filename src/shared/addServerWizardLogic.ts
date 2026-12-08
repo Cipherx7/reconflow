@@ -142,3 +142,132 @@ export function getLockedStepReason(stepNum: WizardStep, state: WizardProgressSn
   }
   return 'Complete previous required steps first.';
 }
+
+export interface ServerSetupDraft {
+  serverId: string;
+  serverName: string;
+  step: WizardStep;
+  completed: boolean;
+  systemChoice?: 'linux' | 'windows' | 'macos' | 'unknown';
+  linuxDistro?: string;
+  agentMode: 'recon-only' | 'allow-installs';
+  preflightSkipped: boolean;
+  permissionsConfirmed: boolean;
+  installCommandCopied: boolean;
+  connectionTestPassed: boolean;
+  connectionTestSkipped: boolean;
+  customServerUrl: string | null;
+  selectedTools?: string[];
+  updatedAt: string;
+}
+
+export interface ResumableServerSetup {
+  serverId: string;
+  serverName: string;
+  step: WizardStep;
+  stepTitle: string;
+  reason: string;
+  fromDraft: boolean;
+}
+
+export interface ServerResumeSubject {
+  id: string;
+  name: string;
+  connectionType?: 'agent' | 'ssh';
+  status?: 'pending' | 'onboarding' | 'online' | 'offline' | 'needs_attention';
+  onboarded?: boolean;
+  agentOnline?: boolean;
+  agentPublicKey?: string | null;
+  agentRevokedAt?: string | null;
+  agentMode?: 'recon-only' | 'allow-installs';
+  tools?: Record<string, { installed?: boolean } | undefined>;
+}
+
+/**
+ * Determines whether an agent server has an unfinished setup and computes the
+ * exact WizardStep to resume on when the user clicks "Continue setup".
+ */
+export function getResumableServerSetup(
+  server: ServerResumeSubject,
+  draft?: ServerSetupDraft | null,
+): ResumableServerSetup | null {
+  if (server.connectionType !== 'agent') return null;
+  if (server.agentRevokedAt) return null;
+
+  const agentAuthenticated = Boolean(server.agentOnline || server.status === 'online');
+  const agentEnrolled = Boolean(server.agentPublicKey || agentAuthenticated);
+  const installedToolCount = Object.values(server.tools ?? {}).filter((t) => Boolean(t?.installed)).length;
+
+  const stepTitleFor = (step: WizardStep): string =>
+    WIZARD_STEPS.find((s) => s.num === step)?.title ?? `Step ${step}`;
+
+  // Explicit unfinished draft saved when wizard was closed mid-setup
+  if (draft && !draft.completed) {
+    let resumeStep: WizardStep = draft.step;
+
+    if (resumeStep <= 5 && agentAuthenticated) {
+      resumeStep = draft.connectionTestPassed || server.onboarded ? 7 : 6;
+    } else if (resumeStep >= 6 && !agentAuthenticated) {
+      resumeStep = draft.permissionsConfirmed ? 5 : 4;
+    }
+
+    const reason =
+      resumeStep === 7
+        ? 'Resume tool installation'
+        : resumeStep === 6
+          ? 'Agent connected — verify connection & install tools'
+          : resumeStep === 4 || resumeStep === 5
+            ? 'Waiting for agent installation & connection'
+            : `Paused at Step ${resumeStep} of 7`;
+
+    return {
+      serverId: server.id,
+      serverName: server.name,
+      step: resumeStep,
+      stepTitle: stepTitleFor(resumeStep),
+      reason,
+      fromDraft: true,
+    };
+  }
+
+  // Explicitly finished setup
+  if (draft?.completed && agentAuthenticated) {
+    return null;
+  }
+
+  // Heuristic fallback when no local draft exists (e.g. fresh browser or cleared storage)
+  if (!agentEnrolled || server.status === 'onboarding' || server.status === 'pending') {
+    return {
+      serverId: server.id,
+      serverName: server.name,
+      step: 4,
+      stepTitle: stepTitleFor(4),
+      reason: 'Agent not yet installed or connected',
+      fromDraft: false,
+    };
+  }
+
+  if (agentAuthenticated && !server.onboarded) {
+    return {
+      serverId: server.id,
+      serverName: server.name,
+      step: 6,
+      stepTitle: stepTitleFor(6),
+      reason: 'Agent connected — run connection test & install tools',
+      fromDraft: false,
+    };
+  }
+
+  if (agentAuthenticated && server.agentMode === 'allow-installs' && installedToolCount === 0) {
+    return {
+      serverId: server.id,
+      serverName: server.name,
+      step: 7,
+      stepTitle: stepTitleFor(7),
+      reason: 'No recon tools installed yet',
+      fromDraft: false,
+    };
+  }
+
+  return null;
+}

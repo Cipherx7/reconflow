@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
 	"path/filepath"
 	"testing"
 	"time"
@@ -94,5 +95,53 @@ func TestVerifySignedJobValidAndReplayAndTamperAndExpired(t *testing.T) {
 	// 5. Wrong serverId MUST fail
 	if err := VerifySignedJob(&priv.PublicKey, "ws-test1234", "srv-other", signed, nonces, now); err == nil {
 		t.Fatalf("expected wrong serverId to fail")
+	}
+}
+
+func TestUnmarshalAndVerifyBrowserSignedStructuredJob(t *testing.T) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("keygen: %v", err)
+	}
+	now := time.Now().UTC()
+	nonces := NewNonceStore(filepath.Join(t.TempDir(), "nonces-browser.json"))
+
+	// Matches exact wire shape emitted by browser src/store/useReconStore.ts
+	browserPayload := map[string]any{
+		"v":              1,
+		"jobId":          "job-e277b3e09a04",
+		"workspaceId":    "ws-test1234",
+		"serverId":       "srv-test1234",
+		"workspaceKeyId": "sha256:abcdef0123456789",
+		"type":           "tool_install",
+		"tool":           "subfinder",
+		"args": map[string]any{
+			"target":  "subfinder",
+			"upgrade": false,
+		},
+		"nonce":     "nonce-browser-structured-01",
+		"issuedAt":  now.Add(-5 * time.Second).Format(time.RFC3339),
+		"expiresAt": now.Add(9 * time.Minute).Format(time.RFC3339),
+	}
+	sig := signP1363(t, priv, browserPayload)
+
+	wireBytes, err := json.Marshal(map[string]any{
+		"payload":   browserPayload,
+		"signature": sig,
+		"alg":       "ES256",
+	})
+	if err != nil {
+		t.Fatalf("marshal wire job: %v", err)
+	}
+
+	var decoded SignedJob
+	if err := json.Unmarshal(wireBytes, &decoded); err != nil {
+		t.Fatalf("expected browser structured SignedJob to unmarshal cleanly, got: %v", err)
+	}
+	if decoded.Payload.Tool != "subfinder" {
+		t.Fatalf("expected tool=subfinder, got %q", decoded.Payload.Tool)
+	}
+	if err := VerifySignedJob(&priv.PublicKey, "ws-test1234", "srv-test1234", &decoded, nonces, now); err != nil {
+		t.Fatalf("expected browser-signed tool_install job to verify cleanly, got: %v", err)
 	}
 }

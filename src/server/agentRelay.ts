@@ -54,7 +54,12 @@ interface PendingJobTracker {
   jobId: string;
   serverId: string;
   signedJob: SignedAgentJob;
+  startedAtMs: number;
   expiresAtMs: number;
+  maxHardDeadlineMs: number;
+  idleTimeoutMs: number;
+  acked: boolean;
+  logCount: number;
   callbacks: AgentJobExecutionCallbacks;
   resolve: (result: AgentJobResultPayload) => void;
   reject: (err: Error) => void;
@@ -303,25 +308,31 @@ export class AgentRelayHub {
     }
 
     return new Promise<AgentJobResultPayload>((resolve, reject) => {
+      const isLongInstall =
+        payload.type === 'tool_install' ||
+        payload.type === 'tool_update' ||
+        payload.type === 'nuclei_templates_update';
+      const baseWaitMs = Math.max(5_000, Math.min(3_600_000, expiresAtMs - now + 60_000));
+      const hardCeilingMs = isLongInstall ? Math.max(baseWaitMs, 15 * 60 * 1000) : baseWaitMs;
+      const idleTimeoutMs = isLongInstall ? 5 * 60 * 1000 : baseWaitMs;
+
       const tracker: PendingJobTracker = {
         jobId: payload.jobId,
         serverId: payload.serverId,
         signedJob,
+        startedAtMs: now,
         expiresAtMs,
+        maxHardDeadlineMs: now + hardCeilingMs,
+        idleTimeoutMs,
+        acked: false,
+        logCount: 0,
         callbacks,
         resolve,
         reject,
         lastAckSeq: 0,
       };
 
-      const maxWaitMs = Math.max(5_000, Math.min(3_600_000, expiresAtMs - now + 60_000));
-      tracker.timeoutTimer = setTimeout(() => {
-        if (this.pendingJobs.has(payload.jobId)) {
-          this.failPendingTracker(tracker, `Job ${payload.jobId} timed out waiting for agent response`);
-        }
-      }, maxWaitMs);
-      tracker.timeoutTimer.unref?.();
-
+      this.armJobWatchdog(tracker);
       this.pendingJobs.set(payload.jobId, tracker);
 
       const active = this.connections.get(payload.serverId);
@@ -333,10 +344,42 @@ export class AgentRelayHub {
           this.failPendingTracker(tracker, 'Server offline job queue is full (max 50 pending jobs)');
           return;
         }
+        tracker.callbacks.onLog?.(
+          'stderr',
+          `Agent "${server.name}" is currently offline — queued job ${payload.jobId} and waiting for reconnect...`,
+          0,
+        );
         q.push(tracker);
         this.offlineQueue.set(payload.serverId, q);
       }
     });
+  }
+
+  private armJobWatchdog(tracker: PendingJobTracker): void {
+    if (tracker.timeoutTimer) clearTimeout(tracker.timeoutTimer);
+    const remainingHardMs = tracker.maxHardDeadlineMs - Date.now();
+    if (remainingHardMs <= 0) {
+      this.failPendingTracker(tracker, this.formatTimeoutMessage(tracker));
+      return;
+    }
+    const waitMs = Math.max(1_000, Math.min(tracker.idleTimeoutMs, remainingHardMs));
+    tracker.timeoutTimer = setTimeout(() => {
+      if (this.pendingJobs.has(tracker.jobId)) {
+        this.failPendingTracker(tracker, this.formatTimeoutMessage(tracker));
+      }
+    }, waitMs);
+    tracker.timeoutTimer.unref?.();
+  }
+
+  private formatTimeoutMessage(tracker: PendingJobTracker): string {
+    const connected = this.isAgentConnected(tracker.serverId);
+    if (!connected) {
+      return `Job ${tracker.jobId} timed out waiting for agent response (agent is offline — verify "sudo systemctl status reconflow-agent" on the server).`;
+    }
+    if (!tracker.acked) {
+      return `Job ${tracker.jobId} timed out waiting for agent acknowledgment (verify agent version matches relay protocol; inspect "sudo journalctl -u reconflow-agent -n 40").`;
+    }
+    return `Job ${tracker.jobId} timed out waiting for agent completion after ${tracker.logCount} log line(s).`;
   }
 
   private dispatchTrackerToAgent(active: ActiveAgentSocket, tracker: PendingJobTracker): void {
@@ -672,7 +715,9 @@ export class AgentRelayHub {
     if (!tracker) return;
 
     if (env.type === 'job_ack') {
+      tracker.acked = true;
       tracker.lastAckSeq = env.seq;
+      this.armJobWatchdog(tracker);
       tracker.callbacks.onAck?.(env.seq);
       return;
     }
@@ -680,6 +725,9 @@ export class AgentRelayHub {
     if (env.type === 'log') {
       const stream = payload.stream === 'stderr' ? 'stderr' : 'stdout';
       const line = typeof payload.line === 'string' ? payload.line : '';
+      tracker.acked = true;
+      tracker.logCount += 1;
+      this.armJobWatchdog(tracker);
       tracker.callbacks.onLog?.(stream, line, env.seq);
       return;
     }
@@ -687,6 +735,8 @@ export class AgentRelayHub {
     if (env.type === 'progress') {
       const pct = typeof payload.percent === 'number' ? payload.percent : null;
       const msg = typeof payload.message === 'string' ? payload.message : '';
+      tracker.acked = true;
+      this.armJobWatchdog(tracker);
       tracker.callbacks.onProgress?.(pct, msg, env.seq);
       return;
     }

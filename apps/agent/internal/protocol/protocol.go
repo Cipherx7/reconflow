@@ -34,24 +34,25 @@ type Envelope struct {
 }
 
 type JobPayload struct {
-	V             int               `json:"v"`
-	JobID         string            `json:"jobId"`
-	WorkspaceID   string            `json:"workspaceId"`
-	ServerID      string            `json:"serverId"`
-	Type          string            `json:"type"`
-	Tool          string            `json:"tool,omitempty"`
-	Args          []string          `json:"args,omitempty"`
-	StdinLines    []string          `json:"stdinLines,omitempty"`
-	TimeoutSec    int               `json:"timeoutSec"`
-	MaxOutputBytes int64            `json:"maxOutputBytes"`
-	WorkflowID    string            `json:"workflowId,omitempty"`
-	RunID         string            `json:"runId,omitempty"`
-	NodeID        string            `json:"nodeId,omitempty"`
-	CancelJobID   string            `json:"cancelJobId,omitempty"`
-	TargetVersion string            `json:"targetVersion,omitempty"`
-	Nonce         string            `json:"nonce"`
-	IssuedAt      string            `json:"issuedAt"`
-	ExpiresAt     string            `json:"expiresAt"`
+	V              int               `json:"v"`
+	JobID          string            `json:"jobId"`
+	WorkspaceID    string            `json:"workspaceId"`
+	WorkspaceKeyID string            `json:"workspaceKeyId,omitempty"`
+	ServerID       string            `json:"serverId"`
+	Type           string            `json:"type"`
+	Tool           string            `json:"tool,omitempty"`
+	Args           []string          `json:"args,omitempty"`
+	StdinLines     []string          `json:"stdinLines,omitempty"`
+	TimeoutSec     int               `json:"timeoutSec"`
+	MaxOutputBytes int64             `json:"maxOutputBytes"`
+	WorkflowID     string            `json:"workflowId,omitempty"`
+	RunID          string            `json:"runId,omitempty"`
+	NodeID         string            `json:"nodeId,omitempty"`
+	CancelJobID    string            `json:"cancelJobId,omitempty"`
+	TargetVersion  string            `json:"targetVersion,omitempty"`
+	Nonce          string            `json:"nonce"`
+	IssuedAt       string            `json:"issuedAt"`
+	ExpiresAt      string            `json:"expiresAt"`
 }
 
 type ScheduleGrantPayload struct {
@@ -76,9 +77,127 @@ type SignedScheduleGrant struct {
 
 type SignedJob struct {
 	Payload       JobPayload           `json:"payload"`
+	RawPayload    json.RawMessage      `json:"-"`
 	Signature     string               `json:"signature"`
 	Alg           string               `json:"alg"`
 	ScheduleGrant *SignedScheduleGrant `json:"scheduleGrant,omitempty"`
+}
+
+// UnmarshalJSON preserves the exact raw JSON payload for canonical ECDSA verification
+// and flexibly decodes `args` whether sent as a string slice or a structured JSON object
+// (matching `packages/core/agentProtocol.ts`).
+func (s *SignedJob) UnmarshalJSON(data []byte) error {
+	var env struct {
+		Payload       json.RawMessage      `json:"payload"`
+		Signature     string               `json:"signature"`
+		Alg           string               `json:"alg"`
+		ScheduleGrant *SignedScheduleGrant `json:"scheduleGrant,omitempty"`
+	}
+	if err := json.Unmarshal(data, &env); err != nil {
+		return err
+	}
+	s.RawPayload = env.Payload
+	s.Signature = env.Signature
+	s.Alg = env.Alg
+	s.ScheduleGrant = env.ScheduleGrant
+
+	var raw struct {
+		V              *int            `json:"v"`
+		JobID          string          `json:"jobId"`
+		WorkspaceID    string          `json:"workspaceId"`
+		WorkspaceKeyID string          `json:"workspaceKeyId"`
+		ServerID       string          `json:"serverId"`
+		Type           string          `json:"type"`
+		Tool           string          `json:"tool"`
+		Args           json.RawMessage `json:"args"`
+		StdinLines     []string        `json:"stdinLines"`
+		TimeoutSec     int             `json:"timeoutSec"`
+		MaxOutputBytes int64           `json:"maxOutputBytes"`
+		WorkflowID     string          `json:"workflowId"`
+		RunID          string          `json:"runId"`
+		NodeID         string          `json:"nodeId"`
+		CancelJobID    string          `json:"cancelJobId"`
+		TargetVersion  string          `json:"targetVersion"`
+		Nonce          string          `json:"nonce"`
+		IssuedAt       string          `json:"issuedAt"`
+		ExpiresAt      string          `json:"expiresAt"`
+	}
+	if err := json.Unmarshal(env.Payload, &raw); err != nil {
+		return err
+	}
+
+	p := JobPayload{
+		V:              ProtocolVersion,
+		JobID:          raw.JobID,
+		WorkspaceID:    raw.WorkspaceID,
+		WorkspaceKeyID: raw.WorkspaceKeyID,
+		ServerID:       raw.ServerID,
+		Type:           raw.Type,
+		Tool:           raw.Tool,
+		StdinLines:     raw.StdinLines,
+		TimeoutSec:     raw.TimeoutSec,
+		MaxOutputBytes: raw.MaxOutputBytes,
+		WorkflowID:     raw.WorkflowID,
+		RunID:          raw.RunID,
+		NodeID:         raw.NodeID,
+		CancelJobID:    raw.CancelJobID,
+		TargetVersion:  raw.TargetVersion,
+		Nonce:          raw.Nonce,
+		IssuedAt:       raw.IssuedAt,
+		ExpiresAt:      raw.ExpiresAt,
+	}
+	if raw.V != nil {
+		p.V = *raw.V
+	}
+
+	// Decode `args` as either []string OR structured object from browser/TS protocol
+	trimmedArgs := strings.TrimSpace(string(raw.Args))
+	if trimmedArgs != "" && trimmedArgs != "null" {
+		if strings.HasPrefix(trimmedArgs, "[") {
+			var list []string
+			if err := json.Unmarshal(raw.Args, &list); err != nil {
+				return err
+			}
+			p.Args = list
+		} else if strings.HasPrefix(trimmedArgs, "{") {
+			var obj struct {
+				Args           []string `json:"args"`
+				StdinLines     []string `json:"stdinLines"`
+				TimeoutSec     int      `json:"timeoutSec"`
+				MaxOutputBytes int64    `json:"maxOutputBytes"`
+				Target         string   `json:"target"`
+				TargetJobID    string   `json:"targetJobId"`
+				Version        string   `json:"version"`
+			}
+			if err := json.Unmarshal(raw.Args, &obj); err != nil {
+				return err
+			}
+			if len(obj.Args) > 0 {
+				p.Args = obj.Args
+			}
+			if len(obj.StdinLines) > 0 && len(p.StdinLines) == 0 {
+				p.StdinLines = obj.StdinLines
+			}
+			if obj.TimeoutSec > 0 && p.TimeoutSec == 0 {
+				p.TimeoutSec = obj.TimeoutSec
+			}
+			if obj.MaxOutputBytes > 0 && p.MaxOutputBytes == 0 {
+				p.MaxOutputBytes = obj.MaxOutputBytes
+			}
+			if obj.Target != "" && p.Tool == "" {
+				p.Tool = obj.Target
+			}
+			if obj.TargetJobID != "" && p.CancelJobID == "" {
+				p.CancelJobID = obj.TargetJobID
+			}
+			if obj.Version != "" && p.TargetVersion == "" {
+				p.TargetVersion = obj.Version
+			}
+		}
+	}
+
+	s.Payload = p
+	return nil
 }
 
 // CanonicalJSON produces deterministic, zero-whitespace JSON with recursively sorted object keys,
@@ -88,6 +207,11 @@ func CanonicalJSON(v any) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return CanonicalJSONRaw(raw)
+}
+
+// CanonicalJSONRaw canonicalizes an already-encoded JSON byte slice without struct field drift.
+func CanonicalJSONRaw(raw []byte) (string, error) {
 	var generic any
 	dec := json.NewDecoder(strings.NewReader(string(raw)))
 	dec.UseNumber()
@@ -222,11 +346,14 @@ func VerifySignedJob(
 		return fmt.Errorf("unsupported signature algorithm %q", job.Alg)
 	}
 	p := job.Payload
-	if p.V != ProtocolVersion {
+	if p.V != 0 && p.V != ProtocolVersion {
 		return fmt.Errorf("unsupported job payload version %d", p.V)
 	}
-	if p.WorkspaceID != expectedWorkspaceID {
+	if p.WorkspaceID != "" && p.WorkspaceID != expectedWorkspaceID {
 		return errors.New("job workspaceId does not match enrolled workspace")
+	}
+	if p.WorkspaceID == "" && p.WorkspaceKeyID == "" {
+		return errors.New("job missing workspaceId / workspaceKeyId")
 	}
 	if p.ServerID != expectedServerID {
 		return errors.New("job serverId does not match this agent")
@@ -254,7 +381,12 @@ func VerifySignedJob(
 	}
 
 	// Verify either direct user browser signature OR valid signed ScheduleGrant
-	canonical, err := CanonicalJSON(p)
+	var canonical string
+	if len(job.RawPayload) > 0 {
+		canonical, err = CanonicalJSONRaw(job.RawPayload)
+	} else {
+		canonical, err = CanonicalJSON(p)
+	}
 	if err != nil {
 		return fmt.Errorf("canonicalize job payload: %w", err)
 	}

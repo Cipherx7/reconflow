@@ -357,6 +357,10 @@ interface ReconStoreState {
       stdinLines?: string[];
       timeoutSec?: number;
       targetVersion?: string;
+      onStart?: (evt: { jobId: string; agentOnline: boolean; ts: string }) => void;
+      onAck?: (evt: { jobId: string; seq: number; ts: string }) => void;
+      onLog?: (evt: { jobId: string; stream: 'stdout' | 'stderr'; line: string; ts: string }) => void;
+      onProgress?: (evt: { jobId: string; percent: number | null; message: string; ts: string }) => void;
     },
   ) => Promise<AgentJobRunResponse>;
   initializeWorkspaceSigningKey: () => Promise<WorkspaceSigningKeyBundle>;
@@ -3552,8 +3556,15 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
                   maxOutputBytes: 25 * 1024 * 1024,
                 }
               : {};
+      const isLongInstall =
+        spec.type === 'tool_install' ||
+        spec.type === 'tool_update' ||
+        spec.type === 'nuclei_templates_update';
+      const ttlMs = isLongInstall ? 9 * 60 * 1000 : 5 * 60 * 1000;
       const jobPayload = {
+        v: 1 as const,
         jobId: generateClientRandomId('job', 6),
+        workspaceId: wsId,
         serverId,
         workspaceKeyId: signingKey.fingerprint,
         type: spec.type,
@@ -3561,9 +3572,142 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
         args: jobArgs,
         nonce: generateJobNonce(),
         issuedAt: new Date(now).toISOString(),
-        expiresAt: new Date(now + 5 * 60 * 1000).toISOString(),
+        expiresAt: new Date(now + ttlMs).toISOString(),
       };
       const signed = await signAgentJob(signingKey.privateKeyCrypto, jobPayload);
+
+      const useStreaming = Boolean(spec.onLog || spec.onAck || spec.onProgress || spec.onStart || isLongInstall);
+      if (useStreaming) {
+        const auth = getAuth();
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/json',
+          Accept: 'text/event-stream',
+          'X-Requested-With': 'ReconFlow',
+          'X-ReconFlow-Tab-Id': CLIENT_TAB_ID,
+          ...(auth.workspaceId ? { 'X-ReconFlow-Workspace': auth.workspaceId } : {}),
+          ...(auth.authVerifier ? { Authorization: `Bearer ${auth.authVerifier}` } : {}),
+        };
+        const resp = await fetch(apiUrl(`/api/servers/${encodeURIComponent(serverId)}/agent-job/stream`), {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(signed),
+        });
+        if (!resp.ok || !resp.body) {
+          const errJson = (await resp.json().catch(() => ({}))) as { error?: string };
+          throw new Error(errJson.error || `Agent job stream rejected (${resp.status})`);
+        }
+        const reader = resp.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        let finalResponse: AgentJobRunResponse | null = null;
+        const collectedLogs: Array<{ stream: 'stdout' | 'stderr'; line: string }> = [];
+
+        const processFrame = (frame: string) => {
+          let sseEventName: string | undefined;
+          const dataLines: string[] = [];
+          for (const rawLine of frame.split('\n')) {
+            const line = rawLine.replace(/\r$/, '');
+            if (line.startsWith('event:')) {
+              sseEventName = line.slice(6).trim();
+            } else if (line.startsWith('data:')) {
+              dataLines.push(line.slice(5).trimStart());
+            }
+          }
+          if (dataLines.length === 0) return;
+          try {
+            const evt = JSON.parse(dataLines.join('\n')) as {
+              event?: string;
+              jobId?: string;
+              agentOnline?: boolean;
+              seq?: number;
+              stream?: 'stdout' | 'stderr';
+              line?: string;
+              percent?: number | null;
+              message?: string;
+              ts?: string;
+              ok?: boolean;
+              latencyMs?: number;
+              result?: AgentJobRunResponse['result'];
+              logs?: Array<{ stream: 'stdout' | 'stderr'; line: string }>;
+              error?: string;
+              server?: ServerRecord | null;
+            };
+            const eventType = evt.event ?? sseEventName;
+            if (eventType === 'start') {
+              spec.onStart?.({
+                jobId: evt.jobId ?? jobPayload.jobId,
+                agentOnline: Boolean(evt.agentOnline),
+                ts: evt.ts ?? new Date().toISOString(),
+              });
+            } else if (eventType === 'ack') {
+              spec.onAck?.({
+                jobId: evt.jobId ?? jobPayload.jobId,
+                seq: evt.seq ?? 0,
+                ts: evt.ts ?? new Date().toISOString(),
+              });
+            } else if (eventType === 'log' && typeof evt.line === 'string') {
+              const stream = evt.stream === 'stderr' ? 'stderr' : 'stdout';
+              collectedLogs.push({ stream, line: evt.line });
+              spec.onLog?.({
+                jobId: evt.jobId ?? jobPayload.jobId,
+                stream,
+                line: evt.line,
+                ts: evt.ts ?? new Date().toISOString(),
+              });
+            } else if (eventType === 'progress') {
+              spec.onProgress?.({
+                jobId: evt.jobId ?? jobPayload.jobId,
+                percent: typeof evt.percent === 'number' ? evt.percent : null,
+                message: evt.message ?? '',
+                ts: evt.ts ?? new Date().toISOString(),
+              });
+            } else if (eventType === 'done') {
+              finalResponse = {
+                ok: Boolean(evt.ok),
+                latencyMs: evt.latencyMs,
+                result: evt.result,
+                logs: evt.logs ?? collectedLogs,
+                error: evt.error,
+                server: evt.server,
+              };
+            }
+          } catch {
+            // ignore malformed SSE chunk
+          }
+        };
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) {
+            buffer += decoder.decode();
+            if (buffer.trim()) {
+              for (const frame of buffer.replace(/\r\n/g, '\n').split('\n\n')) {
+                if (frame.trim()) processFrame(frame);
+              }
+            }
+            break;
+          }
+          buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+          const frames = buffer.split('\n\n');
+          buffer = frames.pop() ?? '';
+          for (const frame of frames) {
+            if (frame.trim()) processFrame(frame);
+          }
+        }
+
+        const resolved: AgentJobRunResponse = finalResponse ?? {
+          ok: false,
+          error: 'Live job stream ended unexpectedly before receiving completion status.',
+          logs: collectedLogs,
+        };
+        if (resolved.server) {
+          set((state) => ({
+            servers: state.servers.map((s) => (s.id === serverId ? resolved.server! : s)),
+          }));
+        }
+        return resolved;
+      }
+
       const res = await apiFetch<AgentJobRunResponse>(
         `/api/servers/${encodeURIComponent(serverId)}/agent-job`,
         { method: 'POST', body: JSON.stringify(signed) },

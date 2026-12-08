@@ -2,9 +2,11 @@ import { useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeft,
   CheckCircle2,
+  ChevronDown,
   Edit3,
   KeyRound,
   Lock,
+  Play,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -13,10 +15,22 @@ import {
   Wrench,
   X,
 } from 'lucide-react';
+import {
+  loadCachedEnrollResponse,
+  loadServerSetupDrafts,
+  removeServerSetupDraft,
+} from '../client/serverSetupDraft';
+import {
+  getResumableServerSetup,
+  type ResumableServerSetup,
+  type ServerSetupDraft,
+  type WizardStep,
+} from '../shared/addServerWizardLogic';
 import { CORE_TOOL_BINARIES } from '../shared/nodes';
 import type { ServerRecord } from '../shared/types';
 import { useReconStore } from '../store/useReconStore';
 import { AddServerWizard } from './AddServerWizard';
+import { LiveInstallTerminal, type LiveTerminalEntry } from './LiveInstallTerminal';
 import { ServerOnboardingWizard } from './ServerOnboardingWizard';
 
 function ServerCredsModal({
@@ -291,6 +305,7 @@ function ServerCredsModal({
 
 export function ServersView() {
   const servers = useReconStore((s) => s.servers);
+  const workspaceId = useReconStore((s) => s.workspaceId);
   const serversHealth = useReconStore((s) => s.serversHealth);
   const workflows = useReconStore((s) => s.workflows);
   const runtimeConfig = useReconStore((s) => s.runtimeConfig);
@@ -314,16 +329,81 @@ export function ServersView() {
   const [addServerWizardOpen, setAddServerWizardOpen] = useState(false);
   const [wizardInitialServer, setWizardInitialServer] = useState<ServerRecord | null>(null);
   const [wizardInitialEnroll, setWizardInitialEnroll] = useState<import('../store/useReconStore').AgentEnrollResponse | null>(null);
+  const [wizardInitialStep, setWizardInitialStep] = useState<WizardStep | undefined>(undefined);
+  const [wizardInitialDraft, setWizardInitialDraft] = useState<ServerSetupDraft | null>(null);
+  const [draftRevision, setDraftRevision] = useState(0);
   const [credsModalOpen, setCredsModalOpen] = useState(false);
   const [editingServer, setEditingServer] = useState<ServerRecord | null>(null);
   const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
   const [busyTool, setBusyTool] = useState<string | null>(null);
+  const [toolStartedAtMs, setToolStartedAtMs] = useState<number | null>(null);
+  const [toolTerminalByServer, setToolTerminalByServer] = useState<Record<string, LiveTerminalEntry[]>>({});
   const [checkingTools, setCheckingTools] = useState(false);
   const [updatingAgent, setUpdatingAgent] = useState(false);
   const [uninstallModalCmd, setUninstallModalCmd] = useState<string | null>(null);
+  const [workflowsDropdownOpen, setWorkflowsDropdownOpen] = useState(false);
+  const [toolsDropdownOpen, setToolsDropdownOpen] = useState(false);
 
   const sshAllowed = Boolean(runtimeConfig?.allowBackendSsh && !runtimeConfig?.publicMode);
   const latestAgentVer = runtimeConfig?.latestAgentVersion ?? '0.1.0';
+
+  const setupDrafts = useMemo(
+    () => loadServerSetupDrafts(workspaceId),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [workspaceId, draftRevision, servers],
+  );
+
+  const resumableByServerId = useMemo(() => {
+    const map: Record<string, ResumableServerSetup> = {};
+    for (const srv of servers) {
+      const res = getResumableServerSetup(srv, setupDrafts[srv.id] ?? null);
+      if (res) map[srv.id] = res;
+    }
+    return map;
+  }, [servers, setupDrafts]);
+
+  const firstResumable = useMemo(() => {
+    const list = Object.values(resumableByServerId);
+    if (list.length === 0) return null;
+    // Prefer a server with an explicit paused draft
+    return list.find((r) => r.fromDraft) ?? list[0] ?? null;
+  }, [resumableByServerId]);
+
+  const openResumeSetup = (srv: ServerRecord, stepOverride?: WizardStep) => {
+    const draft = setupDrafts[srv.id] ?? null;
+    const resumable = resumableByServerId[srv.id] ?? null;
+    const targetStep = stepOverride ?? resumable?.step ?? (srv.agentOnline ? 7 : 4);
+    setSelectedServerId(srv.id);
+    setWizardInitialServer(srv);
+    setWizardInitialEnroll(loadCachedEnrollResponse(srv.id));
+    setWizardInitialDraft(draft);
+    setWizardInitialStep(targetStep);
+    setAddServerWizardOpen(true);
+  };
+
+  const appendServerTerminal = (
+    srvId: string,
+    tool: string,
+    stream: LiveTerminalEntry['stream'],
+    line: string,
+    ts = new Date().toISOString(),
+  ) => {
+    const entry: LiveTerminalEntry = {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      ts,
+      tool,
+      stream,
+      line,
+    };
+    setToolTerminalByServer((prev) => {
+      const existing = prev[srvId] ?? [];
+      const next = [...existing, entry];
+      return {
+        ...prev,
+        [srvId]: next.length > 800 ? next.slice(next.length - 800) : next,
+      };
+    });
+  };
 
   const selectedServer = useMemo(
     () => servers.find((s) => s.id === selectedServerId) ?? servers[0] ?? null,
@@ -401,6 +481,12 @@ export function ServersView() {
   };
 
   const isAgent = selectedServer?.connectionType === 'agent';
+  const selectedResumable = selectedServer ? resumableByServerId[selectedServer.id] ?? null : null;
+  const selectedTerminalEntries = selectedServer ? toolTerminalByServer[selectedServer.id] ?? [] : [];
+  const installedToolCount = selectedServer
+    ? CORE_TOOL_BINARIES.filter((bin) => Boolean(selectedServer.tools[bin]?.installed)).length
+    : 0;
+  const totalToolCount = CORE_TOOL_BINARIES.length;
   const agentUpdateAvailable = Boolean(
     isAgent && selectedServer?.agentVersion && selectedServer.agentVersion !== latestAgentVer,
   );
@@ -436,6 +522,30 @@ export function ServersView() {
         <div className="flex flex-wrap items-center gap-2">
           {isAgent ? (
             <>
+              {selectedResumable ? (
+                <button
+                  type="button"
+                  data-testid="continue-server-setup-btn"
+                  onClick={() => openResumeSetup(selectedServer)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] text-[12.5px] font-medium hover:brightness-105 whitespace-nowrap"
+                >
+                  <Play className="w-3.5 h-3.5" aria-hidden="true" />
+                  Continue setup (Step {selectedResumable.step}/7)
+                </button>
+              ) : (
+                selectedServer.agentMode === 'allow-installs' &&
+                !selectedServer.agentRevokedAt && (
+                  <button
+                    type="button"
+                    data-testid="open-tool-installer-btn"
+                    onClick={() => openResumeSetup(selectedServer, 7)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] text-[12.5px] text-[var(--rf-fg)] hover:border-[var(--rf-accent)] whitespace-nowrap"
+                  >
+                    <Wrench className="w-3.5 h-3.5" aria-hidden="true" />
+                    Install tools
+                  </button>
+                )
+              )}
               <button
                 type="button"
                 disabled={checkingTools}
@@ -454,7 +564,11 @@ export function ServersView() {
                     setCheckingTools(false);
                   }
                 }}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] text-[12.5px] font-medium hover:brightness-105 whitespace-nowrap disabled:opacity-50"
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-[12.5px] font-medium whitespace-nowrap disabled:opacity-50 ${
+                  selectedResumable
+                    ? 'border border-[var(--rf-line)] bg-[var(--rf-bg)] text-[var(--rf-fg)] hover:border-[var(--rf-accent)]'
+                    : 'bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] hover:brightness-105'
+                }`}
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${checkingTools ? 'animate-spin' : ''}`} aria-hidden="true" />
                 Re-run checks
@@ -557,7 +671,10 @@ export function ServersView() {
             type="button"
             onClick={async () => {
               const wasAgent = selectedServer.connectionType === 'agent';
-              await deleteServer(selectedServer.id);
+              const removedId = selectedServer.id;
+              await deleteServer(removedId);
+              removeServerSetupDraft(workspaceId, removedId);
+              setDraftRevision((r) => r + 1);
               setMobileDetailOpen(false);
               if (wasAgent) {
                 setUninstallModalCmd('sudo reconflow-agent uninstall || reconflow-agent uninstall');
@@ -704,94 +821,198 @@ export function ServersView() {
         </div>
       )}
 
-      {/* Workflows Using This Server */}
-      <div className="space-y-2">
-        <div className="font-mono text-[11px] uppercase tracking-wider text-[var(--rf-mut)]">
-          Workflows using this server ({workflowsUsingSelected.length})
-        </div>
-        {workflowsUsingSelected.length === 0 ? (
-          <div className="text-[12px] text-[var(--rf-mut)]">No workflow nodes bound to this server yet.</div>
-        ) : (
-          <div className="flex flex-wrap gap-2">
-            {workflowsUsingSelected.map((wf) => (
-              <button
-                key={wf.id}
-                type="button"
-                onClick={() => void openWorkflow(wf.id, 'graph')}
-                className="px-2.5 py-1 rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] font-mono text-[12px] text-[var(--rf-fg)] hover:border-[var(--rf-accent)]"
-              >
-                {wf.name}
-              </button>
-            ))}
+      {/* Workflows Using This Server (Collapsible Dropdown) */}
+      <div className="rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] overflow-hidden">
+        <button
+          type="button"
+          aria-expanded={workflowsDropdownOpen}
+          data-testid="server-workflows-dropdown-btn"
+          onClick={() => setWorkflowsDropdownOpen((open) => !open)}
+          className="w-full px-3.5 py-2.5 flex items-center justify-between gap-3 text-left hover:bg-[var(--rf-panel)]/60 transition-colors focus-visible:outline-2 focus-visible:outline-[var(--rf-accent)]"
+        >
+          <span className="font-mono text-[11px] uppercase tracking-wider text-[var(--rf-mut)]">
+            Workflows using this server{' '}
+            <span className={workflowsUsingSelected.length > 0 ? 'text-[var(--rf-fg)]' : 'text-[var(--rf-mut)]'}>
+              ({workflowsUsingSelected.length})
+            </span>
+          </span>
+          <ChevronDown
+            className={`w-4 h-4 text-[var(--rf-mut)] shrink-0 transition-transform duration-150 ${
+              workflowsDropdownOpen ? 'rotate-0' : '-rotate-90'
+            }`}
+            aria-hidden="true"
+          />
+        </button>
+        {workflowsDropdownOpen && (
+          <div
+            data-testid="server-workflows-dropdown-body"
+            className="px-3.5 pb-3.5 pt-2.5 border-t border-[var(--rf-line)]/70"
+          >
+            {workflowsUsingSelected.length === 0 ? (
+              <div className="text-[12px] text-[var(--rf-mut)]">No workflow nodes bound to this server yet.</div>
+            ) : (
+              <div className="flex flex-wrap gap-2">
+                {workflowsUsingSelected.map((wf) => (
+                  <button
+                    key={wf.id}
+                    type="button"
+                    onClick={() => void openWorkflow(wf.id, 'graph')}
+                    className="px-2.5 py-1 rounded-md border border-[var(--rf-line)] bg-[var(--rf-panel)] font-mono text-[12px] text-[var(--rf-fg)] hover:border-[var(--rf-accent)]"
+                  >
+                    {wf.name}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
         )}
       </div>
 
-      {/* Installed Tools Matrix */}
-      <div>
-        <div className="flex items-center justify-between mb-2.5">
-          <span className="font-mono text-[11px] uppercase tracking-wider text-[var(--rf-mut)]">
-            Installed tools &amp; cached versions
+      {/* Installed Tools & Cached Versions (Collapsible Dropdown) */}
+      <div className="rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] overflow-hidden">
+        <button
+          type="button"
+          aria-expanded={toolsDropdownOpen}
+          data-testid="server-tools-dropdown-btn"
+          onClick={() => setToolsDropdownOpen((open) => !open)}
+          className="w-full px-3.5 py-2.5 flex items-center justify-between gap-3 text-left hover:bg-[var(--rf-panel)]/60 transition-colors focus-visible:outline-2 focus-visible:outline-[var(--rf-accent)]"
+        >
+          <span className="font-mono text-[11px] uppercase tracking-wider text-[var(--rf-mut)] flex flex-wrap items-center gap-x-2 gap-y-0.5">
+            <span>Installed tools &amp; cached versions</span>
+            <span
+              className={`normal-case tracking-normal tabular-nums ${
+                installedToolCount > 0 ? 'text-[var(--rf-ok)]' : 'text-[var(--rf-mut)]'
+              }`}
+            >
+              ({installedToolCount}/{totalToolCount}) tools installed
+            </span>
           </span>
-        </div>
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
-          {CORE_TOOL_BINARIES.map((bin) => {
-            const info = selectedServer.tools[bin];
-            const installed = Boolean(info?.installed);
-            const canAgentInstall = !isAgent || selectedServer.agentMode === 'allow-installs';
-            return (
-              <div
-                key={bin}
-                className="rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-3 py-2 flex items-center justify-between gap-2"
-              >
-                <div className="min-w-0">
-                  <div className="font-mono text-[12.5px] font-medium text-[var(--rf-fg)] flex items-center gap-1.5">
-                    {installed ? (
-                      <CheckCircle2 className="w-3.5 h-3.5 text-[var(--rf-ok)] shrink-0" aria-hidden="true" />
-                    ) : (
-                      <Wrench className="w-3.5 h-3.5 text-[var(--rf-mut)] shrink-0" aria-hidden="true" />
-                    )}
-                    <span>{bin}</span>
-                  </div>
-                  <div className={`font-mono text-[11px] mt-0.5 ${installed ? 'text-[var(--rf-ok)]' : 'text-[var(--rf-mut)]'}`}>
-                    {installed ? info?.version ?? 'installed' : 'not installed'}
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  disabled={busyTool === bin || !canAgentInstall}
-                  title={!canAgentInstall ? 'Agent is in recon-only mode' : undefined}
-                  onClick={async () => {
-                    setBusyTool(bin);
-                    try {
-                      if (isAgent) {
-                        const res = await runSignedAgentJob(selectedServer.id, {
-                          type: installed ? 'tool_update' : 'tool_install',
-                          tool: bin as import('../../packages/core/agentProtocol').AllowlistedTool,
-                          timeoutSec: 300,
-                        });
-                        if (res.ok) {
-                          setToast({ kind: 'ok', message: `Installed / updated ${bin} via signed agent job.` });
-                        } else {
-                          setToast({ kind: 'err', message: res.error || `Failed to install ${bin}` });
+          <div className="flex items-center gap-2 shrink-0">
+            {busyTool && (
+              <span className="font-mono text-[10.5px] text-[var(--rf-accent)]">
+                installing {busyTool}...
+              </span>
+            )}
+            <ChevronDown
+              className={`w-4 h-4 text-[var(--rf-mut)] transition-transform duration-150 ${
+                toolsDropdownOpen ? 'rotate-0' : '-rotate-90'
+              }`}
+              aria-hidden="true"
+            />
+          </div>
+        </button>
+
+        {toolsDropdownOpen && (
+          <div
+            data-testid="server-tools-dropdown-body"
+            className="px-3.5 pb-3.5 pt-3 border-t border-[var(--rf-line)]/70"
+          >
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+              {CORE_TOOL_BINARIES.map((bin) => {
+                const info = selectedServer.tools[bin];
+                const installed = Boolean(info?.installed);
+                const canAgentInstall = !isAgent || selectedServer.agentMode === 'allow-installs';
+                return (
+                  <div
+                    key={bin}
+                    className="rounded-md border border-[var(--rf-line)] bg-[var(--rf-panel)] px-3 py-2 flex items-center justify-between gap-2"
+                  >
+                    <div className="min-w-0">
+                      <div className="font-mono text-[12.5px] font-medium text-[var(--rf-fg)] flex items-center gap-1.5">
+                        {installed ? (
+                          <CheckCircle2 className="w-3.5 h-3.5 text-[var(--rf-ok)] shrink-0" aria-hidden="true" />
+                        ) : (
+                          <Wrench className="w-3.5 h-3.5 text-[var(--rf-mut)] shrink-0" aria-hidden="true" />
+                        )}
+                        <span>{bin}</span>
+                      </div>
+                      <div className={`font-mono text-[11px] mt-0.5 ${installed ? 'text-[var(--rf-ok)]' : 'text-[var(--rf-mut)]'}`}>
+                        {installed ? info?.version ?? 'installed' : 'not installed'}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={busyTool === bin || !canAgentInstall}
+                      title={!canAgentInstall ? 'Agent is in recon-only mode' : undefined}
+                      onClick={async () => {
+                        const srvId = selectedServer.id;
+                        setBusyTool(bin);
+                        setToolStartedAtMs(Date.now());
+                        try {
+                          if (isAgent) {
+                            appendServerTerminal(srvId, bin, 'system', `Signing & dispatching ${installed ? 'tool_update' : 'tool_install'} for ${bin}...`);
+                            const res = await runSignedAgentJob(srvId, {
+                              type: installed ? 'tool_update' : 'tool_install',
+                              tool: bin as import('../../packages/core/agentProtocol').AllowlistedTool,
+                              timeoutSec: 540,
+                              onStart: (evt) => {
+                                appendServerTerminal(
+                                  srvId,
+                                  bin,
+                                  evt.agentOnline ? 'system' : 'stderr',
+                                  evt.agentOnline
+                                    ? `Job ${evt.jobId} dispatched to agent...`
+                                    : `Job ${evt.jobId} queued — agent appears offline, waiting for reconnect...`,
+                                  evt.ts,
+                                );
+                              },
+                              onAck: (evt) => {
+                                appendServerTerminal(srvId, bin, 'system', `Agent acknowledged job ${evt.jobId} — streaming output...`, evt.ts);
+                              },
+                              onLog: (evt) => {
+                                appendServerTerminal(srvId, bin, evt.stream, evt.line, evt.ts);
+                              },
+                            });
+                            if (res.ok) {
+                              const secs = res.latencyMs ? `${(res.latencyMs / 1000).toFixed(1)}s` : 'done';
+                              appendServerTerminal(srvId, bin, 'ok', `Installed / updated ${bin} cleanly (${secs}).`);
+                              setToast({ kind: 'ok', message: `Installed / updated ${bin} via signed agent job.` });
+                            } else {
+                              const errText = res.error || `Failed to install ${bin}`;
+                              appendServerTerminal(srvId, bin, 'err', `ERROR: ${errText}`);
+                              setToast({ kind: 'err', message: errText });
+                            }
+                          } else {
+                            await updateServerTool(srvId, bin);
+                          }
+                        } catch (err) {
+                          const errText = err instanceof Error ? err.message : `Failed to install ${bin}`;
+                          if (isAgent) appendServerTerminal(srvId, bin, 'err', `ERROR: ${errText}`);
+                          setToast({ kind: 'err', message: errText });
+                        } finally {
+                          setBusyTool(null);
+                          setToolStartedAtMs(null);
                         }
-                      } else {
-                        await updateServerTool(selectedServer.id, bin);
-                      }
-                    } catch (err) {
-                      setToast({ kind: 'err', message: err instanceof Error ? err.message : `Failed to install ${bin}` });
-                    } finally {
-                      setBusyTool(null);
-                    }
-                  }}
-                  className="px-2 py-1 rounded border border-[var(--rf-line)] text-[11px] text-[var(--rf-mut)] hover:text-[var(--rf-fg)] hover:border-[var(--rf-accent)] shrink-0 disabled:opacity-40"
-                >
-                  {busyTool === bin ? '...' : installed ? 'Update' : 'Install'}
-                </button>
+                      }}
+                      className="px-2 py-1 rounded border border-[var(--rf-line)] text-[11px] text-[var(--rf-mut)] hover:text-[var(--rf-fg)] hover:border-[var(--rf-accent)] shrink-0 disabled:opacity-40"
+                    >
+                      {busyTool === bin ? '...' : installed ? 'Update' : 'Install'}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* Inline Live Tool Install Terminal when installing/updating from Server Detail */}
+            {isAgent && (selectedTerminalEntries.length > 0 || Boolean(busyTool)) && (
+              <div className="mt-3">
+                <LiveInstallTerminal
+                  entries={selectedTerminalEntries}
+                  activeTool={busyTool}
+                  isRunning={Boolean(busyTool)}
+                  startedAtMs={toolStartedAtMs}
+                  onClear={() =>
+                    setToolTerminalByServer((prev) => ({
+                      ...prev,
+                      [selectedServer.id]: [],
+                    }))
+                  }
+                  testId="server-tool-live-terminal"
+                />
               </div>
-            );
-          })}
-        </div>
+            )}
+          </div>
+        )}
       </div>
     </div>
   ) : null;
@@ -825,6 +1046,8 @@ export function ServersView() {
             onClick={() => {
               setWizardInitialServer(null);
               setWizardInitialEnroll(null);
+              setWizardInitialStep(undefined);
+              setWizardInitialDraft(null);
               setAddServerWizardOpen(true);
             }}
             data-testid="add-server-btn"
@@ -835,6 +1058,36 @@ export function ServersView() {
           </button>
         </div>
       </div>
+
+      {/* Paused / Unfinished Setup Resume Bar */}
+      {firstResumable && !addServerWizardOpen && (
+        <div
+          data-testid="continue-setup-banner"
+          className="shrink-0 px-6 py-2.5 border-b border-[var(--rf-warn)]/35 bg-[var(--rf-warn)]/[0.08] flex flex-wrap items-center justify-between gap-3"
+        >
+          <div className="flex items-center gap-2.5 min-w-0 text-[12.5px]">
+            <span className="w-2 h-2 rounded-full bg-[var(--rf-warn)] shrink-0" aria-hidden="true" />
+            <span className="font-medium text-[var(--rf-fg)] truncate">
+              Setup incomplete for <code className="font-mono">{firstResumable.serverName}</code>
+            </span>
+            <span className="font-mono text-[11.5px] text-[var(--rf-mut)] truncate hidden sm:inline">
+              · Step {firstResumable.step}/7 ({firstResumable.stepTitle}) — {firstResumable.reason}
+            </span>
+          </div>
+          <button
+            type="button"
+            data-testid="continue-setup-banner-btn"
+            onClick={() => {
+              const targetSrv = servers.find((s) => s.id === firstResumable.serverId);
+              if (targetSrv) openResumeSetup(targetSrv);
+            }}
+            className="inline-flex items-center gap-1.5 px-3 py-1 rounded-md bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] text-[12px] font-medium hover:brightness-105 whitespace-nowrap shrink-0"
+          >
+            <Play className="w-3 h-3" aria-hidden="true" />
+            Continue setup
+          </button>
+        </div>
+      )}
 
       {/* Empty State vs Master-Detail Split */}
       {servers.length === 0 ? (
@@ -887,6 +1140,7 @@ export function ServersView() {
           >
             {servers.map((srv) => {
               const active = selectedServer?.id === srv.id;
+              const resumable = resumableByServerId[srv.id] ?? null;
               return (
                 <button
                   key={srv.id}
@@ -915,6 +1169,11 @@ export function ServersView() {
                   <div className="mt-1 font-mono text-[11.5px] text-[var(--rf-mut)] truncate">
                     {formatServerSubtitle(srv)}
                   </div>
+                  {resumable && (
+                    <div className="mt-1 font-mono text-[10.5px] text-[var(--rf-warn)] truncate">
+                      Setup paused · Step {resumable.step}/7
+                    </div>
+                  )}
                 </button>
               );
             })}
@@ -957,10 +1216,15 @@ export function ServersView() {
         <AddServerWizard
           initialServer={wizardInitialServer}
           initialEnroll={wizardInitialEnroll}
+          initialStep={wizardInitialStep}
+          initialDraft={wizardInitialDraft}
           onClose={() => {
             setAddServerWizardOpen(false);
             setWizardInitialServer(null);
             setWizardInitialEnroll(null);
+            setWizardInitialStep(undefined);
+            setWizardInitialDraft(null);
+            setDraftRevision((r) => r + 1);
           }}
         />
       )}

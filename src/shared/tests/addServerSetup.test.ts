@@ -11,7 +11,9 @@ import {
 import {
   canNavigateToStep,
   getLockedStepReason,
+  getResumableServerSetup,
   getWizardStepStatus,
+  type ServerSetupDraft,
   type WizardProgressSnapshot,
 } from '../addServerWizardLogic';
 import { buildRuntimePublicConfig, loadAndValidateConfig } from '../../server/config';
@@ -257,4 +259,124 @@ test('server.ts checks workspace trust key before consuming enroll token and doc
     assert.match(content, /crypto\.subtle/, `${relDoc} must explain browser WebCrypto Secure Context requirement`);
     assert.match(content, /ssh -L/, `${relDoc} must document the SSH tunnel workaround for plain-HTTP LAN hosts`);
   }
+});
+
+test('getResumableServerSetup detects paused wizard drafts, auto-advances on agent connect, and respects completed state', () => {
+  const baseDraft: ServerSetupDraft = {
+    serverId: 'srv-1',
+    serverName: 'test-vps',
+    step: 4,
+    completed: false,
+    agentMode: 'allow-installs',
+    preflightSkipped: true,
+    permissionsConfirmed: true,
+    installCommandCopied: true,
+    connectionTestPassed: false,
+    connectionTestSkipped: false,
+    customServerUrl: null,
+    updatedAt: new Date().toISOString(),
+  };
+
+  // Closed mid-setup on Step 4 while still waiting for enrollment -> resumes on Step 4
+  const pausedStep4 = getResumableServerSetup(
+    { id: 'srv-1', name: 'test-vps', connectionType: 'agent', status: 'onboarding', agentOnline: false },
+    baseDraft,
+  );
+  assert.ok(pausedStep4);
+  assert.equal(pausedStep4.step, 4);
+  assert.equal(pausedStep4.fromDraft, true);
+
+  // Agent connects while wizard was closed -> auto-advances to Step 6 (Test connection)
+  const autoAdvanced = getResumableServerSetup(
+    {
+      id: 'srv-1',
+      name: 'test-vps',
+      connectionType: 'agent',
+      status: 'online',
+      agentOnline: true,
+      agentPublicKey: 'pk',
+      onboarded: false,
+    },
+    baseDraft,
+  );
+  assert.ok(autoAdvanced);
+  assert.equal(autoAdvanced.step, 6);
+
+  // Closed on Step 7 while installing tools -> resumes directly on Step 7
+  const pausedStep7 = getResumableServerSetup(
+    {
+      id: 'srv-1',
+      name: 'test-vps',
+      connectionType: 'agent',
+      status: 'online',
+      agentOnline: true,
+      agentPublicKey: 'pk',
+      onboarded: true,
+      agentMode: 'allow-installs',
+    },
+    { ...baseDraft, step: 7, connectionTestPassed: true },
+  );
+  assert.ok(pausedStep7);
+  assert.equal(pausedStep7.step, 7);
+
+  // Completed draft on online server -> no longer shows Continue setup
+  const done = getResumableServerSetup(
+    {
+      id: 'srv-1',
+      name: 'test-vps',
+      connectionType: 'agent',
+      status: 'online',
+      agentOnline: true,
+      agentPublicKey: 'pk',
+      onboarded: true,
+      agentMode: 'allow-installs',
+      tools: { subfinder: { installed: true } },
+    },
+    { ...baseDraft, step: 7, completed: true, connectionTestPassed: true },
+  );
+  assert.equal(done, null);
+
+  // Heuristic fallback when no draft exists: online allow-installs server with 0 tools -> Step 7
+  const noToolsFallback = getResumableServerSetup(
+    {
+      id: 'srv-2',
+      name: 'fresh-box',
+      connectionType: 'agent',
+      status: 'online',
+      agentOnline: true,
+      agentPublicKey: 'pk',
+      onboarded: true,
+      agentMode: 'allow-installs',
+      tools: {},
+    },
+    null,
+  );
+  assert.ok(noToolsFallback);
+  assert.equal(noToolsFallback.step, 7);
+  assert.equal(noToolsFallback.fromDraft, false);
+
+  // SSH and revoked servers never show agent Continue setup
+  assert.equal(getResumableServerSetup({ id: 'srv-3', name: 'ssh', connectionType: 'ssh' }, null), null);
+  assert.equal(
+    getResumableServerSetup(
+      { id: 'srv-4', name: 'revoked', connectionType: 'agent', agentRevokedAt: new Date().toISOString() },
+      baseDraft,
+    ),
+    null,
+  );
+});
+
+test('server.ts streams live agent-job SSE logs, persists installed tools, and nginx disables buffering for agent-job/stream', () => {
+  const serverSource = fs.readFileSync(path.join(ROOT_DIR, 'server.ts'), 'utf8');
+  assert.match(serverSource, /app\.post\('\/api\/servers\/:id\/agent-job\/stream'/);
+  assert.match(serverSource, /X-Accel-Buffering', 'no'/);
+  assert.match(serverSource, /jobType === 'tool_install' \|\| jobType === 'tool_update'/);
+
+  const nginx = fs.readFileSync(path.join(ROOT_DIR, 'deploy/docker/nginx-reconflow.conf.example'), 'utf8');
+  assert.match(nginx, /agent-job\)\/stream/);
+
+  const goInstaller = fs.readFileSync(path.join(ROOT_DIR, 'apps/agent/internal/installer/installer.go'), 'utf8');
+  assert.match(goInstaller, /func runStreamingCommand/);
+  assert.match(goInstaller, /UV_TOOL_BIN_DIR=/);
+  assert.match(goInstaller, /GOCACHE=/);
 });

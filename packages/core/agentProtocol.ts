@@ -109,7 +109,9 @@ export const AgentUpdateArgsSchema = z.object({
 });
 
 export const AgentJobPayloadSchema = z.object({
+  v: z.literal(RELAY_PROTOCOL_VERSION).optional(),
   jobId: z.string().regex(/^[a-zA-Z0-9_-]{6,128}$/),
+  workspaceId: z.string().min(3).max(128).optional(),
   serverId: z.string().regex(/^[a-zA-Z0-9_-]{4,128}$/),
   workspaceKeyId: z.string().min(8).max(128),
   type: z.enum(ALLOWLISTED_JOB_TYPES),

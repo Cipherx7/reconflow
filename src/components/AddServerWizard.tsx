@@ -23,12 +23,19 @@ import {
 } from 'lucide-react';
 import type { AllowlistedTool } from '../../packages/core/agentProtocol';
 import { isSubtleCryptoAvailable } from '../client/cryptoVault';
+import {
+  loadCachedEnrollResponse,
+  markServerSetupCompleted,
+  saveCachedEnrollResponse,
+  saveServerSetupDraft,
+} from '../client/serverSetupDraft';
 import { formatShortFingerprint } from '../client/signingVault';
 import {
   canNavigateToStep,
   getLockedStepReason,
   getWizardStepStatus,
   WIZARD_STEPS,
+  type ServerSetupDraft,
   type WizardProgressSnapshot,
   type WizardStep,
   type WizardStepStatus,
@@ -39,6 +46,7 @@ import {
 } from '../shared/serverReachability';
 import type { ServerRecord, ServerSystemFamily } from '../shared/types';
 import { useReconStore, type AgentEnrollResponse } from '../store/useReconStore';
+import { LiveInstallTerminal, type LiveTerminalEntry } from './LiveInstallTerminal';
 import { ServerReachabilityPanel } from './ServerReachabilityPanel';
 
 type SystemChoice = 'linux' | 'windows' | 'macos' | 'unknown';
@@ -139,10 +147,14 @@ function stepStatusCaption(status: WizardStepStatus): string {
 export function AddServerWizard({
   initialServer,
   initialEnroll,
+  initialStep,
+  initialDraft,
   onClose,
 }: {
   initialServer?: ServerRecord | null;
   initialEnroll?: AgentEnrollResponse | null;
+  initialStep?: WizardStep;
+  initialDraft?: ServerSetupDraft | null;
   onClose: () => void;
 }) {
   const createAgentServer = useReconStore((s) => s.createAgentServer);
@@ -150,32 +162,50 @@ export function AddServerWizard({
   const subscribeAgentStatus = useReconStore((s) => s.subscribeAgentStatus);
   const runSignedAgentJob = useReconStore((s) => s.runSignedAgentJob);
   const initializeWorkspaceSigningKey = useReconStore((s) => s.initializeWorkspaceSigningKey);
+  const workspaceId = useReconStore((s) => s.workspaceId);
   const servers = useReconStore((s) => s.servers);
   const workspaceSigningKey = useReconStore((s) => s.workspaceSigningKey);
   const runtimeConfig = useReconStore((s) => s.runtimeConfig);
   const setToast = useReconStore((s) => s.setToast);
   const [initializingKey, setInitializingKey] = useState(false);
 
-  const [step, setStep] = useState<WizardStep>(initialEnroll ? 4 : 1);
-  const [name, setName] = useState(initialServer?.name ?? '');
-  const [systemChoice, setSystemChoice] = useState<SystemChoice>('linux');
-  const [linuxDistro, setLinuxDistro] = useState<ServerSystemFamily>('ubuntu');
+  const resolvedInitialServerId = initialServer?.id ?? initialEnroll?.server.id ?? initialDraft?.serverId ?? null;
+  const cachedEnroll = useMemo(
+    () => (initialEnroll ?? (resolvedInitialServerId ? loadCachedEnrollResponse(resolvedInitialServerId) : null)),
+    [initialEnroll, resolvedInitialServerId],
+  );
+
+  const defaultStep: WizardStep = initialStep ?? initialDraft?.step ?? (initialEnroll ? 4 : 1);
+  const [step, setStep] = useState<WizardStep>(defaultStep);
+  const [name, setName] = useState(initialServer?.name ?? initialDraft?.serverName ?? '');
+  const [systemChoice, setSystemChoice] = useState<SystemChoice>(initialDraft?.systemChoice ?? 'linux');
+  const [linuxDistro, setLinuxDistro] = useState<ServerSystemFamily>(
+    (initialDraft?.linuxDistro as ServerSystemFamily | undefined) ?? 'ubuntu',
+  );
   const [tags, setTags] = useState(initialServer ? initialServer.tags.join(', ') : '');
   const [agentMode, setAgentMode] = useState<'recon-only' | 'allow-installs'>(
-    initialServer?.agentMode ?? 'recon-only',
+    initialServer?.agentMode ?? initialDraft?.agentMode ?? 'recon-only',
   );
 
   // Explicit, truthful progress tracking (never inferred from step number!)
-  const [preflightSkipped, setPreflightSkipped] = useState(false);
-  const [permissionsConfirmed, setPermissionsConfirmed] = useState<boolean>(Boolean(initialEnroll));
-  const [installCommandCopied, setInstallCommandCopied] = useState(false);
-  const [connectionTestSkipped, setConnectionTestSkipped] = useState(false);
+  const [preflightSkipped, setPreflightSkipped] = useState<boolean>(
+    initialDraft?.preflightSkipped ?? Boolean(initialStep && initialStep >= 3 && !initialServer?.preflightReport),
+  );
+  const [permissionsConfirmed, setPermissionsConfirmed] = useState<boolean>(
+    initialDraft?.permissionsConfirmed ?? Boolean(initialEnroll || (initialStep && initialStep >= 4)),
+  );
+  const [installCommandCopied, setInstallCommandCopied] = useState<boolean>(
+    initialDraft?.installCommandCopied ?? Boolean(initialServer?.agentPublicKey || initialServer?.agentOnline),
+  );
+  const [connectionTestSkipped, setConnectionTestSkipped] = useState<boolean>(
+    initialDraft?.connectionTestSkipped ?? Boolean(initialStep === 7 && !initialServer?.onboarded),
+  );
 
   // Custom reachable server URL override for self-hosted private / loopback setups
-  const [customServerUrl, setCustomServerUrl] = useState<string | null>(null);
+  const [customServerUrl, setCustomServerUrl] = useState<string | null>(initialDraft?.customServerUrl ?? null);
 
-  const [enrollData, setEnrollData] = useState<AgentEnrollResponse | null>(initialEnroll ?? null);
-  const [serverId, setServerId] = useState<string | null>(initialServer?.id ?? initialEnroll?.server.id ?? null);
+  const [enrollData, setEnrollData] = useState<AgentEnrollResponse | null>(cachedEnroll);
+  const [serverId, setServerId] = useState<string | null>(resolvedInitialServerId);
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -184,7 +214,7 @@ export function AddServerWizard({
 
   // Live agent connection & countdown state
   const [liveState, setLiveState] = useState<'waiting' | 'connected' | 'authenticated' | 'disconnected' | 'revoked'>(
-    initialServer?.agentOnline ? 'authenticated' : 'waiting',
+    initialServer?.agentOnline || initialServer?.status === 'online' ? 'authenticated' : 'waiting',
   );
   const [secondsLeft, setSecondsLeft] = useState<number>(900);
 
@@ -198,12 +228,52 @@ export function AddServerWizard({
     hostname: string;
     agentVersion: string;
     error?: string;
-  } | null>(null);
+  } | null>(() => {
+    if (initialDraft?.connectionTestPassed || initialServer?.onboarded) {
+      return {
+        ok: true,
+        latencyMs: initialServer?.latencyMs ?? 15,
+        osInfo: initialServer?.osInfo ?? 'Linux',
+        arch: initialServer?.arch ?? 'amd64',
+        hostname: initialServer?.agentHostname ?? initialServer?.name ?? 'host',
+        agentVersion: initialServer?.agentVersion ?? '0.1.0',
+      };
+    }
+    return null;
+  });
 
-  // Step 7 Tool Install state
-  const [selectedTools, setSelectedTools] = useState<AllowlistedTool[]>(['subfinder', 'httpx', 'nuclei', 'gau']);
+  // Step 7 Tool Install state & live terminal stream
+  const [selectedTools, setSelectedTools] = useState<AllowlistedTool[]>(() => {
+    const saved = initialDraft?.selectedTools;
+    if (saved && saved.length > 0) {
+      return saved.filter((t): t is AllowlistedTool => INSTALLABLE_TOOLS.some((item) => item.id === t));
+    }
+    return ['subfinder', 'httpx', 'nuclei', 'gau'];
+  });
   const [toolStates, setToolStates] = useState<Record<string, ToolInstallState>>({});
   const [installingTools, setInstallingTools] = useState(false);
+  const [activeInstallTool, setActiveInstallTool] = useState<string | null>(null);
+  const [installStartedAtMs, setInstallStartedAtMs] = useState<number | null>(null);
+  const [terminalEntries, setTerminalEntries] = useState<LiveTerminalEntry[]>([]);
+
+  const appendTerminalEntry = (
+    tool: string,
+    stream: LiveTerminalEntry['stream'],
+    line: string,
+    ts = new Date().toISOString(),
+  ) => {
+    const entry: LiveTerminalEntry = {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      ts,
+      tool,
+      stream,
+      line,
+    };
+    setTerminalEntries((prev) => {
+      const next = [...prev, entry];
+      return next.length > 1200 ? next.slice(next.length - 1200) : next;
+    });
+  };
 
   const currentServer = useMemo(
     () => (serverId ? servers.find((s) => s.id === serverId) ?? enrollData?.server ?? null : null),
@@ -321,14 +391,104 @@ export function AddServerWizard({
     ],
   );
 
-  // Escape key closes modal when not actively running a tool install
+  // Persist resumable setup draft automatically once a server record exists
+  useEffect(() => {
+    if (!serverId) return;
+    saveServerSetupDraft(workspaceId, {
+      serverId,
+      serverName: currentServer?.name ?? name.trim() ?? 'server',
+      step,
+      completed: false,
+      systemChoice,
+      linuxDistro,
+      agentMode,
+      preflightSkipped,
+      permissionsConfirmed,
+      installCommandCopied,
+      connectionTestPassed: Boolean(testResult?.ok),
+      connectionTestSkipped,
+      customServerUrl,
+      selectedTools,
+      updatedAt: new Date().toISOString(),
+    });
+  }, [
+    workspaceId,
+    serverId,
+    currentServer?.name,
+    name,
+    step,
+    systemChoice,
+    linuxDistro,
+    agentMode,
+    preflightSkipped,
+    permissionsConfirmed,
+    installCommandCopied,
+    testResult?.ok,
+    connectionTestSkipped,
+    customServerUrl,
+    selectedTools,
+  ]);
+
+  // Cache live enrollData in sessionStorage so closing & resuming Steps 4–5 preserves the token
+  useEffect(() => {
+    if (serverId && enrollData) {
+      saveCachedEnrollResponse(serverId, enrollData);
+    }
+  }, [serverId, enrollData]);
+
+  // When resuming on Step 2 or Step 4 without an active enroll token, generate one automatically
+  useEffect(() => {
+    if (!serverId || enrollData || busy || agentAuthenticated) return;
+    if (step !== 2 && step !== 4) return;
+    let cancelled = false;
+    setBusy(true);
+    void regenerateAgentEnrollToken(serverId, agentMode)
+      .then((fresh) => {
+        if (!cancelled) setEnrollData(fresh);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setErrorMsg(err instanceof Error ? err.message : 'Failed to load enrollment command');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setBusy(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [serverId, enrollData, busy, agentAuthenticated, step, agentMode, regenerateAgentEnrollToken]);
+
+  const handleClosePaused = () => {
+    if (serverId && step < 7) {
+      setToast({
+        kind: 'info',
+        message: `Setup paused at Step ${step} of 7 — click "Continue setup" on the Servers page anytime to resume.`,
+      });
+    } else if (serverId && installingTools) {
+      setToast({
+        kind: 'info',
+        message: 'Setup minimized — click "Continue setup" on the Servers page to resume tool setup.',
+      });
+    }
+    onClose();
+  };
+
+  const handleFinishSetup = () => {
+    if (serverId) {
+      markServerSetupCompleted(workspaceId, serverId);
+    }
+    onClose();
+  };
+
+  // Escape key closes modal cleanly and keeps draft resumable
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !busy && !installingTools) onClose();
+      if (e.key === 'Escape' && !busy) handleClosePaused();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [busy, installingTools, onClose]);
+  }, [busy, serverId, step, installingTools]);
 
   // Live SSE subscription once a server record exists
   useEffect(() => {
@@ -493,41 +653,89 @@ export function AddServerWizard({
 
   const runSingleToolInstall = async (tool: AllowlistedTool) => {
     if (!serverId) return;
+    setActiveInstallTool(tool);
+    setInstallStartedAtMs(Date.now());
+    const startLine = `Signing & dispatching tool_install job for ${tool}...`;
+    appendTerminalEntry(tool, 'system', startLine);
     setToolStates((prev) => ({
       ...prev,
-      [tool]: { status: 'running', logs: [`Signing tool_install job for ${tool}...`] },
+      [tool]: { status: 'running', logs: [startLine] },
     }));
+
+    const streamedLines: string[] = [startLine];
     try {
       const res = await runSignedAgentJob(serverId, {
         type: 'tool_install',
         tool,
-        timeoutSec: 300,
+        timeoutSec: 540,
+        onStart: (evt) => {
+          const msg = evt.agentOnline
+            ? `Job ${evt.jobId} dispatched to agent (waiting for acknowledgment)...`
+            : `Job ${evt.jobId} queued — agent appears offline, waiting for reconnect...`;
+          streamedLines.push(msg);
+          appendTerminalEntry(tool, evt.agentOnline ? 'system' : 'stderr', msg, evt.ts);
+        },
+        onAck: (evt) => {
+          const msg = `Agent acknowledged job ${evt.jobId} — streaming output...`;
+          streamedLines.push(msg);
+          appendTerminalEntry(tool, 'system', msg, evt.ts);
+        },
+        onLog: (evt) => {
+          streamedLines.push(evt.line);
+          appendTerminalEntry(tool, evt.stream, evt.line, evt.ts);
+          setToolStates((prev) => ({
+            ...prev,
+            [tool]: {
+              ...(prev[tool] ?? { status: 'running', logs: [] }),
+              status: 'running',
+              logs: [...streamedLines],
+            },
+          }));
+        },
+        onProgress: (evt) => {
+          if (evt.message) {
+            streamedLines.push(evt.message);
+            appendTerminalEntry(tool, 'system', evt.message, evt.ts);
+          }
+        },
       });
-      const lines = (res.logs ?? []).map((l) => l.line);
+      const finalLines =
+        streamedLines.length > 1
+          ? streamedLines
+          : (res.logs ?? []).map((l) => l.line);
       if (res.ok) {
+        const secs = res.latencyMs ? `${(res.latencyMs / 1000).toFixed(1)}s` : 'done';
+        appendTerminalEntry(tool, 'ok', `Installed ${tool} cleanly (${secs}).`);
         setToolStates((prev) => ({
           ...prev,
-          [tool]: { status: 'done', logs: lines.length > 0 ? lines : [`Installed ${tool} cleanly.`] },
+          [tool]: { status: 'done', logs: finalLines.length > 0 ? finalLines : [`Installed ${tool} cleanly.`] },
         }));
       } else {
+        const errText = res.error || res.result?.error || `Install of ${tool} failed`;
+        appendTerminalEntry(tool, 'err', `ERROR: ${errText}`);
         setToolStates((prev) => ({
           ...prev,
           [tool]: {
             status: 'failed',
-            logs: lines,
-            error: res.error || res.result?.error || `Install of ${tool} failed`,
+            logs: finalLines,
+            error: errText,
           },
         }));
       }
     } catch (err) {
+      const errText = err instanceof Error ? err.message : `Failed to install ${tool}`;
+      appendTerminalEntry(tool, 'err', `ERROR: ${errText}`);
       setToolStates((prev) => ({
         ...prev,
         [tool]: {
           status: 'failed',
-          logs: [],
-          error: err instanceof Error ? err.message : `Failed to install ${tool}`,
+          logs: streamedLines,
+          error: errText,
         },
       }));
+    } finally {
+      setActiveInstallTool(null);
+      setInstallStartedAtMs(null);
     }
   };
 
@@ -572,7 +780,7 @@ export function AddServerWizard({
     <div
       className="fixed inset-0 z-[60] bg-black/75 flex items-center justify-center p-2 sm:p-5"
       onClick={() => {
-        if (!busy && !installingTools) onClose();
+        if (!busy) handleClosePaused();
       }}
       role="dialog"
       aria-modal="true"
@@ -580,7 +788,8 @@ export function AddServerWizard({
       data-testid="add-server-wizard"
     >
       <div
-        className="w-full max-w-5xl max-h-[92vh] flex flex-col rounded-lg border border-[var(--rf-line)] bg-[var(--rf-panel)] shadow-2xl overflow-hidden"
+        data-testid="add-server-wizard-dialog"
+        className="w-full max-w-5xl h-[min(740px,90vh)] flex flex-col rounded-lg border border-[var(--rf-line)] bg-[var(--rf-panel)] shadow-2xl overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Top Modal Header */}
@@ -605,8 +814,10 @@ export function AddServerWizard({
           </div>
           <button
             type="button"
-            onClick={onClose}
-            disabled={busy || installingTools}
+            onClick={handleClosePaused}
+            disabled={busy}
+            data-testid="close-add-server-wizard-btn"
+            title={serverId ? 'Close and continue setup later' : 'Close'}
             aria-label="Close Add server wizard"
             className="p-1.5 rounded-md text-[var(--rf-mut)] hover:text-[var(--rf-fg)] hover:bg-[var(--rf-bg)] disabled:opacity-40 transition-colors focus-visible:outline-2 focus-visible:outline-[var(--rf-accent)]"
           >
@@ -1500,6 +1711,7 @@ docker run -d --name reconflow-agent --restart unless-stopped \\
                         type="button"
                         disabled={installingTools || selectedTools.length === 0}
                         onClick={() => void handleInstallSelectedTools()}
+                        data-testid="install-selected-tools-btn"
                         className="inline-flex items-center gap-1.5 px-4 py-2 rounded-md bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] text-[12.5px] font-medium hover:brightness-105 disabled:opacity-50 whitespace-nowrap"
                       >
                         <Wrench className="w-3.5 h-3.5" aria-hidden="true" />
@@ -1508,6 +1720,22 @@ docker run -d --name reconflow-agent --restart unless-stopped \\
                     )}
                   </div>
                 </div>
+
+                {/* Live Install Terminal — always visible in Step 7 for real-time stdout/stderr */}
+                <LiveInstallTerminal
+                  entries={terminalEntries}
+                  activeTool={activeInstallTool}
+                  isRunning={installingTools || Boolean(activeInstallTool)}
+                  startedAtMs={installStartedAtMs}
+                  onClear={() => setTerminalEntries([])}
+                  onDownload={Object.keys(toolStates).length > 0 ? handleDownloadInstallLog : undefined}
+                  testId="tool-install-terminal"
+                  emptyHint={
+                    agentMode === 'allow-installs'
+                      ? 'Select tools below and click Install selected — live stdout/stderr from your agent will stream here line by line.'
+                      : 'Agent is in recon-only mode. Copy any manual install command below to run directly on your server.'
+                  }
+                />
 
                 <div className="divide-y divide-[var(--rf-line)] rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] overflow-hidden">
                   {INSTALLABLE_TOOLS.map((t) => {
@@ -1743,15 +1971,25 @@ docker run -d --name reconflow-agent --restart unless-stopped \\
             )}
 
             {step === 7 && (
-              <button
-                type="button"
-                disabled={installingTools}
-                onClick={onClose}
-                data-testid="wizard-finish-btn"
-                className="px-4 py-2 rounded-md bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] text-[12.5px] font-medium hover:brightness-105 disabled:opacity-45 whitespace-nowrap transition-colors"
-              >
-                Done
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleClosePaused}
+                  data-testid="wizard-pause-btn"
+                  className="px-3.5 py-2 rounded-md border border-[var(--rf-line)] text-[12.5px] text-[var(--rf-mut)] hover:text-[var(--rf-fg)] hover:border-[var(--rf-mut)] whitespace-nowrap transition-colors"
+                >
+                  Continue later
+                </button>
+                <button
+                  type="button"
+                  disabled={installingTools}
+                  onClick={handleFinishSetup}
+                  data-testid="wizard-finish-btn"
+                  className="px-4 py-2 rounded-md bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] text-[12.5px] font-medium hover:brightness-105 disabled:opacity-45 whitespace-nowrap transition-colors"
+                >
+                  Done
+                </button>
+              </div>
             )}
           </div>
         </div>

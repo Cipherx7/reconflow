@@ -1,13 +1,16 @@
 package installer
 
 import (
+	"bufio"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/reconflow/reconflow/apps/agent/internal/config"
@@ -83,12 +86,96 @@ func DetectTools(execMgr *executor.Executor) map[string]ToolStatus {
 	return out
 }
 
+// runStreamingCommand executes cmd and streams stdout and stderr line-by-line immediately via onLog.
+func runStreamingCommand(ctx context.Context, cmd *exec.Cmd, onLog func(stream, line string)) error {
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return fmt.Errorf("stdout pipe: %w", err)
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		return fmt.Errorf("stderr pipe: %w", err)
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+
+	var mu sync.Mutex
+	emit := func(stream, line string) {
+		if onLog == nil {
+			return
+		}
+		trimmed := strings.TrimRight(line, "\r\n")
+		if trimmed == "" {
+			return
+		}
+		mu.Lock()
+		onLog(stream, trimmed)
+		mu.Unlock()
+	}
+
+	readPipe := func(r io.Reader, stream string, wg *sync.WaitGroup) {
+		defer wg.Done()
+		scanner := bufio.NewScanner(r)
+		scanner.Buffer(make([]byte, 0, 64*1024), 512*1024)
+		for scanner.Scan() {
+			emit(stream, scanner.Text())
+		}
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go readPipe(stdout, "stdout", &wg)
+	go readPipe(stderr, "stderr", &wg)
+
+	wg.Wait()
+	return cmd.Wait()
+}
+
+func buildInstallerEnv(cfg *config.Config) []string {
+	stateDir := cfg.StateDir
+	if stateDir == "" {
+		stateDir = "/var/lib/reconflow-agent"
+	}
+	binDir := filepath.Join(stateDir, "bin")
+	goDir := filepath.Join(stateDir, "go")
+	goCache := filepath.Join(stateDir, "cache", "go-build")
+	goModCache := filepath.Join(goDir, "pkg", "mod")
+	uvCache := filepath.Join(stateDir, "cache", "uv")
+	uvTools := filepath.Join(stateDir, "uv-tools")
+	homeDir := filepath.Join(stateDir, "home")
+
+	for _, dir := range []string{binDir, goDir, goCache, goModCache, uvCache, uvTools, homeDir} {
+		_ = os.MkdirAll(dir, 0o755)
+	}
+
+	pathParts := []string{binDir, "/usr/local/go/bin", "/usr/local/bin", "/usr/bin", "/bin"}
+	if existing := os.Getenv("PATH"); existing != "" {
+		pathParts = append(pathParts, existing)
+	}
+
+	return append(os.Environ(),
+		"HOME="+homeDir,
+		"PATH="+strings.Join(pathParts, string(os.PathListSeparator)),
+		"GOBIN="+binDir,
+		"GOPATH="+goDir,
+		"GOCACHE="+goCache,
+		"GOMODCACHE="+goModCache,
+		"UV_CACHE_DIR="+uvCache,
+		"UV_TOOL_DIR="+uvTools,
+		"UV_TOOL_BIN_DIR="+binDir,
+	)
+}
+
 // InstallTool installs or updates one allowlisted tool using its fixed official recipe.
-// Requires agent mode == "allow-installs".
+// Streams stdout and stderr line-by-line in real time. Requires agent mode == "allow-installs".
 func InstallTool(ctx context.Context, cfg *config.Config, tool string, onLog func(stream, line string)) error {
 	if cfg.Mode != "allow-installs" {
 		return fmt.Errorf("agent is in recon-only mode; cannot install %s", tool)
 	}
+
+	env := buildInstallerEnv(cfg)
+	binDir := filepath.Join(cfg.StateDir, "bin")
 
 	// If Go package recipe exists
 	if pkg, ok := GoToolPackages[tool]; ok {
@@ -97,25 +184,20 @@ func InstallTool(ctx context.Context, cfg *config.Config, tool string, onLog fun
 			if _, statErr := os.Stat("/usr/local/go/bin/go"); statErr == nil {
 				goBin = "/usr/local/go/bin/go"
 			} else {
-				// Invoke fixed-recipe root install helper if available
+				onLog("stdout", "Go toolchain not found — invoking install-helper (install-go)...")
 				if err := runInstallHelper(ctx, "install-go", onLog); err != nil {
 					return fmt.Errorf("Go is not installed and install-helper failed: %w", err)
 				}
 				goBin = "/usr/local/go/bin/go"
 			}
 		}
-		onLog("stdout", fmt.Sprintf("Installing %s via go install %s ...", tool, pkg))
+		onLog("stdout", fmt.Sprintf("$ GOBIN=%s %s install -v %s", binDir, goBin, pkg))
 		cmd := exec.CommandContext(ctx, goBin, "install", "-v", pkg)
-		cmd.Env = append(os.Environ(), "GOBIN="+filepath.Join(cfg.StateDir, "bin"))
-		out, err := cmd.CombinedOutput()
-		for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-			if line != "" {
-				onLog("stdout", line)
-			}
-		}
-		if err != nil {
+		cmd.Env = env
+		if err := runStreamingCommand(ctx, cmd, onLog); err != nil {
 			return fmt.Errorf("go install %s failed: %w", tool, err)
 		}
+		onLog("stdout", fmt.Sprintf("Installed %s into %s", tool, filepath.Join(binDir, tool)))
 		if tool == "nuclei" {
 			_ = UpdateNucleiTemplates(ctx, cfg, onLog)
 		}
@@ -126,19 +208,36 @@ func InstallTool(ctx context.Context, cfg *config.Config, tool string, onLog fun
 	if uvSpec, ok := UvToolSpecs[tool]; ok {
 		uvBin, err := exec.LookPath("uv")
 		if err != nil {
-			return fmt.Errorf("uv is not installed; install uv (https://docs.astral.sh/uv/) or run reconflow-agent doctor")
-		}
-		onLog("stdout", fmt.Sprintf("Installing %s via uv tool install %s ...", tool, uvSpec))
-		cmd := exec.CommandContext(ctx, uvBin, "tool", "install", "--force", uvSpec)
-		out, err := cmd.CombinedOutput()
-		for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-			if line != "" {
-				onLog("stdout", line)
+			for _, cand := range []string{filepath.Join(binDir, "uv"), "/usr/local/bin/uv", "/root/.local/bin/uv"} {
+				if st, stErr := os.Stat(cand); stErr == nil && !st.IsDir() {
+					uvBin = cand
+					err = nil
+					break
+				}
 			}
 		}
 		if err != nil {
+			onLog("stdout", "uv not found — invoking install-helper (install-uv)...")
+			if helperErr := runInstallHelper(ctx, "install-uv", onLog); helperErr == nil {
+				if found, lookErr := exec.LookPath("uv"); lookErr == nil {
+					uvBin = found
+					err = nil
+				} else if _, stErr := os.Stat("/usr/local/bin/uv"); stErr == nil {
+					uvBin = "/usr/local/bin/uv"
+					err = nil
+				}
+			}
+		}
+		if err != nil {
+			return fmt.Errorf("uv is not installed; install uv (https://docs.astral.sh/uv/) or run reconflow-agent doctor")
+		}
+		onLog("stdout", fmt.Sprintf("$ UV_TOOL_BIN_DIR=%s %s tool install --force %s", binDir, uvBin, uvSpec))
+		cmd := exec.CommandContext(ctx, uvBin, "tool", "install", "--force", uvSpec)
+		cmd.Env = env
+		if err := runStreamingCommand(ctx, cmd, onLog); err != nil {
 			return fmt.Errorf("uv tool install %s failed: %w", tool, err)
 		}
+		onLog("stdout", fmt.Sprintf("Installed %s into %s", tool, filepath.Join(binDir, tool)))
 		return nil
 	}
 
@@ -154,15 +253,10 @@ func UpdateNucleiTemplates(ctx context.Context, cfg *config.Config, onLog func(s
 	if err != nil {
 		return fmt.Errorf("nuclei is not installed: %w", err)
 	}
-	onLog("stdout", "Updating nuclei templates (-update-templates)...")
+	onLog("stdout", "$ nuclei -update-templates")
 	cmd := exec.CommandContext(ctx, binPath, "-update-templates")
-	out, err := cmd.CombinedOutput()
-	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-		if line != "" {
-			onLog("stdout", line)
-		}
-	}
-	return err
+	cmd.Env = buildInstallerEnv(cfg)
+	return runStreamingCommand(ctx, cmd, onLog)
 }
 
 func runInstallHelper(ctx context.Context, action string, onLog func(stream, line string)) error {
@@ -177,15 +271,9 @@ func runInstallHelper(ctx context.Context, action string, onLog func(stream, lin
 	if _, err := os.Stat(config.DefaultInstallHelperPath); err != nil {
 		return fmt.Errorf("install helper %s not present", config.DefaultInstallHelperPath)
 	}
-	onLog("stdout", fmt.Sprintf("Invoking root-owned install-helper (%s)...", action))
+	onLog("stdout", fmt.Sprintf("$ sudo -n %s %s", config.DefaultInstallHelperPath, action))
 	cmd := exec.CommandContext(ctx, "sudo", "-n", config.DefaultInstallHelperPath, action)
-	out, err := cmd.CombinedOutput()
-	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-		if line != "" {
-			onLog("stdout", line)
-		}
-	}
-	return err
+	return runStreamingCommand(ctx, cmd, onLog)
 }
 
 func DetectSystemFacts() map[string]any {
