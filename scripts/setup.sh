@@ -885,7 +885,24 @@ echo "     - Back up ${OUT_FILE} in a password manager (keeps POSTGRES_PASSWORD 
 echo "========================================================================"
 echo ""
 
+print_final_footer() {
+  echo ""
+  echo "========================================================================"
+  echo "  ReconFlow Ready — Quick Reference"
+  echo "========================================================================"
+  echo "  Home Page:       ${APP_URL}/"
+  echo "  Health Check:    ${APP_URL}/healthz"
+  if [ "$ADMIN_PASSWORD_GENERATED" = "true" ]; then
+    echo "  ADMIN_PASSWORD:  ${ADMIN_PASSWORD}   <-- SAVE THIS NOW"
+  fi
+  echo "========================================================================"
+  echo ""
+}
+
 if [ "$NO_START" = "true" ]; then
+  if [ "$ADMIN_PASSWORD_GENERATED" = "true" ]; then
+    print_final_footer
+  fi
   exit 0
 fi
 
@@ -920,7 +937,7 @@ if [ "$COMPOSE_AVAILABLE" = "true" ] && [ "$DAEMON_RUNNING" = "true" ]; then
         sleep 3
       done
       if [ "$HEALTHY" = "true" ]; then
-        ok_msg "ReconFlow is UP and healthy! Home page: ${APP_URL}/"
+        ok_msg "ReconFlow is UP and healthy!"
       else
         warn_msg "ReconFlow did not answer /healthz within 45s. Recent container logs:"
         docker compose --env-file "$OUT_FILE" logs --tail=40 reconflow || true
@@ -928,9 +945,16 @@ if [ "$COMPOSE_AVAILABLE" = "true" ] && [ "$DAEMON_RUNNING" = "true" ]; then
     else
       ok_msg "Containers started! Check readiness with: docker compose ps"
     fi
+    print_final_footer
   else
     info_msg "Skipped launch. Start whenever ready with: ${START_CMD}"
+    if [ "$ADMIN_PASSWORD_GENERATED" = "true" ]; then
+      print_final_footer
+    fi
   fi
 else
   info_msg "Docker daemon not available here. Copy ${OUT_FILE} to your server and run: ${START_CMD}"
+  if [ "$ADMIN_PASSWORD_GENERATED" = "true" ]; then
+    print_final_footer
+  fi
 fi

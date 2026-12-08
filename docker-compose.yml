@@ -102,7 +102,8 @@ services:
       - "80:80"
       - "443:443"
     environment:
-      - RECONFLOW_DOMAIN=${RECONFLOW_DOMAIN:?Set RECONFLOW_DOMAIN in .env when using proxy profile}
+      # Default to localhost when proxy profile is inactive so Docker Compose v2 interpolation succeeds without RECONFLOW_DOMAIN.
+      - RECONFLOW_DOMAIN=${RECONFLOW_DOMAIN:-localhost}
     volumes:
       - ./deploy/docker/Caddyfile:/etc/caddy/Caddyfile:ro
       - reconflow-caddy-data:/data

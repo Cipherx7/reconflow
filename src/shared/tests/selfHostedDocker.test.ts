@@ -187,6 +187,10 @@ test('Docker configuration files enforce PostgreSQL default service, secret hygi
   );
   assert.ok(compose.includes('init: true'), 'docker-compose.yml must enable init: true for clean signal forwarding');
   assert.ok(compose.includes('healthcheck:'), 'docker-compose.yml must define a healthcheck');
+  assert.ok(
+    !compose.includes('RECONFLOW_DOMAIN:?'),
+    'RECONFLOW_DOMAIN must not use :? so non-proxy profiles (local, 0.0.0.0, nginx-ui) interpolate cleanly with empty RECONFLOW_DOMAIN',
+  );
   assert.ok(!compose.includes('uozi/nginx-ui:latest'), 'nginx-ui image must be pinned to a specific version tag');
   assert.ok(compose.includes('uozi/nginx-ui:v3.0.7'), 'nginx-ui image must use pinned v3.0.7 tag');
   const noNewPrivMatches = compose.match(/no-new-privileges:true/g) ?? [];
@@ -466,6 +470,12 @@ test('scripts/setup.sh option 5 (0.0.0.0) rejects an occupied TCP port and only 
     assert.equal(parsed.COMPOSE_PROFILES, '');
     assert.ok(res.stdout.includes(`Container Host Binding:    0.0.0.0:${freePort} -> container:3000`));
     assert.ok(res.stdout.includes(`sudo ufw allow ${freePort}/tcp`));
+    const footerIdx = res.stdout.lastIndexOf('ReconFlow Ready — Quick Reference');
+    assert.ok(footerIdx > 0, 'setup.sh must print final quick-reference footer at the end when password is auto-generated');
+    assert.ok(
+      res.stdout.slice(footerIdx).includes(`ADMIN_PASSWORD:  ${parsed.ADMIN_PASSWORD}`),
+      'final footer at the very end must display the auto-generated ADMIN_PASSWORD',
+    );
 
     // 2. Supplying ONLY occupiedPort without an available fallback MUST NOT continue (exits non-zero, no file written)
     const blockedEnvPath = path.join(tmpDir, 'blocked.env');
