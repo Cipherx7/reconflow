@@ -15,6 +15,7 @@
 
 import { z } from 'zod';
 import { LATEST_AGENT_VERSION, MIN_SUPPORTED_AGENT_VERSION } from '../../packages/core/agentProtocol';
+import { isGitHubPlaceholderReleaseUrl } from '../shared/serverReachability';
 import { validateDatabaseUrl, type PgSslMode } from './pg/pool';
 
 const BoolEnvSchema = z
@@ -42,7 +43,7 @@ const RawConfigSchema = z.object({
   AGENT_RELEASE_BASE_URL: z
     .string()
     .optional()
-    .default('https://github.com/reconflow/reconflow/releases/download'),
+    .default(''),
   AGENT_RELEASE_REPO: z.string().optional().default('reconflow/reconflow'),
   ENABLE_DIRECT_TRANSPORT: BoolEnvSchema,
   DATABASE_URL: z.string().optional().default(''),
@@ -66,6 +67,8 @@ export interface RuntimePublicConfig {
   relayUrl: string;
   agentReleaseRepo: string;
   agentReleaseBaseUrl: string;
+  agentReleaseSource: 'self-hosted' | 'custom-mirror';
+  agentBinariesBundled: boolean;
   minAgentVersion: string;
   latestAgentVersion: string;
   features: {
@@ -205,11 +208,18 @@ export function loadAndValidateConfig(env: NodeJS.ProcessEnv = process.env): Ser
 export function buildRuntimePublicConfig(
   cfg: ServerAppConfig,
   requestOrigin?: string,
+  opts?: { agentBinariesBundled?: boolean },
 ): RuntimePublicConfig {
   const effectiveOrigin = requestOrigin?.trim().replace(/\/+$/, '') || cfg.appUrl;
   const relayUrl = cfg.relayPublicUrl.includes('localhost') && requestOrigin
     ? deriveRelayUrl(effectiveOrigin)
     : cfg.relayPublicUrl;
+
+  const useSelfHostedReleases =
+    !cfg.agentReleaseBaseUrl || isGitHubPlaceholderReleaseUrl(cfg.agentReleaseBaseUrl);
+  const agentReleaseBaseUrl = useSelfHostedReleases
+    ? `${effectiveOrigin}/downloads/agent`
+    : cfg.agentReleaseBaseUrl;
 
   return {
     appName: cfg.appName,
@@ -220,7 +230,9 @@ export function buildRuntimePublicConfig(
     defaultConnectionType: 'agent',
     relayUrl,
     agentReleaseRepo: cfg.agentReleaseRepo,
-    agentReleaseBaseUrl: cfg.agentReleaseBaseUrl,
+    agentReleaseBaseUrl,
+    agentReleaseSource: useSelfHostedReleases ? 'self-hosted' : 'custom-mirror',
+    agentBinariesBundled: opts?.agentBinariesBundled ?? false,
     minAgentVersion: MIN_SUPPORTED_AGENT_VERSION,
     latestAgentVersion: LATEST_AGENT_VERSION,
     features: {

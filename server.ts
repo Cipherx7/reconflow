@@ -18,6 +18,7 @@ import { parseAndPreviewWorkflowImport } from './src/shared/envelope';
 import { CORE_TOOL_BINARIES, TOOL_SPECS } from './src/shared/nodes';
 import { buildTemplates } from './src/shared/templates';
 import { validateScheduleExpression } from './src/shared/cron';
+import { buildAgentInstallCommands, isGitHubPlaceholderReleaseUrl } from './src/shared/serverReachability';
 import { runJsInNodeSandbox } from './src/server/jsSandboxNode';
 import {
   csrfProtection,
@@ -102,19 +103,41 @@ function getRequestOrigin(req: express.Request): string {
   return appConfig.appUrl;
 }
 
-function buildAgentCommands(origin: string, enrollToken: string, trustFingerprint: string | null, mode: 'recon-only' | 'allow-installs') {
-  const cleanOrigin = origin.replace(/\/+$/, '');
-  const trustFlag = trustFingerprint ? ` --trust-key '${trustFingerprint}'` : '';
-  const modeFlag = ` --mode ${mode}`;
+const AGENT_RELEASES_DIR = path.resolve(process.cwd(), 'dist', 'agent-releases');
+const ALLOWED_AGENT_ASSET_NAMES = new Set([
+  'SHA256SUMS',
+  'reconflow-agent_linux_amd64',
+  'reconflow-agent_linux_arm64',
+]);
+
+function hasBundledAgentBinaries(): boolean {
+  const tagDir = path.join(AGENT_RELEASES_DIR, `agent-v${LATEST_AGENT_VERSION}`);
+  return (
+    fs.existsSync(path.join(tagDir, 'SHA256SUMS')) &&
+    (fs.existsSync(path.join(tagDir, 'reconflow-agent_linux_amd64')) ||
+      fs.existsSync(path.join(tagDir, 'reconflow-agent_linux_arm64')))
+  );
+}
+
+function buildAgentCommands(
+  origin: string,
+  enrollToken: string,
+  trustFingerprint: string | null,
+  mode: 'recon-only' | 'allow-installs',
+) {
+  const useSelfHostedReleases =
+    !appConfig.agentReleaseBaseUrl || isGitHubPlaceholderReleaseUrl(appConfig.agentReleaseBaseUrl);
+  const built = buildAgentInstallCommands({
+    serverUrl: origin,
+    enrollToken,
+    trustFingerprint,
+    mode,
+    releaseBaseUrl: useSelfHostedReleases ? 'self-hosted' : appConfig.agentReleaseBaseUrl,
+    agentVersion: LATEST_AGENT_VERSION,
+  });
   return {
-    checkCommand: `curl -fsSL '${cleanOrigin}/check.sh' | sh -s -- --server '${cleanOrigin}' --token '${enrollToken}'`,
-    installCommand: `curl -fsSL '${cleanOrigin}/install.sh' | sh -s -- --server '${cleanOrigin}' --token '${enrollToken}'${trustFlag}${modeFlag}`,
-    manualDownloadCommand: [
-      `curl -fsSL '${cleanOrigin}/install.sh' -o reconflow-install.sh`,
-      `less reconflow-install.sh`,
-      `sh reconflow-install.sh --server '${cleanOrigin}' --token '${enrollToken}'${trustFlag}${modeFlag}`,
-    ].join('\n'),
-    uninstallCommand: 'sudo reconflow-agent uninstall || reconflow-agent uninstall',
+    ...built,
+    agentBinariesBundled: hasBundledAgentBinaries(),
   };
 }
 
@@ -274,7 +297,11 @@ async function bootstrap() {
 
   app.get('/config.json', (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    res.json(buildRuntimePublicConfig(appConfig, getRequestOrigin(req)));
+    res.json(
+      buildRuntimePublicConfig(appConfig, getRequestOrigin(req), {
+        agentBinariesBundled: hasBundledAgentBinaries(),
+      }),
+    );
   });
 
   // ---- POSIX Agent Install & Check Scripts ----
@@ -290,6 +317,40 @@ async function bootstrap() {
   };
   app.get('/install.sh', serveScript('install.sh'));
   app.get('/check.sh', serveScript('check.sh'));
+
+  // ---- Self-Hosted Bundled Agent Binaries (/downloads/agent/agent-vX.Y.Z/<asset>) ----
+  app.get('/downloads/agent/:tag/:asset', (req, res) => {
+    const tag = String(req.params.tag || '').trim();
+    const asset = String(req.params.asset || '').trim();
+    if (!/^agent-v[0-9]+\.[0-9]+\.[0-9]+$/.test(tag) || !ALLOWED_AGENT_ASSET_NAMES.has(asset)) {
+      res.status(400).type('text/plain').send('Invalid agent release tag or asset name.\n');
+      return;
+    }
+    const resolved = path.resolve(AGENT_RELEASES_DIR, tag, asset);
+    if (!resolved.startsWith(AGENT_RELEASES_DIR + path.sep)) {
+      res.status(400).type('text/plain').send('Invalid asset path.\n');
+      return;
+    }
+    if (!fs.existsSync(resolved)) {
+      res
+        .status(404)
+        .type('text/plain')
+        .send(
+          `Self-hosted agent artifact ${tag}/${asset} is not bundled in this server build.\n` +
+            `Run "docker compose up -d --build" (Docker builds both amd64 & arm64 binaries automatically) ` +
+            `or run "sh scripts/build-agent.sh" on the host.\n`,
+        );
+      return;
+    }
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    if (asset === 'SHA256SUMS') {
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    } else {
+      res.setHeader('Content-Type', 'application/octet-stream');
+      res.setHeader('Content-Disposition', `attachment; filename="${asset}"`);
+    }
+    res.sendFile(resolved);
+  });
 
   // ---- Single-Password Instance Gate (AUTH_MODE=password) ----
   app.get('/api/admin-auth/status', (req, res) => {

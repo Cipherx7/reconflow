@@ -235,7 +235,8 @@ SSH_ALLOW_PRIVATE_RANGES=false
 ENABLE_DIRECT_TRANSPORT=false
 RELAY_PUBLIC_URL=
 AGENT_RELEASE_REPO=reconflow/reconflow
-AGENT_RELEASE_BASE_URL=https://github.com/reconflow/reconflow/releases/download
+# Empty = serve bundled reconflow-agent binaries directly from this server (/downloads/agent)
+AGENT_RELEASE_BASE_URL=
 AGENT_LATEST_VERSION=0.1.0
 EOF
 

@@ -1,6 +1,20 @@
 # syntax=docker/dockerfile:1.7
 
 ARG NODE_IMAGE=node:22.14.0-slim
+ARG GO_IMAGE=golang:1.24.2-bookworm
+ARG AGENT_VERSION=v0.1.0
+
+FROM ${GO_IMAGE} AS agent-builder
+ARG AGENT_VERSION=v0.1.0
+WORKDIR /agent-src
+COPY apps/agent/go.mod apps/agent/go.sum ./
+RUN go mod download
+COPY apps/agent/ ./
+RUN mkdir -p "/out/agent-${AGENT_VERSION}" \
+  && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "/out/agent-${AGENT_VERSION}/reconflow-agent_linux_amd64" ./cmd/reconflow-agent \
+  && CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o "/out/agent-${AGENT_VERSION}/reconflow-agent_linux_arm64" ./cmd/reconflow-agent \
+  && cd "/out/agent-${AGENT_VERSION}" \
+  && sha256sum reconflow-agent_linux_amd64 reconflow-agent_linux_arm64 > SHA256SUMS
 
 FROM ${NODE_IMAGE} AS deps
 WORKDIR /app
@@ -65,6 +79,7 @@ COPY --from=builder --chown=reconflow:reconflow /app/package.json ./package.json
 COPY --from=builder --chown=reconflow:reconflow /app/tsconfig.json ./tsconfig.json
 COPY --from=prod-deps --chown=reconflow:reconflow /app/node_modules ./node_modules
 COPY --from=builder --chown=reconflow:reconflow /app/dist ./dist
+COPY --from=agent-builder --chown=reconflow:reconflow /out ./dist/agent-releases
 COPY --from=builder --chown=reconflow:reconflow /app/packages ./packages
 COPY --from=builder --chown=reconflow:reconflow /app/scripts/install.sh ./scripts/install.sh
 COPY --from=builder --chown=reconflow:reconflow /app/scripts/check.sh ./scripts/check.sh

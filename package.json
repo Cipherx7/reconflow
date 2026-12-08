@@ -20,7 +20,7 @@
     "docker:logs": "docker compose logs -f reconflow",
     "check:secrets": "node scripts/check-secrets.mjs",
     "check:clean": "node scripts/check-no-google.mjs",
-    "test": "RECONFLOW_DB_PATH=:memory: tsx --test src/shared/tests/commandAndParsers.test.ts src/shared/tests/dagRunner.test.ts src/shared/tests/workspaceLayer.test.ts src/shared/tests/onboardingLogic.test.ts src/shared/tests/workflowSync.test.ts src/shared/tests/detachedExecution.test.ts src/shared/tests/versioning.test.ts src/shared/tests/selfHostedDocker.test.ts src/shared/tests/providerContract.test.ts src/shared/tests/agentRelayAndSecurity.test.ts src/shared/tests/postgresIsolationAndRealtime.test.ts"
+    "test": "RECONFLOW_DB_PATH=:memory: tsx --test src/shared/tests/commandAndParsers.test.ts src/shared/tests/dagRunner.test.ts src/shared/tests/workspaceLayer.test.ts src/shared/tests/onboardingLogic.test.ts src/shared/tests/workflowSync.test.ts src/shared/tests/detachedExecution.test.ts src/shared/tests/versioning.test.ts src/shared/tests/selfHostedDocker.test.ts src/shared/tests/providerContract.test.ts src/shared/tests/agentRelayAndSecurity.test.ts src/shared/tests/postgresIsolationAndRealtime.test.ts src/shared/tests/addServerSetup.test.ts"
   },
   "dependencies": {
     "@fontsource/ibm-plex-mono": "^5.3.0",

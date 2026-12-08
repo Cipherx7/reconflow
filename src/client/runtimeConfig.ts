@@ -17,6 +17,8 @@ export interface ClientRuntimeConfig {
   relayUrl: string;
   agentReleaseRepo: string;
   agentReleaseBaseUrl: string;
+  agentReleaseSource: 'self-hosted' | 'custom-mirror';
+  agentBinariesBundled: boolean;
   minAgentVersion: string;
   latestAgentVersion: string;
   features: {
@@ -37,7 +39,12 @@ const DEFAULT_CLIENT_CONFIG: ClientRuntimeConfig = {
       ? `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}/agent/connect`
       : 'ws://localhost:3000/agent/connect',
   agentReleaseRepo: 'reconflow/reconflow',
-  agentReleaseBaseUrl: 'https://github.com/reconflow/reconflow/releases/download',
+  agentReleaseBaseUrl:
+    typeof window !== 'undefined'
+      ? `${window.location.origin}/downloads/agent`
+      : 'http://127.0.0.1:3000/downloads/agent',
+  agentReleaseSource: 'self-hosted',
+  agentBinariesBundled: false,
   minAgentVersion: '0.1.0',
   latestAgentVersion: '0.1.0',
   features: {

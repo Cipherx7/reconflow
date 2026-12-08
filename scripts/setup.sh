@@ -736,7 +736,8 @@ umask 077
   printf '%s\n' "ENABLE_DIRECT_TRANSPORT=false"
   printf '%s\n' "RELAY_PUBLIC_URL="
   printf '%s\n' "AGENT_RELEASE_REPO=reconflow/reconflow"
-  printf '%s\n' "AGENT_RELEASE_BASE_URL=https://github.com/reconflow/reconflow/releases/download"
+  printf '%s\n' "# Empty = serve bundled reconflow-agent binaries directly from this server (/downloads/agent)"
+  printf '%s\n' "AGENT_RELEASE_BASE_URL="
   printf '%s\n' "AGENT_LATEST_VERSION=0.1.0"
 } > "$OUT_FILE"
 

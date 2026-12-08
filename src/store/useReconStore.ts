@@ -81,6 +81,10 @@ export interface AgentEnrollResponse {
   enrollToken: string;
   enrollTokenExpiresAt: string;
   workspaceTrustFingerprint: string | null;
+  serverUrl?: string;
+  releaseBaseUrl?: string;
+  releaseSource?: 'self-hosted' | 'custom-mirror';
+  agentBinariesBundled?: boolean;
   checkCommand: string;
   installCommand: string;
   manualDownloadCommand: string;
@@ -3516,7 +3520,7 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
           : spec.type === 'agent_update'
             ? {
                 version: spec.targetVersion ?? get().runtimeConfig?.latestAgentVersion ?? '0.1.0',
-                checksumsUrl: `${get().runtimeConfig?.agentReleaseBaseUrl ?? 'https://github.com/reconflow/reconflow/releases/download'}/v${spec.targetVersion ?? get().runtimeConfig?.latestAgentVersion ?? '0.1.0'}/SHA256SUMS`,
+                checksumsUrl: `${(get().runtimeConfig?.agentReleaseBaseUrl || (typeof window !== 'undefined' ? `${window.location.origin}/downloads/agent` : '')).replace(/\/+$/, '')}/agent-v${spec.targetVersion ?? get().runtimeConfig?.latestAgentVersion ?? '0.1.0'}/SHA256SUMS`,
               }
             : spec.type === 'tool_run'
               ? {

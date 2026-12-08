@@ -9,7 +9,7 @@ TOKEN=""
 TRUST_KEY=""
 MODE="recon-only"
 AGENT_VERSION="${RECONFLOW_AGENT_VERSION:-v0.1.0}"
-RELEASE_BASE="${RECONFLOW_AGENT_RELEASE_BASE:-https://github.com/reconflow/reconflow/releases/download}"
+RELEASE_BASE="${RECONFLOW_AGENT_RELEASE_BASE:-}"
 USER_ONLY="false"
 DRY_RUN="false"
 DO_UNINSTALL="false"
@@ -87,13 +87,24 @@ if [ -z "$SERVER_URL" ] || [ -z "$TOKEN" ]; then
   exit 2
 fi
 
+CLEAN_SERVER="$(printf '%s' "$SERVER_URL" | sed 's:/*$::')"
+if [ -z "$RELEASE_BASE" ]; then
+  RELEASE_BASE="${CLEAN_SERVER}/downloads/agent"
+fi
+
 # Determine privilege & install paths
 IS_ROOT="false"
 if [ "$(id -u)" = "0" ]; then
   IS_ROOT="true"
 elif [ "$USER_ONLY" != "true" ] && command -v sudo >/dev/null 2>&1; then
-  printf 'Elevating via sudo for system-wide service installation (use --user-only to avoid sudo)...\n'
-  exec sudo -E sh "$0" --server "$SERVER_URL" --token "$TOKEN" --trust-key "$TRUST_KEY" --mode "$MODE" --version "$AGENT_VERSION" --release-base "$RELEASE_BASE"
+  if [ -f "$0" ]; then
+    printf 'Elevating via sudo for system-wide service installation (use --user-only to avoid sudo)...\n'
+    exec sudo -E sh "$0" --server "$CLEAN_SERVER" --token "$TOKEN" --trust-key "$TRUST_KEY" --mode "$MODE" --version "$AGENT_VERSION" --release-base "$RELEASE_BASE"
+  else
+    printf 'Note: Running via piped stdin without root; installing in --user-only mode.\n'
+    printf '      (For a system-wide systemd service, re-run with "curl ... | sudo sh -s -- ...".)\n'
+    USER_ONLY="true"
+  fi
 fi
 
 if [ "$IS_ROOT" = "true" ] && [ "$USER_ONLY" != "true" ]; then
@@ -113,13 +124,13 @@ ASSET="reconflow-agent_linux_${GOARCH}"
 DOWNLOAD_DIR="${RELEASE_BASE%/}/agent-${AGENT_VERSION}"
 
 printf '\n=== ReconFlow Agent Installer Plan ===\n'
-printf '  Server URL:      %s\n' "$SERVER_URL"
+printf '  Server URL:      %s\n' "$CLEAN_SERVER"
 printf '  Permission mode: %s\n' "$MODE"
 printf '  Install scope:   %s (user=%s)\n' "$([ "$USER_ONLY" = "true" ] && echo "user-only" || echo "system service")" "$RUN_USER"
 printf '  Binary target:   %s/reconflow-agent\n' "$BIN_DIR"
 printf '  Config path:     %s/config.json (mode 0600)\n' "$CFG_DIR"
 printf '  State directory: %s\n' "$STATE_DIR"
-printf '  Release asset:   %s/%s\n' "$DOWNLOAD_DIR" "$ASSET"
+printf '  Download source: %s/%s\n' "$DOWNLOAD_DIR" "$ASSET"
 if [ -n "$TRUST_KEY" ]; then
   printf '  Trust key FP:    %s\n' "$TRUST_KEY"
 fi
@@ -158,9 +169,31 @@ sha256_file() {
 TMPDIR="$(mktemp -d)"
 trap 'rm -rf "$TMPDIR"' EXIT
 
-printf 'Downloading %s and SHA256SUMS...\n' "$ASSET"
-fetch_url "${DOWNLOAD_DIR}/SHA256SUMS" "${TMPDIR}/SHA256SUMS"
-fetch_url "${DOWNLOAD_DIR}/${ASSET}" "${TMPDIR}/${ASSET}"
+# Verify the ReconFlow server URL is reachable from this machine before downloading
+if ! fetch_url "${CLEAN_SERVER}/healthz" "${TMPDIR}/healthz" 2>/dev/null; then
+  printf '\nError: This server cannot reach ReconFlow at %s/healthz\n' "$CLEAN_SERVER" >&2
+  printf 'Why this happens:\n' >&2
+  printf '  - If ReconFlow is bound to 127.0.0.1 / localhost, only the ReconFlow host itself can reach it.\n' >&2
+  printf '  - If ReconFlow uses a private LAN IP (10.x, 192.168.x, 172.16-31.x), an external VPS cannot route to it.\n' >&2
+  printf 'How to fix:\n' >&2
+  printf '  1. Expose ReconFlow via a public domain (sh scripts/setup.sh -> Caddy / Nginx UI) or Cloudflare Tunnel.\n' >&2
+  printf '  2. Join both machines to the same Tailscale / WireGuard VPN and use the VPN IP.\n' >&2
+  printf '  3. Or open a reverse SSH tunnel from the ReconFlow host: ssh -N -R 5050:127.0.0.1:5050 user@this-server\n' >&2
+  exit 1
+fi
+
+printf 'Downloading %s and SHA256SUMS from %s...\n' "$ASSET" "$DOWNLOAD_DIR"
+if ! fetch_url "${DOWNLOAD_DIR}/SHA256SUMS" "${TMPDIR}/SHA256SUMS" 2>/dev/null; then
+  printf '\nError: Could not download %s/SHA256SUMS.\n' "$DOWNLOAD_DIR" >&2
+  printf 'If this is a self-hosted ReconFlow instance, ensure agent binaries are bundled:\n' >&2
+  printf '  - Docker: run "docker compose up -d --build" on your ReconFlow host.\n' >&2
+  printf '  - Bare metal: run "sh scripts/build-agent.sh" inside the ReconFlow repo.\n' >&2
+  exit 1
+fi
+if ! fetch_url "${DOWNLOAD_DIR}/${ASSET}" "${TMPDIR}/${ASSET}" 2>/dev/null; then
+  printf '\nError: Could not download agent binary %s/%s.\n' "$DOWNLOAD_DIR" "$ASSET" >&2
+  exit 1
+fi
 
 EXPECTED_SHA="$(awk -v f="$ASSET" '{name=$2; sub(/^\*/,"",name); if(name==f){print $1; exit}}' "${TMPDIR}/SHA256SUMS")"
 if [ -z "$EXPECTED_SHA" ]; then
@@ -205,7 +238,7 @@ if [ "$USER_ONLY" != "true" ]; then
 fi
 
 # Enroll agent with one-time token & pinned --trust-key fingerprint
-ENROLL_ARGS="enroll --server ${SERVER_URL} --token ${TOKEN} --mode ${MODE} --config ${CFG_DIR}/config.json --state-dir ${STATE_DIR}"
+ENROLL_ARGS="enroll --server ${CLEAN_SERVER} --token ${TOKEN} --mode ${MODE} --config ${CFG_DIR}/config.json --state-dir ${STATE_DIR}"
 if [ -n "$TRUST_KEY" ]; then
   ENROLL_ARGS="${ENROLL_ARGS} --trust-key ${TRUST_KEY}"
 fi
