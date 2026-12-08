@@ -37,9 +37,9 @@ services:
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=128m
     ports:
-      # Bound to loopback by default so an unauthenticated instance is never exposed on 0.0.0.0.
-      # For public/LAN access, enable the `proxy` profile (Caddy HTTPS) and set AUTH_MODE=password.
-      - "127.0.0.1:${HOST_PORT:-8080}:3000"
+      # Bound to loopback (127.0.0.1) by default so an unauthenticated instance is never exposed on 0.0.0.0.
+      # Set HOST_BIND=0.0.0.0 (with AUTH_MODE=password) for direct LAN/IP access, or use --profile proxy / nginx-ui.
+      - "${HOST_BIND:-127.0.0.1}:${HOST_PORT:-8080}:3000"
     environment:
       - NODE_ENV=production
       - PORT=3000

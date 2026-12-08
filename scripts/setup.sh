@@ -126,7 +126,9 @@ read_line() {
   prompt="$1"
   printf '%s' "$prompt" >&2
   if ! IFS= read -r REPLY; then
-    REPLY=""
+    printf '\n' >&2
+    err_msg "Input ended unexpectedly (EOF). Aborting setup."
+    exit 1
   fi
   REPLY="$(printf '%s' "$REPLY" | tr -d '\r')"
 }
@@ -137,13 +139,18 @@ read_secret() {
   if [ -t 0 ] && command -v stty >/dev/null 2>&1; then
     stty -echo 2>/dev/null || true
     if ! IFS= read -r REPLY; then
-      REPLY=""
+      stty echo 2>/dev/null || true
+      printf '\n' >&2
+      err_msg "Input ended unexpectedly (EOF). Aborting setup."
+      exit 1
     fi
     stty echo 2>/dev/null || true
     printf '\n' >&2
   else
     if ! IFS= read -r REPLY; then
-      REPLY=""
+      printf '\n' >&2
+      err_msg "Input ended unexpectedly (EOF). Aborting setup."
+      exit 1
     fi
   fi
   REPLY="$(printf '%s' "$REPLY" | tr -d '\r')"
@@ -239,13 +246,81 @@ detect_host_tz() {
   printf '%s' "UTC"
 }
 
+detect_host_ip() {
+  if command -v hostname >/dev/null 2>&1; then
+    ip_val="$(hostname -I 2>/dev/null | awk '{for (i=1;i<=NF;i++) if ($i ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && $i !~ /^127\./) {print $i; exit}}')"
+    if [ -n "$ip_val" ]; then
+      printf '%s' "$ip_val"
+      return
+    fi
+  fi
+  printf '%s' ""
+}
+
+is_valid_host_or_ip() {
+  h="$1"
+  [ -n "$h" ] || return 1
+  [ "${#h}" -le 253 ] || return 1
+  case "$h" in
+    *[!A-Za-z0-9.:-]*) return 1 ;;
+  esac
+  return 0
+}
+
+# Returns 0 if port is IN USE on this host, 1 if AVAILABLE.
+# Checks both OS socket tables (ss/netstat/lsof) and a live TCP bind probe via node/python3.
 check_port_in_use() {
   port="$1"
+  bind_addr="${2:-0.0.0.0}"
+
   if command -v ss >/dev/null 2>&1; then
-    ss -tln 2>/dev/null | awk '{print $4}' | grep -Eq "[:.]${port}\$" && return 0
+    if ss -tln 2>/dev/null | awk '{print $4}' | grep -Eq "[:.]${port}\$"; then
+      return 0
+    fi
   elif command -v netstat >/dev/null 2>&1; then
-    netstat -tln 2>/dev/null | awk '{print $4}' | grep -Eq "[:.]${port}\$" && return 0
+    if netstat -tln 2>/dev/null | awk '{print $4}' | grep -Eq "[:.]${port}\$"; then
+      return 0
+    fi
+  elif command -v lsof >/dev/null 2>&1; then
+    if lsof -nP -iTCP:"${port}" -sTCP:LISTEN >/dev/null 2>&1; then
+      return 0
+    fi
   fi
+
+  if command -v node >/dev/null 2>&1; then
+    probe_rc=0
+    node -e "
+      const net = require('node:net');
+      const srv = net.createServer();
+      srv.once('error', (err) => {
+        if (err && err.code === 'EADDRINUSE') process.exit(10);
+        process.exit(0);
+      });
+      srv.listen(Number(process.argv[1]), process.argv[2], () => {
+        srv.close(() => process.exit(0));
+      });
+    " "$port" "$bind_addr" 2>/dev/null || probe_rc=$?
+    if [ "$probe_rc" -eq 10 ]; then
+      return 0
+    fi
+  elif command -v python3 >/dev/null 2>&1; then
+    probe_rc=0
+    python3 -c "
+import errno, socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+try:
+    s.bind((sys.argv[2], int(sys.argv[1])))
+except OSError as e:
+    if e.errno == errno.EADDRINUSE:
+        sys.exit(10)
+finally:
+    s.close()
+" "$port" "$bind_addr" 2>/dev/null || probe_rc=$?
+    if [ "$probe_rc" -eq 10 ]; then
+      return 0
+    fi
+  fi
+
   return 1
 }
 
@@ -329,23 +404,26 @@ section "Step 1 of 5 — Access & Reverse Proxy"
 echo "  How will you access ReconFlow?" >&2
 echo "    1) Domain with automatic HTTPS (Caddy — recommended for production)" >&2
 echo "    2) Domain with Nginx UI web dashboard (uozi/nginx-ui)" >&2
-echo "    3) Local / IP only (127.0.0.1, no reverse proxy)" >&2
+echo "    3) Local only (127.0.0.1 loopback, no reverse proxy)" >&2
 echo "    4) Behind an existing reverse proxy (host Nginx / Traefik / Cloudflare Tunnel)" >&2
+echo "    5) Direct on 0.0.0.0 (all interfaces / server IP + custom port, no reverse proxy)" >&2
 echo "" >&2
 
 PROXY_CHOICE=""
 while :; do
-  read_line "Choose [1-4] (default 1): "
+  read_line "Choose [1-5] (default 1): "
   choice="${REPLY:-1}"
   case "$choice" in
-    1|2|3|4) PROXY_CHOICE="$choice"; break ;;
-    *) echo "Please choose 1, 2, 3, or 4." >&2 ;;
+    1|2|3|4|5) PROXY_CHOICE="$choice"; break ;;
+    *) echo "Please choose 1, 2, 3, 4, or 5." >&2 ;;
   esac
 done
 
 COMPOSE_PROFILES=""
 RECONFLOW_DOMAIN=""
+HOST_BIND="127.0.0.1"
 HOST_PORT="8080"
+DIRECT_PUBLIC_HOST=""
 NGINX_UI_HTTP_PORT="80"
 NGINX_UI_HTTPS_PORT="443"
 DNS_RESOLVED_IPS=""
@@ -354,6 +432,7 @@ case "$PROXY_CHOICE" in
   1) COMPOSE_PROFILES="proxy" ;;
   2) COMPOSE_PROFILES="nginx-ui" ;;
   3|4) COMPOSE_PROFILES="" ;;
+  5) COMPOSE_PROFILES=""; HOST_BIND="0.0.0.0" ;;
 esac
 
 # --- Step 2: Domain, DNS Verification & Ports ---
@@ -427,9 +506,39 @@ elif [ "$PROXY_CHOICE" = "3" ] || [ "$PROXY_CHOICE" = "4" ]; then
     fi
     echo "Enter a valid TCP port (1-65535)." >&2
   done
-  if check_port_in_use "$HOST_PORT"; then
+  if check_port_in_use "$HOST_PORT" "127.0.0.1"; then
     warn_msg "Port ${HOST_PORT} appears to be in use on this host."
   fi
+elif [ "$PROXY_CHOICE" = "5" ]; then
+  info_msg "Direct 0.0.0.0 mode exposes ReconFlow on all network interfaces (0.0.0.0:<port>)."
+  while :; do
+    read_line "Host TCP port to bind on 0.0.0.0 [8080]: "
+    p="${REPLY:-8080}"
+    if ! is_valid_port "$p"; then
+      err_msg "Enter a valid TCP port (1-65535)."
+      continue
+    fi
+    if check_port_in_use "$p" "0.0.0.0"; then
+      err_msg "Port ${p} is ALREADY IN USE on this host. Choose an available port to continue."
+      continue
+    fi
+    ok_msg "Port ${p} is available on 0.0.0.0."
+    HOST_PORT="$p"
+    break
+  done
+
+  DETECTED_IP="$(detect_host_ip)"
+  DEFAULT_DIRECT_HOST="${DETECTED_IP:-127.0.0.1}"
+  while :; do
+    read_line "Server IP or hostname you will open in browser [${DEFAULT_DIRECT_HOST}]: "
+    raw_host="${REPLY:-$DEFAULT_DIRECT_HOST}"
+    cleaned_host="$(printf '%s' "$raw_host" | tr -d ' \t' | sed -e 's#^[Hh][Tt][Tt][Pp][Ss]*://##' -e 's#/.*$##' -e 's/:.*$//')"
+    if is_valid_host_or_ip "$cleaned_host"; then
+      DIRECT_PUBLIC_HOST="$cleaned_host"
+      break
+    fi
+    err_msg "Enter a valid IPv4 address or hostname (e.g. 192.168.1.50 or 203.0.113.10)."
+  done
 fi
 
 # --- Step 3: Access Policy & Admin Password Gate ---
@@ -454,6 +563,11 @@ if [ -n "$RECONFLOW_DOMAIN" ]; then
   done
   echo "" >&2
 
+  if ask_yes_no "Protect ReconFlow with an admin login password (Argon2id gate)?" "y"; then
+    AUTH_MODE="password"
+  fi
+elif [ "$PROXY_CHOICE" = "5" ]; then
+  warn_msg "Binding to 0.0.0.0:${HOST_PORT} exposes ReconFlow to your network/internet. Enabling an admin password is strongly recommended."
   if ask_yes_no "Protect ReconFlow with an admin login password (Argon2id gate)?" "y"; then
     AUTH_MODE="password"
   fi
@@ -554,6 +668,10 @@ if [ -n "$RECONFLOW_DOMAIN" ]; then
   APP_URL="https://${RECONFLOW_DOMAIN}"
   ALLOWED_ORIGINS="https://${RECONFLOW_DOMAIN}"
   RELAY_URL="wss://${RECONFLOW_DOMAIN}/agent/connect"
+elif [ "$PROXY_CHOICE" = "5" ] && [ -n "$DIRECT_PUBLIC_HOST" ]; then
+  APP_URL="http://${DIRECT_PUBLIC_HOST}:${HOST_PORT}"
+  ALLOWED_ORIGINS=""
+  RELAY_URL="ws://${DIRECT_PUBLIC_HOST}:${HOST_PORT}/agent/connect"
 else
   APP_URL="http://127.0.0.1:${HOST_PORT}"
   ALLOWED_ORIGINS=""
@@ -592,6 +710,7 @@ umask 077
   printf '%s\n' "DATABASE_STATEMENT_TIMEOUT_MS=15000"
   printf '\n'
   printf '%s\n' "# --- Host, Domain & Reverse Proxy ---"
+  printf 'HOST_BIND=%s\n' "$HOST_BIND"
   printf 'HOST_PORT=%s\n' "$HOST_PORT"
   printf 'APP_URL=%s\n' "$APP_URL"
   printf 'APP_NAME=%s\n' "$APP_NAME"
@@ -687,7 +806,7 @@ echo "  Health Check (App + DB):   ${APP_URL}/healthz"
 echo "  BYOS Agent WebSocket:      ${RELAY_URL}"
 echo "  Agent Installer Script:    ${APP_URL}/install.sh"
 echo "  Agent Preflight Script:    ${APP_URL}/check.sh"
-echo "  Local Direct Loopback:     http://127.0.0.1:${HOST_PORT}/"
+echo "  Container Host Binding:    ${HOST_BIND}:${HOST_PORT} -> container:3000"
 if [ "$PROXY_CHOICE" = "2" ]; then
   echo "  Nginx UI Admin Dashboard:  http://<your-server-ip>:${NGINX_UI_HTTP_PORT}/"
 fi
@@ -714,6 +833,13 @@ if [ -n "$RECONFLOW_DOMAIN" ]; then
   else
     echo "     - Ensure your existing reverse proxy handles HTTPS on 443 for ${RECONFLOW_DOMAIN}."
   fi
+  STEP_NUM=$((STEP_NUM + 1))
+elif [ "$PROXY_CHOICE" = "5" ]; then
+  echo "  ${STEP_NUM}. Open firewall port for 0.0.0.0:${HOST_PORT}:"
+  echo "     - Allow inbound TCP port ${HOST_PORT} in your cloud firewall / security list / ufw:"
+  echo "       sudo ufw allow ${HOST_PORT}/tcp"
+  echo "     - Note: Direct 0.0.0.0 serves plain HTTP. For public internet exposure with TLS,"
+  echo "       re-run 'sh scripts/setup.sh' with a domain and option 1 (Caddy HTTPS) or 2 (Nginx UI)."
   STEP_NUM=$((STEP_NUM + 1))
 fi
 

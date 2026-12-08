@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { isSelfHostedMode, ReconDatabase, resolveStorageConfig } from '../../server/db';
 import { formatPgStartupErrorHint } from '../../server/pg/pool';
 
@@ -176,6 +177,10 @@ test('Docker configuration files enforce PostgreSQL default service, secret hygi
   assert.ok(compose.includes('condition: service_healthy'), 'App must wait for PostgreSQL to be healthy');
   assert.ok(compose.includes('reconflow-pgdata:/var/lib/postgresql/data'), 'PostgreSQL must mount named volume');
   assert.ok(compose.includes('DATABASE_URL='), 'App service must configure DATABASE_URL');
+  assert.ok(
+    compose.includes('${HOST_BIND:-127.0.0.1}:${HOST_PORT:-8080}:3000'),
+    'docker-compose.yml must support HOST_BIND while defaulting safely to 127.0.0.1',
+  );
   assert.ok(
     compose.includes('APP_URL=${APP_URL:-http://127.0.0.1:${HOST_PORT:-8080}}'),
     'docker-compose.yml must derive default APP_URL from HOST_PORT',
@@ -400,4 +405,79 @@ test('formatPgStartupErrorHint returns actionable Docker recovery guidance for S
 
   assert.equal(formatPgStartupErrorHint({ code: 'ECONNREFUSED', message: 'connect ECONNREFUSED' }), null);
   assert.equal(formatPgStartupErrorHint(null), null);
+});
+
+test('scripts/setup.sh option 5 (0.0.0.0) rejects an occupied TCP port and only continues on an available port', async () => {
+  // Bind a real TCP socket on 0.0.0.0 to occupy a live port
+  const blocker = net.createServer();
+  await new Promise<void>((resolve, reject) => {
+    blocker.once('error', reject);
+    blocker.listen(0, '0.0.0.0', () => resolve());
+  });
+  const occupiedPort = (blocker.address() as net.AddressInfo).port;
+
+  // Obtain a free port by briefly binding and closing a second socket
+  const probe = net.createServer();
+  await new Promise<void>((resolve, reject) => {
+    probe.once('error', reject);
+    probe.listen(0, '0.0.0.0', () => resolve());
+  });
+  const freePort = (probe.address() as net.AddressInfo).port;
+  await new Promise<void>((resolve) => probe.close(() => resolve()));
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rf-setup-0000-'));
+  const envPath = path.join(tmpDir, 'direct.env');
+
+  try {
+    // 1. Supplying occupiedPort first, then freePort: must reject occupiedPort and succeed on freePort
+    const answers = [
+      '5',                    // Direct on 0.0.0.0
+      String(occupiedPort),   // Occupied port -> MUST be rejected!
+      String(freePort),       // Available port -> MUST be accepted!
+      '192.168.10.25',        // Server IP for browser APP_URL
+      'y',                    // Enable admin password gate
+      '',                     // Auto-generate strong password
+      '1',                    // Bundled PostgreSQL
+      'UTC',                  // Timezone
+      '',                     // Default app name
+    ].join('\n') + '\n';
+
+    const res = spawnSync(
+      'sh',
+      ['scripts/setup.sh', '--no-start', '--skip-dns', '--output', envPath],
+      { cwd: ROOT_DIR, input: answers, encoding: 'utf8' },
+    );
+
+    assert.equal(res.status, 0, `setup.sh should succeed after providing free port; stderr:\n${res.stderr}`);
+    assert.ok(
+      res.stderr.includes(`Port ${occupiedPort} is ALREADY IN USE`),
+      `stderr must report occupied port ${occupiedPort}`,
+    );
+    assert.ok(
+      res.stderr.includes(`Port ${freePort} is available on 0.0.0.0`),
+      `stderr must confirm free port ${freePort} is available`,
+    );
+
+    const parsed = parseEnvFile(fs.readFileSync(envPath, 'utf8'));
+    assert.equal(parsed.HOST_BIND, '0.0.0.0');
+    assert.equal(parsed.HOST_PORT, String(freePort));
+    assert.equal(parsed.APP_URL, `http://192.168.10.25:${freePort}`);
+    assert.equal(parsed.AUTH_MODE, 'password');
+    assert.equal(parsed.COMPOSE_PROFILES, '');
+    assert.ok(res.stdout.includes(`Container Host Binding:    0.0.0.0:${freePort} -> container:3000`));
+    assert.ok(res.stdout.includes(`sudo ufw allow ${freePort}/tcp`));
+
+    // 2. Supplying ONLY occupiedPort without an available fallback MUST NOT continue (exits non-zero, no file written)
+    const blockedEnvPath = path.join(tmpDir, 'blocked.env');
+    const blockedRes = spawnSync(
+      'sh',
+      ['scripts/setup.sh', '--no-start', '--skip-dns', '--output', blockedEnvPath],
+      { cwd: ROOT_DIR, input: `5\n${occupiedPort}\n`, encoding: 'utf8' },
+    );
+    assert.notEqual(blockedRes.status, 0, 'setup.sh must refuse to continue when only an occupied port is given');
+    assert.equal(fs.existsSync(blockedEnvPath), false, 'must not write .env when port check blocks setup');
+  } finally {
+    await new Promise<void>((resolve) => blocker.close(() => resolve()));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
