@@ -25,7 +25,7 @@ ProtectKernelModules=yes
 ProtectControlGroups=yes
 RestrictSUIDSGID=yes
 ReadWritePaths=%s
-MemoryMax=1G
+MemoryMax=2G
 CPUQuota=150%%
 TasksMax=256
 

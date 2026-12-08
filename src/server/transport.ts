@@ -1459,7 +1459,7 @@ export class SshTransport implements ExecutionTransport {
         : `BIN=$(command -v ${binQuoted} 2>/dev/null || true);`;
       const res = await this.execSimple(
         client,
-        `${envPrefix} ${preferredCheck} [ -n "$BIN" ] && echo "PATH:$BIN" && ("$BIN" ${argsQuoted} 2>&1 | head -n 12)`,
+        `${envPrefix} ${preferredCheck} [ -n "$BIN" ] && echo "PATH:$BIN" && (NO_COLOR=1 "$BIN" -v </dev/null 2>&1 | head -n 6; NO_COLOR=1 "$BIN" ${argsQuoted} </dev/null 2>&1 | head -n 12)`,
         20000,
       );
       if (res.code !== 0 || !res.stdout.includes('PATH:')) {

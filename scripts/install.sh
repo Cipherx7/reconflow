@@ -328,7 +328,7 @@ ProtectKernelModules=yes
 ProtectControlGroups=yes
 RestrictSUIDSGID=yes
 ReadWritePaths=${STATE_DIR}
-MemoryMax=1G
+MemoryMax=2G
 CPUQuota=150%
 TasksMax=256
 

@@ -1,10 +1,14 @@
 package installer
 
 import (
+	"archive/tar"
 	"bufio"
+	"compress/gzip"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -39,7 +43,8 @@ var UvToolSpecs = map[string]string{
 	"theHarvester": "git+https://github.com/laramies/theHarvester.git",
 }
 
-// DetectTools checks all allowlisted recon tools and verifies httpx is ProjectDiscovery's (not Python's).
+// DetectTools checks all allowlisted recon tools (checking -v first with safe fallbacks)
+// and verifies httpx is ProjectDiscovery's (not Python's).
 func DetectTools(execMgr *executor.Executor) map[string]ToolStatus {
 	tools := []string{"subfinder", "amass", "gau", "nuclei", "dnsrecon", "httpx", "theHarvester"}
 	out := make(map[string]ToolStatus, len(tools))
@@ -51,22 +56,13 @@ func DetectTools(execMgr *executor.Executor) map[string]ToolStatus {
 			out[name] = ToolStatus{Installed: false, CheckedAt: now}
 			continue
 		}
-		verFlag := "-version"
-		if name == "dnsrecon" || name == "theHarvester" {
-			verFlag = "--version"
-		}
-		if name == "gau" {
-			verFlag = "-version"
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
-		cmd := exec.CommandContext(ctx, binPath, verFlag)
-		raw, _ := cmd.CombinedOutput()
-		cancel()
-		verLine := firstNonEmptyLine(string(raw))
-		if name == "httpx" && !strings.Contains(strings.ToLower(string(raw)), "projectdiscovery") {
-			// Verify -version output for ProjectDiscovery httpx vs python-httpx
+		verLine, rawOut := detectToolVersion(binPath)
+		if name == "httpx" && !strings.Contains(strings.ToLower(rawOut), "projectdiscovery") {
+			// Verify -h output for ProjectDiscovery httpx vs python-httpx
 			ctx2, cancel2 := context.WithTimeout(context.Background(), 4*time.Second)
-			helpOut, _ := exec.CommandContext(ctx2, binPath, "-h").CombinedOutput()
+			helpCmd := exec.CommandContext(ctx2, binPath, "-h")
+			helpCmd.Env = append(os.Environ(), "NO_COLOR=1")
+			helpOut, _ := helpCmd.CombinedOutput()
 			cancel2()
 			if !strings.Contains(strings.ToLower(string(helpOut)), "projectdiscovery") &&
 				!strings.Contains(strings.ToLower(string(helpOut)), "-status-code") {
@@ -87,8 +83,31 @@ func DetectTools(execMgr *executor.Executor) map[string]ToolStatus {
 	return out
 }
 
+// detectToolVersion always tries `-v` first, then falls back to `-version` and `--version`
+// if `-v` is treated as verbose mode or does not return a recognizable version line.
+func detectToolVersion(binPath string) (string, string) {
+	probeFlags := []string{"-v", "-version", "--version"}
+	var lastRaw string
+	for _, flag := range probeFlags {
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		cmd := exec.CommandContext(ctx, binPath, flag)
+		cmd.Env = append(os.Environ(), "NO_COLOR=1")
+		raw, _ := cmd.CombinedOutput()
+		cancel()
+		rawStr := string(raw)
+		if rawStr != "" {
+			lastRaw = rawStr
+		}
+		if ver := extractVersionLine(rawStr); ver != "" {
+			return ver, rawStr
+		}
+	}
+	return "", lastRaw
+}
+
 // runStreamingCommand executes cmd and streams stdout and stderr line-by-line immediately via onLog.
 func runStreamingCommand(ctx context.Context, cmd *exec.Cmd, onLog func(stream, line string)) error {
+	_ = ctx
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return fmt.Errorf("stdout pipe: %w", err)
@@ -133,30 +152,41 @@ func runStreamingCommand(ctx context.Context, cmd *exec.Cmd, onLog func(stream, 
 	return cmd.Wait()
 }
 
-func buildInstallerEnv(cfg *config.Config) []string {
-	stateDir := cfg.StateDir
-	if stateDir == "" {
-		stateDir = "/var/lib/reconflow-agent"
+func resolveStateDir(cfg *config.Config) string {
+	if cfg != nil && cfg.StateDir != "" {
+		return cfg.StateDir
 	}
+	return "/var/lib/reconflow-agent"
+}
+
+func buildInstallerEnv(cfg *config.Config) []string {
+	stateDir := resolveStateDir(cfg)
 	binDir := filepath.Join(stateDir, "bin")
 	goDir := filepath.Join(stateDir, "go")
+	goToolchainBin := filepath.Join(stateDir, "toolchain", "go", "bin")
 	goCache := filepath.Join(stateDir, "cache", "go-build")
 	goModCache := filepath.Join(goDir, "pkg", "mod")
 	uvCache := filepath.Join(stateDir, "cache", "uv")
 	uvTools := filepath.Join(stateDir, "uv-tools")
+	uvPython := filepath.Join(stateDir, "uv-python")
 	homeDir := filepath.Join(stateDir, "home")
+	xdgCache := filepath.Join(stateDir, "cache")
+	xdgData := filepath.Join(stateDir, "share")
 
-	for _, dir := range []string{binDir, goDir, goCache, goModCache, uvCache, uvTools, homeDir} {
+	for _, dir := range []string{binDir, goDir, goCache, goModCache, uvCache, uvTools, uvPython, homeDir, xdgCache, xdgData} {
 		_ = os.MkdirAll(dir, 0o755)
 	}
 
-	pathParts := []string{binDir, "/usr/local/go/bin", "/usr/local/bin", "/usr/bin", "/bin"}
+	pathParts := []string{binDir, goToolchainBin, "/usr/local/go/bin", "/usr/local/bin", "/usr/bin", "/bin"}
 	if existing := os.Getenv("PATH"); existing != "" {
 		pathParts = append(pathParts, existing)
 	}
 
 	return append(os.Environ(),
 		"HOME="+homeDir,
+		"XDG_CACHE_HOME="+xdgCache,
+		"XDG_DATA_HOME="+xdgData,
+		"NO_COLOR=1",
 		"PATH="+strings.Join(pathParts, string(os.PathListSeparator)),
 		"GOBIN="+binDir,
 		"GOPATH="+goDir,
@@ -165,83 +195,107 @@ func buildInstallerEnv(cfg *config.Config) []string {
 		"UV_CACHE_DIR="+uvCache,
 		"UV_TOOL_DIR="+uvTools,
 		"UV_TOOL_BIN_DIR="+binDir,
+		"UV_PYTHON_INSTALL_DIR="+uvPython,
 	)
 }
 
 // InstallTool installs or updates one allowlisted tool using its fixed official recipe.
 // Streams stdout and stderr line-by-line in real time. Requires agent mode == "allow-installs".
+// Bootstraps missing Go or uv directly inside the writable state directory without requiring sudo.
 func InstallTool(ctx context.Context, cfg *config.Config, tool string, onLog func(stream, line string)) error {
 	if cfg.Mode != "allow-installs" {
 		return fmt.Errorf("agent is in recon-only mode; cannot install %s", tool)
 	}
 
+	stateDir := resolveStateDir(cfg)
 	env := buildInstallerEnv(cfg)
-	binDir := filepath.Join(cfg.StateDir, "bin")
+	binDir := filepath.Join(stateDir, "bin")
 
 	// If Go package recipe exists
 	if pkg, ok := GoToolPackages[tool]; ok {
-		goBin, err := exec.LookPath("go")
-		if err != nil {
-			if _, statErr := os.Stat("/usr/local/go/bin/go"); statErr == nil {
-				goBin = "/usr/local/go/bin/go"
-			} else {
-				onLog("stdout", "Go toolchain not found — invoking install-helper (install-go)...")
-				if err := runInstallHelper(ctx, "install-go", onLog); err != nil {
-					return fmt.Errorf("Go is not installed and install-helper failed: %w", err)
+		goBin := findGoBinary(stateDir)
+		if goBin == "" {
+			if onLog != nil {
+				onLog("stdout", "Go toolchain not found — installing Go directly into "+filepath.Join(stateDir, "toolchain", "go")+" (no sudo required)...")
+			}
+			installedGo, err := installGoToStateDir(ctx, stateDir, onLog)
+			if err == nil && installedGo != "" {
+				goBin = installedGo
+			} else if os.Geteuid() == 0 {
+				if onLog != nil {
+					onLog("stderr", fmt.Sprintf("Direct Go bootstrap failed (%v); retrying via install-helper...", err))
 				}
-				goBin = "/usr/local/go/bin/go"
+				if helperErr := runInstallHelper(ctx, "install-go", onLog); helperErr != nil {
+					return fmt.Errorf("Go is not installed and bootstrap failed: %w", helperErr)
+				}
+				goBin = findGoBinary(stateDir)
+			} else {
+				return fmt.Errorf("Go is not installed and direct bootstrap failed: %w", err)
 			}
 		}
-		onLog("stdout", fmt.Sprintf("$ GOBIN=%s %s install -v %s", binDir, goBin, pkg))
+		if goBin == "" {
+			return fmt.Errorf("Go binary could not be located after bootstrap")
+		}
+		if onLog != nil {
+			onLog("stdout", fmt.Sprintf("$ GOBIN=%s %s install -v %s", binDir, goBin, pkg))
+		}
 		cmd := exec.CommandContext(ctx, goBin, "install", "-v", pkg)
 		cmd.Env = env
 		if err := runStreamingCommand(ctx, cmd, onLog); err != nil {
 			return fmt.Errorf("go install %s failed: %w", tool, err)
 		}
 		installedPath := filepath.Join(binDir, tool)
-		onLog("stdout", fmt.Sprintf("Installed %s into %s", tool, installedPath))
+		if onLog != nil {
+			onLog("stdout", fmt.Sprintf("Installed %s into %s", tool, installedPath))
+		}
 		linkToSystemBin(tool, installedPath, onLog)
 		if tool == "nuclei" {
-			_ = UpdateNucleiTemplates(ctx, cfg, onLog)
+			if onLog != nil {
+				onLog("stdout", "Updating nuclei templates (non-intrusive)...")
+			}
+			tplCtx, tplCancel := context.WithTimeout(ctx, 4*time.Minute)
+			if tplErr := UpdateNucleiTemplates(tplCtx, cfg, onLog); tplErr != nil && onLog != nil {
+				onLog("stderr", fmt.Sprintf("Note: nuclei template update skipped or timed out (%v); you can retry later.", tplErr))
+			}
+			tplCancel()
 		}
 		return nil
 	}
 
-	// Python tools via uv (PEP 668 safe isolated venv)
+	// Python tools via uv (PEP 668 safe isolated venv, zero sudo required)
 	if uvSpec, ok := UvToolSpecs[tool]; ok {
-		uvBin, err := exec.LookPath("uv")
-		if err != nil {
-			for _, cand := range []string{filepath.Join(binDir, "uv"), "/usr/local/bin/uv", "/root/.local/bin/uv"} {
-				if st, stErr := os.Stat(cand); stErr == nil && !st.IsDir() {
-					uvBin = cand
-					err = nil
-					break
+		uvBin := findUvBinary(stateDir)
+		if uvBin == "" {
+			if onLog != nil {
+				onLog("stdout", "uv not found — downloading official uv binary into "+binDir+" (no sudo required)...")
+			}
+			installedUv, err := installUvToStateDir(ctx, stateDir, onLog)
+			if err == nil && installedUv != "" {
+				uvBin = installedUv
+			} else if os.Geteuid() == 0 {
+				if onLog != nil {
+					onLog("stderr", fmt.Sprintf("Direct uv download failed (%v); retrying via install-helper...", err))
+				}
+				if helperErr := runInstallHelper(ctx, "install-uv", onLog); helperErr == nil {
+					uvBin = findUvBinary(stateDir)
 				}
 			}
-		}
-		if err != nil {
-			onLog("stdout", "uv not found — invoking install-helper (install-uv)...")
-			if helperErr := runInstallHelper(ctx, "install-uv", onLog); helperErr == nil {
-				if found, lookErr := exec.LookPath("uv"); lookErr == nil {
-					uvBin = found
-					err = nil
-				} else if _, stErr := os.Stat("/usr/local/bin/uv"); stErr == nil {
-					uvBin = "/usr/local/bin/uv"
-					err = nil
-				}
+			if uvBin == "" {
+				return fmt.Errorf("uv is not installed and automatic download failed (%v); install uv manually (https://docs.astral.sh/uv/)", err)
 			}
 		}
-		if err != nil {
-			return fmt.Errorf("uv is not installed; install uv (https://docs.astral.sh/uv/) or run reconflow-agent doctor")
+		if onLog != nil {
+			onLog("stdout", fmt.Sprintf("$ UV_TOOL_BIN_DIR=%s %s tool install --force %s", binDir, uvBin, uvSpec))
 		}
-		onLog("stdout", fmt.Sprintf("$ UV_TOOL_BIN_DIR=%s %s tool install --force %s", binDir, uvBin, uvSpec))
 		cmd := exec.CommandContext(ctx, uvBin, "tool", "install", "--force", uvSpec)
 		cmd.Env = env
 		if err := runStreamingCommand(ctx, cmd, onLog); err != nil {
 			return fmt.Errorf("uv tool install %s failed: %w", tool, err)
 		}
 		installedPath := filepath.Join(binDir, tool)
-		onLog("stdout", fmt.Sprintf("Installed %s into %s", tool, installedPath))
+		if onLog != nil {
+			onLog("stdout", fmt.Sprintf("Installed %s into %s", tool, installedPath))
+		}
 		linkToSystemBin(tool, installedPath, onLog)
 		return nil
 	}
@@ -249,16 +303,289 @@ func InstallTool(ctx context.Context, cfg *config.Config, tool string, onLog fun
 	return fmt.Errorf("no install recipe for tool %q", tool)
 }
 
+func findGoBinary(stateDir string) string {
+	candidates := []string{
+		filepath.Join(stateDir, "toolchain", "go", "bin", "go"),
+		"/usr/local/go/bin/go",
+	}
+	for _, cand := range candidates {
+		if st, err := os.Stat(cand); err == nil && !st.IsDir() && st.Mode()&0o111 != 0 {
+			return cand
+		}
+	}
+	if p, err := exec.LookPath("go"); err == nil {
+		return p
+	}
+	return ""
+}
+
+func findUvBinary(stateDir string) string {
+	candidates := []string{
+		filepath.Join(stateDir, "bin", "uv"),
+		"/usr/local/bin/uv",
+		"/root/.local/bin/uv",
+	}
+	for _, cand := range candidates {
+		if st, err := os.Stat(cand); err == nil && !st.IsDir() && st.Mode()&0o111 != 0 {
+			return cand
+		}
+	}
+	if p, err := exec.LookPath("uv"); err == nil {
+		return p
+	}
+	return ""
+}
+
+// installUvToStateDir downloads the official Astral uv release archive in pure Go and extracts
+// uv + uvx into <stateDir>/bin. Works under systemd NoNewPrivileges=yes and ProtectSystem=strict.
+func installUvToStateDir(ctx context.Context, stateDir string, onLog func(stream, line string)) (string, error) {
+	var archTriple string
+	switch runtime.GOARCH {
+	case "amd64":
+		archTriple = "x86_64"
+	case "arm64":
+		archTriple = "aarch64"
+	default:
+		return "", fmt.Errorf("unsupported architecture for uv: %s", runtime.GOARCH)
+	}
+
+	binDir := filepath.Join(stateDir, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		return "", err
+	}
+
+	urls := []string{
+		fmt.Sprintf("https://github.com/astral-sh/uv/releases/latest/download/uv-%s-unknown-linux-gnu.tar.gz", archTriple),
+		fmt.Sprintf("https://github.com/astral-sh/uv/releases/latest/download/uv-%s-unknown-linux-musl.tar.gz", archTriple),
+	}
+
+	var lastErr error
+	for _, dlURL := range urls {
+		if onLog != nil {
+			onLog("stdout", "Downloading "+dlURL)
+		}
+		uvPath, err := downloadAndExtractUv(ctx, dlURL, binDir)
+		if err == nil {
+			if onLog != nil {
+				onLog("stdout", "Installed uv into "+uvPath)
+			}
+			linkToSystemBin("uv", uvPath, onLog)
+			return uvPath, nil
+		}
+		lastErr = err
+	}
+	return "", lastErr
+}
+
+func downloadAndExtractUv(ctx context.Context, dlURL, binDir string) (string, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, dlURL, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("User-Agent", "reconflow-agent/"+config.AgentVersion)
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("HTTP %d downloading uv", resp.StatusCode)
+	}
+
+	gzr, err := gzip.NewReader(resp.Body)
+	if err != nil {
+		return "", fmt.Errorf("gzip decode uv archive: %w", err)
+	}
+	defer gzr.Close()
+
+	tr := tar.NewReader(gzr)
+	var uvPath string
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return "", fmt.Errorf("read uv tar: %w", err)
+		}
+		if hdr.Typeflag != tar.TypeReg {
+			continue
+		}
+		base := filepath.Base(hdr.Name)
+		if base != "uv" && base != "uvx" {
+			continue
+		}
+		dest := filepath.Join(binDir, base)
+		tmp := dest + ".tmp"
+		f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+		if err != nil {
+			return "", err
+		}
+		_, copyErr := io.Copy(f, io.LimitReader(tr, 150*1024*1024))
+		closeErr := f.Close()
+		if copyErr != nil {
+			_ = os.Remove(tmp)
+			return "", copyErr
+		}
+		if closeErr != nil {
+			_ = os.Remove(tmp)
+			return "", closeErr
+		}
+		if err := os.Chmod(tmp, 0o755); err != nil {
+			_ = os.Remove(tmp)
+			return "", err
+		}
+		if err := os.Rename(tmp, dest); err != nil {
+			_ = os.Remove(tmp)
+			return "", err
+		}
+		if base == "uv" {
+			uvPath = dest
+		}
+	}
+	if uvPath == "" {
+		return "", fmt.Errorf("uv binary not found in downloaded archive")
+	}
+	return uvPath, nil
+}
+
+// installGoToStateDir downloads the latest official Linux Go release directly into
+// <stateDir>/toolchain/go without requiring root or sudo.
+func installGoToStateDir(ctx context.Context, stateDir string, onLog func(stream, line string)) (string, error) {
+	if runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64" {
+		return "", fmt.Errorf("unsupported architecture for Go bootstrap: %s", runtime.GOARCH)
+	}
+
+	reqCtx, cancel := context.WithTimeout(ctx, 4*time.Minute)
+	defer cancel()
+
+	metaReq, err := http.NewRequestWithContext(reqCtx, http.MethodGet, "https://go.dev/dl/?mode=json", nil)
+	if err != nil {
+		return "", err
+	}
+	metaResp, err := http.DefaultClient.Do(metaReq)
+	if err != nil {
+		return "", err
+	}
+	defer metaResp.Body.Close()
+	if metaResp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("HTTP %d fetching go.dev release list", metaResp.StatusCode)
+	}
+	var releases []struct {
+		Version string `json:"version"`
+		Stable  bool   `json:"stable"`
+	}
+	if err := json.NewDecoder(io.LimitReader(metaResp.Body, 2*1024*1024)).Decode(&releases); err != nil {
+		return "", fmt.Errorf("decode go.dev json: %w", err)
+	}
+	var goVer string
+	for _, r := range releases {
+		if r.Stable && strings.HasPrefix(r.Version, "go") {
+			goVer = r.Version
+			break
+		}
+	}
+	if goVer == "" {
+		return "", fmt.Errorf("no stable Go release found on go.dev")
+	}
+
+	dlURL := fmt.Sprintf("https://go.dev/dl/%s.linux-%s.tar.gz", goVer, runtime.GOARCH)
+	if onLog != nil {
+		onLog("stdout", "Downloading "+dlURL)
+	}
+	dlReq, err := http.NewRequestWithContext(reqCtx, http.MethodGet, dlURL, nil)
+	if err != nil {
+		return "", err
+	}
+	dlResp, err := http.DefaultClient.Do(dlReq)
+	if err != nil {
+		return "", err
+	}
+	defer dlResp.Body.Close()
+	if dlResp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("HTTP %d downloading %s", dlResp.StatusCode, dlURL)
+	}
+
+	toolchainRoot := filepath.Join(stateDir, "toolchain")
+	_ = os.RemoveAll(filepath.Join(toolchainRoot, "go"))
+	if err := os.MkdirAll(toolchainRoot, 0o755); err != nil {
+		return "", err
+	}
+
+	gzr, err := gzip.NewReader(dlResp.Body)
+	if err != nil {
+		return "", err
+	}
+	defer gzr.Close()
+
+	tr := tar.NewReader(gzr)
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return "", err
+		}
+		cleanRel := filepath.Clean(hdr.Name)
+		if filepath.IsAbs(cleanRel) || strings.HasPrefix(cleanRel, "..") {
+			return "", fmt.Errorf("unsafe tar path: %s", hdr.Name)
+		}
+		dest := filepath.Join(toolchainRoot, cleanRel)
+		switch hdr.Typeflag {
+		case tar.TypeDir:
+			if err := os.MkdirAll(dest, 0o755); err != nil {
+				return "", err
+			}
+		case tar.TypeReg:
+			if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+				return "", err
+			}
+			mode := os.FileMode(hdr.Mode) & 0o777
+			if mode == 0 {
+				mode = 0o644
+			}
+			f, err := os.OpenFile(dest, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+			if err != nil {
+				return "", err
+			}
+			_, copyErr := io.Copy(f, io.LimitReader(tr, 256*1024*1024))
+			closeErr := f.Close()
+			if copyErr != nil {
+				return "", copyErr
+			}
+			if closeErr != nil {
+				return "", closeErr
+			}
+		}
+	}
+
+	goBin := filepath.Join(toolchainRoot, "go", "bin", "go")
+	if _, err := os.Stat(goBin); err != nil {
+		return "", fmt.Errorf("go binary missing after extraction: %w", err)
+	}
+	if onLog != nil {
+		onLog("stdout", "Installed "+goVer+" into "+goBin)
+	}
+	return goBin, nil
+}
+
 func UpdateNucleiTemplates(ctx context.Context, cfg *config.Config, onLog func(stream, line string)) error {
 	if cfg.Mode != "allow-installs" {
 		return fmt.Errorf("agent is in recon-only mode; cannot update nuclei templates")
 	}
-	execMgr := executor.New(cfg.StateDir)
+	execMgr := executor.New(resolveStateDir(cfg))
 	binPath, err := execMgr.ResolveBinary("nuclei")
 	if err != nil {
 		return fmt.Errorf("nuclei is not installed: %w", err)
 	}
-	onLog("stdout", "$ nuclei -update-templates")
+	if onLog != nil {
+		onLog("stdout", "$ nuclei -update-templates")
+	}
 	cmd := exec.CommandContext(ctx, binPath, "-update-templates")
 	cmd.Env = buildInstallerEnv(cfg)
 	return runStreamingCommand(ctx, cmd, onLog)
@@ -276,7 +603,16 @@ func runInstallHelper(ctx context.Context, action string, onLog func(stream, lin
 	if _, err := os.Stat(config.DefaultInstallHelperPath); err != nil {
 		return fmt.Errorf("install helper %s not present", config.DefaultInstallHelperPath)
 	}
-	onLog("stdout", fmt.Sprintf("$ sudo -n %s %s", config.DefaultInstallHelperPath, action))
+	if os.Geteuid() == 0 {
+		if onLog != nil {
+			onLog("stdout", fmt.Sprintf("$ %s %s", config.DefaultInstallHelperPath, action))
+		}
+		cmd := exec.CommandContext(ctx, config.DefaultInstallHelperPath, action)
+		return runStreamingCommand(ctx, cmd, onLog)
+	}
+	if onLog != nil {
+		onLog("stdout", fmt.Sprintf("$ sudo -n %s %s", config.DefaultInstallHelperPath, action))
+	}
 	cmd := exec.CommandContext(ctx, "sudo", "-n", config.DefaultInstallHelperPath, action)
 	return runStreamingCommand(ctx, cmd, onLog)
 }
@@ -318,10 +654,47 @@ func detectPackageManager() string {
 var (
 	ansiEscapeRe = regexp.MustCompile(`\x1b\[[0-9;]*[a-zA-Z]`)
 	pdPrefixRe   = regexp.MustCompile(`(?i)^\[?(?:INF|WRN|ERR|FTL|DBG|VRB)\]?\s*`)
-	verLabelRe   = regexp.MustCompile(`(?i)^(?:current\s+version|version)\s*[:=]\s*`)
+	verLabelRe   = regexp.MustCompile(`(?i)^(?:current\s+version|nuclei\s+engine\s+version|version)\s*[:=]\s*`)
+	versionNumRe = regexp.MustCompile(`(?i)\bv?[0-9]+\.[0-9]+(?:\.[0-9]+)?(?:[-+][a-zA-Z0-9._-]+)?\b`)
 )
 
+func extractVersionLine(s string) string {
+	clean := ansiEscapeRe.ReplaceAllString(s, "")
+	for _, line := range strings.Split(clean, "\n") {
+		trimmed := strings.TrimSpace(strings.TrimRight(line, "\r"))
+		if trimmed == "" {
+			continue
+		}
+		lower := strings.ToLower(trimmed)
+		if strings.Contains(lower, "unknown flag") ||
+			strings.Contains(lower, "flag provided but not defined") ||
+			strings.Contains(lower, "unrecognized arguments") ||
+			strings.Contains(lower, "no input") ||
+			strings.Contains(lower, "usage:") ||
+			strings.Contains(lower, "invalid option") ||
+			strings.HasPrefix(lower, "error:") ||
+			strings.HasPrefix(lower, "[err]") ||
+			strings.HasPrefix(lower, "[ftl]") ||
+			strings.HasPrefix(lower, "[wrn]") {
+			continue
+		}
+		trimmed = strings.TrimSpace(pdPrefixRe.ReplaceAllString(trimmed, ""))
+		trimmed = strings.TrimSpace(verLabelRe.ReplaceAllString(trimmed, ""))
+		if trimmed == "" || !versionNumRe.MatchString(trimmed) {
+			continue
+		}
+		if len(trimmed) > 90 {
+			return trimmed[:90]
+		}
+		return trimmed
+	}
+	return ""
+}
+
 func firstNonEmptyLine(s string) string {
+	if ver := extractVersionLine(s); ver != "" {
+		return ver
+	}
 	clean := ansiEscapeRe.ReplaceAllString(s, "")
 	for _, line := range strings.Split(clean, "\n") {
 		trimmed := strings.TrimSpace(strings.TrimRight(line, "\r"))

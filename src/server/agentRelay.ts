@@ -28,7 +28,7 @@ import { db } from './db';
 const HEARTBEAT_INTERVAL_MS = 20_000;
 const CHALLENGE_TTL_MS = 30_000;
 const MAX_AGENTS_PER_WORKSPACE = 25;
-const MAX_MESSAGES_PER_MIN_PER_AGENT = 1200;
+const MAX_MESSAGES_PER_MIN_PER_AGENT = 20_000;
 const MAX_CONNECTIONS_PER_IP_PER_MIN = 60;
 const MAX_QUEUED_JOBS_PER_SERVER = 50;
 
@@ -75,7 +75,9 @@ interface ActiveAgentSocket {
   agentVersion: string;
   connectedAt: number;
   lastPongAt: number;
-  msgCountWindow: number[];
+  msgWindowStartMs: number;
+  msgCountInWindow: number;
+  rateLimitNotifiedInWindow: boolean;
   outSeq: number;
   lastReceivedSeq: number;
 }
@@ -323,10 +325,10 @@ export class AgentRelayHub {
         toolRunTimeoutSec > 0 ? (toolRunTimeoutSec + 60) * 1000 : 0,
       );
       const hardCeilingMs = Math.max(
-        isLongInstall ? Math.max(baseWaitMs, 15 * 60 * 1000) : baseWaitMs,
+        isLongInstall ? Math.max(baseWaitMs, 25 * 60 * 1000) : baseWaitMs,
         Math.min(3_660_000, requestedCeilingMs),
       );
-      const idleTimeoutMs = isLongInstall ? 5 * 60 * 1000 : hardCeilingMs;
+      const idleTimeoutMs = isLongInstall ? 8 * 60 * 1000 : hardCeilingMs;
 
       const tracker: PendingJobTracker = {
         jobId: payload.jobId,
@@ -485,23 +487,31 @@ export class AgentRelayHub {
       }
       const env = envRes.data;
 
-      // Rate-limit authenticated agent messages
-      if (authedSocket) {
+      // Rate-limit high-volume streaming frames (log/progress) per agent using an O(1) 60s window.
+      // Control and completion frames (result, job_ack, ping, pong, error) are NEVER dropped by log bursts.
+      if (authedSocket && (env.type === 'log' || env.type === 'progress')) {
         const now = Date.now();
-        authedSocket.msgCountWindow = authedSocket.msgCountWindow.filter((t) => t > now - 60_000);
-        if (authedSocket.msgCountWindow.length >= MAX_MESSAGES_PER_MIN_PER_AGENT) {
-          this.sendEnvelope(ws, {
-            v: RELAY_PROTOCOL_VERSION,
-            type: 'error',
-            id: env.id,
-            serverId: authedSocket.serverId,
-            seq: ++authedSocket.outSeq,
-            ts: new Date().toISOString(),
-            payload: { code: 'RATE_LIMITED', message: 'Per-agent message rate limit exceeded' },
-          });
+        if (now - authedSocket.msgWindowStartMs >= 60_000) {
+          authedSocket.msgWindowStartMs = now;
+          authedSocket.msgCountInWindow = 0;
+          authedSocket.rateLimitNotifiedInWindow = false;
+        }
+        if (authedSocket.msgCountInWindow >= MAX_MESSAGES_PER_MIN_PER_AGENT) {
+          if (!authedSocket.rateLimitNotifiedInWindow) {
+            authedSocket.rateLimitNotifiedInWindow = true;
+            this.sendEnvelope(ws, {
+              v: RELAY_PROTOCOL_VERSION,
+              type: 'error',
+              id: env.id,
+              serverId: authedSocket.serverId,
+              seq: ++authedSocket.outSeq,
+              ts: new Date().toISOString(),
+              payload: { code: 'RATE_LIMITED', message: 'Per-agent streaming log rate limit exceeded' },
+            });
+          }
           return;
         }
-        authedSocket.msgCountWindow.push(now);
+        authedSocket.msgCountInWindow += 1;
       }
 
       // ---- Unauthenticated Handshake: hello -> challenge -> auth -> auth_ok ----
@@ -599,7 +609,9 @@ export class AgentRelayHub {
             agentVersion: pendingChallenge.agentVersion,
             connectedAt: Date.now(),
             lastPongAt: Date.now(),
-            msgCountWindow: [],
+            msgWindowStartMs: Date.now(),
+            msgCountInWindow: 0,
+            rateLimitNotifiedInWindow: false,
             outSeq: 1,
             lastReceivedSeq: 0,
           };

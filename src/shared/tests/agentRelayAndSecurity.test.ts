@@ -486,3 +486,162 @@ test('AgentRelayHub authenticates Ed25519 agent over WebSocket, streams job resu
     await new Promise<void>((resolve) => httpServer.close(() => resolve()));
   }
 });
+
+test('AgentRelayHub streams 1,500+ log lines in a burst (e.g. go install -v nuclei) and never drops the result frame', async () => {
+  const wsId = `ws-burst-${crypto.randomBytes(4).toString('hex')}`;
+  db.createAnonymousWorkspace({
+    workspaceId: wsId,
+    name: 'Burst Relay Test WS',
+    recoveryKeyHash: 'hash',
+    ip: '127.0.0.1',
+  });
+
+  const { server } = db.createAgentServer(wsId, {
+    name: 'Nuclei Build Box',
+    systemFamily: 'ubuntu',
+    agentMode: 'allow-installs',
+  });
+
+  const agentKeys = crypto.generateKeyPairSync('ed25519');
+  const agentPubPem = agentKeys.publicKey.export({ type: 'spki', format: 'pem' }).toString();
+  db.completeAgentEnrollment(server.id, {
+    agentPublicKey: agentPubPem,
+    agentKeyFingerprint: crypto.createHash('sha256').update(agentPubPem).digest('hex'),
+    osInfo: 'Ubuntu 24.04',
+    arch: 'amd64',
+    hostname: 'nuclei-box',
+    initSystem: 'systemd',
+    agentVersion: '0.1.0',
+    runAsUser: 'reconflow-agent',
+    mode: 'allow-installs',
+  });
+
+  const relay = new AgentRelayHub();
+  const httpServer = http.createServer();
+  relay.attach(httpServer);
+  await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', resolve));
+  const addr = httpServer.address();
+  assert.ok(addr && typeof addr === 'object');
+
+  const client = new WebSocket(`ws://127.0.0.1:${addr.port}/agent/connect`);
+  try {
+    await new Promise<void>((resolve, reject) => {
+      client.on('open', () => {
+        client.send(
+          JSON.stringify({
+            v: 1,
+            type: 'hello',
+            id: 'hello-burst',
+            serverId: server.id,
+            seq: 1,
+            ts: new Date().toISOString(),
+            payload: { serverId: server.id, agentVersion: '0.1.0' },
+          }),
+        );
+      });
+
+      client.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString('utf8'));
+        if (msg.type === 'challenge') {
+          const sig = crypto
+            .sign(null, Buffer.from(`reconflow-auth-v1:${server.id}:${msg.payload.nonce}`, 'utf8'), agentKeys.privateKey)
+            .toString('base64url');
+          client.send(
+            JSON.stringify({
+              v: 1,
+              type: 'auth',
+              id: 'auth-burst',
+              serverId: server.id,
+              seq: 2,
+              ts: new Date().toISOString(),
+              payload: { signature: sig },
+            }),
+          );
+        } else if (msg.type === 'auth_ok') {
+          resolve();
+        } else if (msg.type === 'job') {
+          const signedJob = msg.payload;
+          const jid = signedJob.payload.jobId;
+          client.send(
+            JSON.stringify({
+              v: 1,
+              type: 'job_ack',
+              id: jid,
+              serverId: server.id,
+              seq: 0,
+              ts: new Date().toISOString(),
+              payload: { jobId: jid },
+            }),
+          );
+          // Blast 1,500 log frames in <50ms (previously exceeded 1,200/min limit and dropped result)
+          for (let i = 1; i <= 1500; i += 1) {
+            client.send(
+              JSON.stringify({
+                v: 1,
+                type: 'log',
+                id: jid,
+                serverId: server.id,
+                seq: i + 2,
+                ts: new Date().toISOString(),
+                payload: { jobId: jid, stream: 'stdout', line: `pkg/module-${i}` },
+              }),
+            );
+          }
+          client.send(
+            JSON.stringify({
+              v: 1,
+              type: 'result',
+              id: jid,
+              serverId: server.id,
+              seq: 1503,
+              ts: new Date().toISOString(),
+              payload: { jobId: jid, exitCode: 0, durationMs: 9500 },
+            }),
+          );
+        }
+      });
+
+      client.once('error', reject);
+    });
+
+    const { privateKey: wsPriv, publicKey: wsPub } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+    const fp = crypto
+      .createHash('sha256')
+      .update(wsPub.export({ type: 'spki', format: 'der' }))
+      .digest('hex');
+    const jobPayload: AgentJobPayload = {
+      jobId: 'job-burst-nuclei',
+      serverId: server.id,
+      workspaceKeyId: fp,
+      type: 'tool_install',
+      tool: 'nuclei',
+      args: { target: 'nuclei', upgrade: false, allowSystemHelper: true },
+      issuedAt: new Date().toISOString(),
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      nonce: 'nonce-burst-12345678',
+    };
+    const jobSig = crypto
+      .sign('sha256', Buffer.from(canonicalJson(jobPayload), 'utf8'), {
+        key: wsPriv,
+        dsaEncoding: 'ieee-p1363',
+      })
+      .toString('base64url');
+
+    let logCount = 0;
+    const res = await relay.submitSignedJob(
+      { payload: jobPayload, signature: jobSig, alg: 'ES256' },
+      { onLog: () => { logCount += 1; } },
+    );
+    assert.equal(res.exitCode, 0);
+    assert.equal(logCount, 1500);
+  } finally {
+    try {
+      client.terminate();
+    } catch {
+      // ignore
+    }
+    relay.close();
+    await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+  }
+});
+
