@@ -233,3 +233,28 @@ test('Dockerfile bundles multi-arch Go agent binaries and install.sh defaults to
     'install.sh dry-run must NOT point to GitHub Releases',
   );
 });
+
+test('server.ts checks workspace trust key before consuming enroll token and docs cover uninitialized trust key error', () => {
+  const serverSource = fs.readFileSync(path.join(ROOT_DIR, 'server.ts'), 'utf8');
+  const enrollStart = serverSource.indexOf("app.post('/api/agent/enroll'");
+  assert.ok(enrollStart > 0, 'server.ts must define POST /api/agent/enroll');
+  const enrollSlice = serverSource.slice(enrollStart, enrollStart + 3500);
+  const wsKeyCheckIdx = enrollSlice.indexOf('db.getWorkspaceSigningKey(found.server.workspaceId)');
+  const consumeIdx = enrollSlice.indexOf('db.completeAgentEnrollment(');
+  assert.ok(wsKeyCheckIdx > 0 && consumeIdx > 0, 'enroll handler must check workspace key and complete enrollment');
+  assert.ok(
+    wsKeyCheckIdx < consumeIdx,
+    'server.ts must check workspace signing key BEFORE consuming the single-use enrollment token',
+  );
+  assert.match(enrollSlice, /res\.status\(412\)/, 'missing workspace signing key must return HTTP 412');
+
+  for (const relDoc of ['docs/agent-verification.md', 'docs/self-hosting.md', 'apps/agent/README.md']) {
+    const content = fs.readFileSync(path.join(ROOT_DIR, relDoc), 'utf8');
+    assert.ok(
+      content.includes('server did not return a workspace signing public key'),
+      `${relDoc} must document the exact enroll error message`,
+    );
+    assert.match(content, /crypto\.subtle/, `${relDoc} must explain browser WebCrypto Secure Context requirement`);
+    assert.match(content, /ssh -L/, `${relDoc} must document the SSH tunnel workaround for plain-HTTP LAN hosts`);
+  }
+});

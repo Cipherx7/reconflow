@@ -476,6 +476,15 @@ async function bootstrap() {
       return;
     }
 
+    const wsKey = db.getWorkspaceSigningKey(found.server.workspaceId);
+    if (!wsKey) {
+      res.status(412).json({
+        error:
+          'Workspace trust key is not initialized yet. Open this workspace in your browser over HTTPS (or via an SSH tunnel at http://127.0.0.1:<port>) so WebCrypto can generate your ECDSA P-256 signing key, then retry enrollment. Your enrollment token was not consumed.',
+      });
+      return;
+    }
+
     const fp = `sha256:${crypto.createHash('sha256').update(parsed.data.agentPublicKey.trim(), 'utf8').digest('hex')}`;
     const updated = db.completeAgentEnrollment(found.server.id, {
       agentPublicKey: parsed.data.agentPublicKey.trim(),
@@ -494,7 +503,6 @@ async function bootstrap() {
       return;
     }
 
-    const wsKey = db.getWorkspaceSigningKey(updated.workspaceId);
     const runtimeCfg = buildRuntimePublicConfig(appConfig, getRequestOrigin(req));
     db.appendAuditLog({
       workspaceId: updated.workspaceId,
@@ -514,9 +522,7 @@ async function bootstrap() {
       relayUrl: runtimeCfg.relayUrl,
       minAgentVersion: MIN_SUPPORTED_AGENT_VERSION,
       latestAgentVersion: LATEST_AGENT_VERSION,
-      workspaceSigningKey: wsKey
-        ? { publicKeyPem: wsKey.publicKeyPem, fingerprint: wsKey.fingerprint }
-        : null,
+      workspaceSigningKey: { publicKeyPem: wsKey.publicKeyPem, fingerprint: wsKey.fingerprint },
     });
   });
 

@@ -24,3 +24,7 @@ CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o reconflow-agent ./cmd/recon
 - `reconflow-agent self-update --version vX.Y.Z`
 - `reconflow-agent uninstall`
 - `reconflow-agent version`
+
+## Troubleshooting Enrollment
+- **`server did not return a workspace signing public key; initialize the workspace in your browser first`** (or HTTP `412` `Workspace trust key is not initialized yet`):
+  The workspace ECDSA P-256 trust key is generated in the browser on first load using `window.crypto.subtle`, which browsers only enable in **Secure Contexts** (`https://...` or `http://127.0.0.1` / `http://localhost`). If you opened ReconFlow at a plain HTTP IP (e.g. `http://10.10.20.13:5050`), either enable HTTPS (`sh scripts/setup.sh` Option 1/2) or open the UI through an SSH tunnel (`ssh -L 5050:127.0.0.1:5050 user@10.10.20.13` -> open `http://127.0.0.1:5050`) so the trust key initializes, then re-run enrollment with the generated `--trust-key`. See `docs/agent-verification.md` for details.

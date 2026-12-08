@@ -359,6 +359,7 @@ interface ReconStoreState {
       targetVersion?: string;
     },
   ) => Promise<AgentJobRunResponse>;
+  initializeWorkspaceSigningKey: () => Promise<WorkspaceSigningKeyBundle>;
   revokeAgentServer: (serverId: string) => Promise<void>;
   rotateAgentKey: (serverId: string) => Promise<AgentEnrollResponse>;
   loadScheduleGrants: (workflowId: string) => Promise<ScheduleGrantSummary[]>;
@@ -3488,26 +3489,46 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
       return () => ctrl.abort();
     },
 
+    initializeWorkspaceSigningKey: async () => {
+      const existing = get().workspaceSigningKey;
+      if (existing) return existing;
+      const wsId = get().workspaceId;
+      const recoveryKey = get().recoveryKey;
+      if (!wsId || !recoveryKey) {
+        throw new Error('Workspace session is not ready yet.');
+      }
+      const existingRemote = await apiFetch<{
+        signingKey: { publicKeyPem: string; fingerprint: string; encryptedPrivateKey: string } | null;
+      }>('/api/workspace/signing-key', { method: 'GET' }, getAuth()).catch(() => ({ signingKey: null }));
+      let bundle: WorkspaceSigningKeyBundle;
+      if (existingRemote.signingKey) {
+        bundle = await unlockWorkspaceSigningKey(recoveryKey, existingRemote.signingKey);
+      } else {
+        bundle = await generateWorkspaceSigningKeyPair(recoveryKey);
+        await apiFetch(
+          '/api/workspace/signing-key',
+          {
+            method: 'PUT',
+            body: JSON.stringify({
+              publicKeyPem: bundle.publicKeyPem,
+              fingerprint: bundle.fingerprint,
+              encryptedPrivateKey: bundle.encryptedPrivateKey,
+            }),
+          },
+          getAuth(),
+        );
+      }
+      set({ workspaceSigningKey: bundle });
+      return bundle;
+    },
+
     runSignedAgentJob: async (serverId, spec) => {
       const wsId = get().workspaceId;
       let signingKey = get().workspaceSigningKey;
       const recoveryKey = get().recoveryKey;
       if (!wsId) throw new Error('Workspace is not initialized');
       if (!signingKey && recoveryKey) {
-        signingKey = await generateWorkspaceSigningKeyPair(recoveryKey);
-        await apiFetch(
-          '/api/workspace/signing-key',
-          {
-            method: 'PUT',
-            body: JSON.stringify({
-              publicKeyPem: signingKey.publicKeyPem,
-              fingerprint: signingKey.fingerprint,
-              encryptedPrivateKey: signingKey.encryptedPrivateKey,
-            }),
-          },
-          getAuth(),
-        );
-        set({ workspaceSigningKey: signingKey });
+        signingKey = await get().initializeWorkspaceSigningKey();
       }
       if (!signingKey) {
         throw new Error('Workspace signing key is unavailable in this browser context.');

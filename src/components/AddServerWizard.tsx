@@ -22,6 +22,7 @@ import {
   X,
 } from 'lucide-react';
 import type { AllowlistedTool } from '../../packages/core/agentProtocol';
+import { isSubtleCryptoAvailable } from '../client/cryptoVault';
 import { formatShortFingerprint } from '../client/signingVault';
 import {
   canNavigateToStep,
@@ -148,10 +149,12 @@ export function AddServerWizard({
   const regenerateAgentEnrollToken = useReconStore((s) => s.regenerateAgentEnrollToken);
   const subscribeAgentStatus = useReconStore((s) => s.subscribeAgentStatus);
   const runSignedAgentJob = useReconStore((s) => s.runSignedAgentJob);
+  const initializeWorkspaceSigningKey = useReconStore((s) => s.initializeWorkspaceSigningKey);
   const servers = useReconStore((s) => s.servers);
   const workspaceSigningKey = useReconStore((s) => s.workspaceSigningKey);
   const runtimeConfig = useReconStore((s) => s.runtimeConfig);
   const setToast = useReconStore((s) => s.setToast);
+  const [initializingKey, setInitializingKey] = useState(false);
 
   const [step, setStep] = useState<WizardStep>(initialEnroll ? 4 : 1);
   const [name, setName] = useState(initialServer?.name ?? '');
@@ -230,6 +233,48 @@ export function AddServerWizard({
       agentVersion: runtimeConfig?.latestAgentVersion ?? '0.1.0',
     });
   }, [enrollData, activeOrigin, workspaceSigningKey?.fingerprint, agentMode, runtimeConfig?.latestAgentVersion]);
+
+  const activeTrustFingerprint = enrollData?.workspaceTrustFingerprint ?? workspaceSigningKey?.fingerprint ?? null;
+  const subtleCryptoReady = isSubtleCryptoAvailable();
+
+  const sshTunnelHelper = useMemo(() => {
+    try {
+      const parsed = new URL(detectedOrigin);
+      const port = parsed.port || (parsed.protocol === 'https:' ? '443' : '80');
+      return {
+        port,
+        sshCmd: `ssh -L ${port}:127.0.0.1:${port} root@${parsed.hostname}`,
+        localUrl: `http://127.0.0.1:${port}`,
+      };
+    } catch {
+      return {
+        port: '8080',
+        sshCmd: 'ssh -L 8080:127.0.0.1:8080 root@<reconflow-host>',
+        localUrl: 'http://127.0.0.1:8080',
+      };
+    }
+  }, [detectedOrigin]);
+
+  const handleInitializeTrustKey = async () => {
+    setInitializingKey(true);
+    setErrorMsg(null);
+    try {
+      const bundle = await initializeWorkspaceSigningKey();
+      setEnrollData((prev) =>
+        prev
+          ? {
+              ...prev,
+              workspaceTrustFingerprint: bundle.fingerprint,
+            }
+          : prev,
+      );
+      setToast({ kind: 'ok', message: 'Workspace trust key initialized.' });
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to initialize workspace trust key.');
+    } finally {
+      setInitializingKey(false);
+    }
+  };
 
   const binariesBundled = enrollData?.agentBinariesBundled ?? runtimeConfig?.agentBinariesBundled ?? false;
 
@@ -1063,13 +1108,93 @@ docker run -d --name reconflow-agent --restart unless-stopped \\
                     </span>
                   </div>
                   <div className="flex items-center gap-1.5 min-w-0">
-                    <Shield className="w-3.5 h-3.5 text-[var(--rf-ok)] shrink-0" aria-hidden="true" />
+                    <Shield
+                      className={`w-3.5 h-3.5 shrink-0 ${
+                        activeTrustFingerprint ? 'text-[var(--rf-ok)]' : 'text-[var(--rf-warn)]'
+                      }`}
+                      aria-hidden="true"
+                    />
                     <span className="text-[var(--rf-mut)]">Trust key:</span>
-                    <code className="font-mono text-[var(--rf-fg)]" data-testid="workspace-trust-fp">
-                      {formatShortFingerprint(enrollData.workspaceTrustFingerprint ?? workspaceSigningKey?.fingerprint ?? '')}
+                    <code
+                      className={`font-mono ${activeTrustFingerprint ? 'text-[var(--rf-fg)]' : 'text-[var(--rf-warn)]'}`}
+                      data-testid="workspace-trust-fp"
+                    >
+                      {formatShortFingerprint(activeTrustFingerprint ?? '')}
                     </code>
                   </div>
                 </div>
+
+                {!activeTrustFingerprint && (
+                  <div
+                    role="alert"
+                    data-testid="trust-key-uninitialized-notice"
+                    className="rounded-md border border-[var(--rf-warn)]/50 bg-[var(--rf-warn)]/[0.08] p-3.5 text-[12px] space-y-2.5"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="font-semibold text-[var(--rf-fg)] flex items-center gap-2">
+                        <AlertTriangle className="w-4 h-4 text-[var(--rf-warn)] shrink-0" aria-hidden="true" />
+                        Workspace trust key is uninitialized — agent enrollment will be rejected
+                      </div>
+                      {subtleCryptoReady && (
+                        <button
+                          type="button"
+                          disabled={initializingKey}
+                          onClick={() => void handleInitializeTrustKey()}
+                          data-testid="init-trust-key-btn"
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] text-[11.5px] font-medium hover:brightness-105 disabled:opacity-50"
+                        >
+                          <KeyRound className="w-3.5 h-3.5" aria-hidden="true" />
+                          {initializingKey ? 'Initializing...' : 'Initialize trust key'}
+                        </button>
+                      )}
+                    </div>
+                    {subtleCryptoReady ? (
+                      <p className="text-[var(--rf-mut)] leading-relaxed">
+                        Your browser supports WebCrypto, but the workspace ECDSA P-256 signing key has not been uploaded yet. Click{' '}
+                        <strong className="text-[var(--rf-fg)]">Initialize trust key</strong> above before running the enroll command.
+                      </p>
+                    ) : (
+                      <div className="space-y-2 text-[var(--rf-mut)] leading-relaxed">
+                        <p>
+                          ReconFlow automatically generates your workspace&apos;s ECDSA P-256 trust key in the browser on first load using WebCrypto (
+                          <code className="font-mono text-[var(--rf-fg)]">crypto.subtle</code>). Browsers block{' '}
+                          <code className="font-mono text-[var(--rf-fg)]">crypto.subtle</code> on plain{' '}
+                          <code className="font-mono text-[var(--rf-fg)]">http://&lt;ip&gt;</code> origins, so enrolling right now fails with{' '}
+                          <code className="font-mono text-[var(--rf-fg)]">server did not return a workspace signing public key</code>.
+                        </p>
+                        <div className="rounded border border-[var(--rf-line)] bg-[var(--rf-bg)] p-2.5 space-y-1.5 text-[11.5px]">
+                          <div className="font-medium text-[var(--rf-fg)]">
+                            Fix option A (fastest, no domain needed) — open ReconFlow over an SSH tunnel:
+                          </div>
+                          <div className="flex items-center justify-between gap-2 bg-[var(--rf-code)] px-2.5 py-1.5 rounded border border-white/10">
+                            <code className="font-mono text-[var(--rf-code-fg)] truncate">{sshTunnelHelper.sshCmd}</code>
+                            <button
+                              type="button"
+                              onClick={() => void handleCopy('ssh-tunnel-cmd', sshTunnelHelper.sshCmd)}
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-[var(--rf-line)] bg-[var(--rf-panel)] text-[11px] text-[var(--rf-fg)] hover:border-[var(--rf-accent)] shrink-0"
+                            >
+                              {copiedId === 'ssh-tunnel-cmd' ? (
+                                <Check className="w-3 h-3 text-[var(--rf-ok)]" />
+                              ) : (
+                                <Copy className="w-3 h-3" />
+                              )}
+                              {copiedId === 'ssh-tunnel-cmd' ? 'Copied' : 'Copy'}
+                            </button>
+                          </div>
+                          <p>
+                            Then open <code className="font-mono text-[var(--rf-fg)]">{sshTunnelHelper.localUrl}</code> in your browser (a Secure Context) — the trust key initializes automatically. Keep{' '}
+                            <strong className="text-[var(--rf-fg)]">Reachable ReconFlow URL</strong> set to{' '}
+                            <code className="font-mono text-[var(--rf-fg)]">{activeOrigin}</code> if your agent connects over LAN.
+                          </p>
+                          <div className="pt-1 font-medium text-[var(--rf-fg)]">
+                            Fix option B (production recommended) — enable HTTPS via{' '}
+                            <code className="font-mono">sh scripts/setup.sh</code> (Option 1 Caddy or Option 2 Nginx UI).
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {effectiveCommands.releaseSource === 'self-hosted' && !binariesBundled && (
                   <div className="rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-3.5 py-2.5 text-[11.5px] text-[var(--rf-mut)] flex items-start gap-2">

@@ -128,3 +128,24 @@ Back up `RECONFLOW_MASTER_KEY` (or `/data/.master.key`) separately from database
 - Keep container `read_only: true` and `cap_drop: [ALL]` (already default in `docker-compose.yml`).
 - Never leave `AUTH_MODE=none` on a non-loopback address (ReconFlow logs a startup warning and shows a persistent UI banner if detected).
 - For public multi-tenant deployments, set `PUBLIC_MODE=true` and `APP_URL=https://...` so backend SSH is permanently disabled and HTTPS is enforced.
+
+## 8. Troubleshooting
+
+### `Trust key: uninitialized` / `reconflow-agent enroll failed: server did not return a workspace signing public key; initialize the workspace in your browser first`
+
+**Why this happens:**
+- ReconFlow initializes each workspace's **ECDSA P-256 Trust Key** automatically on first load in your browser using the Web Crypto API (`window.crypto.subtle`), then uploads the public key via `PUT /api/workspace/signing-key`.
+- When you access ReconFlow over **plain HTTP on a LAN or public IP** (for example `http://10.10.20.13:5050` in Direct `0.0.0.0` mode), browsers treat the origin as an **insecure context** and disable `window.crypto.subtle`.
+- As a result, `Trust key` remains `uninitialized`, the install command omits `--trust-key`, and `reconflow-agent enroll` fails because the server has no workspace signing public key to return (newer server versions reject enrollment with HTTP `412` before consuming the token).
+
+**How to fix:**
+1. **No domain yet (SSH tunnel to `127.0.0.1` — fastest):**
+   From your local machine, open an SSH tunnel to your ReconFlow host:
+   ```bash
+   ssh -L 5050:127.0.0.1:5050 root@<reconflow-host-ip>
+   ```
+   Open **`http://127.0.0.1:5050`** in your browser (`127.0.0.1` is treated as a browser Secure Context). The ECDSA P-256 Trust Key initializes automatically and Step 4 displays `Trust key: sha256:...`. If your recon server connects over the LAN IP, set **Reachable ReconFlow URL** in the Add Server wizard to `http://<reconflow-host-ip>:5050`, copy the updated install command (now containing `--trust-key`), and run it on your target server.
+2. **Production / LAN team access (HTTPS — recommended):**
+   Re-run `sh scripts/setup.sh` and select **Option 1 (Caddy automatic HTTPS)** or **Option 2 (Nginx UI)**, or put ReconFlow behind an existing TLS reverse proxy / Tailscale HTTPS, and open the UI over `https://...`.
+
+See [docs/agent-verification.md](./agent-verification.md) for full details on trust-key verification.
