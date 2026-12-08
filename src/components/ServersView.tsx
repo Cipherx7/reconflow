@@ -26,7 +26,12 @@ import {
   type ServerSetupDraft,
   type WizardStep,
 } from '../shared/addServerWizardLogic';
+import type { AllowlistedTool } from '../../packages/core/agentProtocol';
 import { CORE_TOOL_BINARIES } from '../shared/nodes';
+import {
+  evaluateToolDependencies,
+  type AgentDependencySnapshot,
+} from '../shared/toolDependencies';
 import { cleanToolVersion } from '../shared/toolVersion';
 import type { ServerRecord } from '../shared/types';
 import { useReconStore } from '../store/useReconStore';
@@ -941,10 +946,44 @@ export function ServersView() {
                         setToolStartedAtMs(Date.now());
                         try {
                           if (isAgent) {
+                            const allowTool = bin as AllowlistedTool;
+                            appendServerTerminal(srvId, bin, 'system', `Running pre-install dependency check for ${bin}...`);
+                            try {
+                              const probeRes = await runSignedAgentJob(srvId, {
+                                type: 'system_info',
+                                timeoutSec: 30,
+                              });
+                              const deps = (probeRes.result?.data?.dependencies ?? null) as AgentDependencySnapshot | null;
+                              const depReport = evaluateToolDependencies(allowTool, deps);
+                              for (const line of depReport.summaryLines) {
+                                const streamKind: LiveTerminalEntry['stream'] = line.includes('[FAIL]')
+                                  ? 'err'
+                                  : line.includes('[WARN]')
+                                    ? 'stderr'
+                                    : line.includes('passed')
+                                      ? 'ok'
+                                      : 'system';
+                                appendServerTerminal(srvId, bin, streamKind, line);
+                              }
+                              if (!depReport.ready) {
+                                const errText = depReport.blockers.join(' ');
+                                appendServerTerminal(srvId, bin, 'err', `ERROR: ${errText}`);
+                                setToast({ kind: 'err', message: errText });
+                                return;
+                              }
+                            } catch (probeErr) {
+                              appendServerTerminal(
+                                srvId,
+                                bin,
+                                'stderr',
+                                `Dependency pre-check warning: ${probeErr instanceof Error ? probeErr.message : 'probe failed'} — continuing to agent-side check...`,
+                              );
+                            }
+
                             appendServerTerminal(srvId, bin, 'system', `Signing & dispatching ${installed ? 'tool_update' : 'tool_install'} for ${bin}...`);
                             const res = await runSignedAgentJob(srvId, {
                               type: installed ? 'tool_update' : 'tool_install',
-                              tool: bin as import('../../packages/core/agentProtocol').AllowlistedTool,
+                              tool: allowTool,
                               timeoutSec: 540,
                               onStart: (evt) => {
                                 appendServerTerminal(

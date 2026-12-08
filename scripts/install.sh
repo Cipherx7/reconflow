@@ -302,6 +302,12 @@ EOF_HELPER
     printf '# ReconFlow fixed-recipe installer (no arbitrary commands)\n%s ALL=(root) NOPASSWD: /usr/local/lib/reconflow/install-helper install-base, /usr/local/lib/reconflow/install-helper install-go, /usr/local/lib/reconflow/install-helper install-uv\n' "$RUN_USER" > /etc/sudoers.d/reconflow-agent
     chmod 440 /etc/sudoers.d/reconflow-agent
   fi
+  if ! command -v uv >/dev/null 2>&1 && [ ! -x "${STATE_DIR}/bin/uv" ] && [ ! -x /usr/local/bin/uv ]; then
+    printf 'Pre-installing uv (Python tool runtime) into /usr/local/bin...\n'
+    if ! /usr/local/lib/reconflow/install-helper install-uv >/dev/null 2>&1; then
+      printf 'Note: uv pre-install skipped; agent will auto-download uv into %s/bin/uv when needed.\n' "$STATE_DIR"
+    fi
+  fi
 fi
 
 # Start hardened systemd service when available

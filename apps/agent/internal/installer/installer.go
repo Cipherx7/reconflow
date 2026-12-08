@@ -16,6 +16,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/reconflow/reconflow/apps/agent/internal/config"
@@ -210,6 +211,11 @@ func InstallTool(ctx context.Context, cfg *config.Config, tool string, onLog fun
 	stateDir := resolveStateDir(cfg)
 	env := buildInstallerEnv(cfg)
 	binDir := filepath.Join(stateDir, "bin")
+
+	// Mandatory pre-install dependency check streamed before installing any tool
+	if err := runPreInstallDependencyCheck(stateDir, tool, onLog); err != nil {
+		return err
+	}
 
 	// If Go package recipe exists
 	if pkg, ok := GoToolPackages[tool]; ok {
@@ -610,11 +616,161 @@ func runInstallHelper(ctx context.Context, action string, onLog func(stream, lin
 		cmd := exec.CommandContext(ctx, config.DefaultInstallHelperPath, action)
 		return runStreamingCommand(ctx, cmd, onLog)
 	}
+	if hasNoNewPrivileges() {
+		return fmt.Errorf("cannot elevate with sudo because systemd NoNewPrivileges=yes is active (direct non-root install is preferred)")
+	}
 	if onLog != nil {
 		onLog("stdout", fmt.Sprintf("$ sudo -n %s %s", config.DefaultInstallHelperPath, action))
 	}
 	cmd := exec.CommandContext(ctx, "sudo", "-n", config.DefaultInstallHelperPath, action)
 	return runStreamingCommand(ctx, cmd, onLog)
+}
+
+func hasNoNewPrivileges() bool {
+	raw, err := os.ReadFile("/proc/self/status")
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		if strings.HasPrefix(line, "NoNewPrivs:") {
+			return strings.TrimSpace(strings.TrimPrefix(line, "NoNewPrivs:")) == "1"
+		}
+	}
+	return false
+}
+
+// DetectDependencies inspects host runtimes and state directory readiness before installing tools.
+func DetectDependencies(stateDir string) map[string]any {
+	if stateDir == "" {
+		stateDir = "/var/lib/reconflow-agent"
+	}
+	binDir := filepath.Join(stateDir, "bin")
+	_ = os.MkdirAll(binDir, 0o755)
+	writable := isDirWritable(binDir)
+	diskFreeMb := freeDiskMB(stateDir)
+
+	goPath := findGoBinary(stateDir)
+	uvPath := findUvBinary(stateDir)
+	gitPath, _ := exec.LookPath("git")
+	pyPath, _ := exec.LookPath("python3")
+	curlPath, _ := exec.LookPath("curl")
+
+	return map[string]any{
+		"go":             probeDepInfo(goPath, "version"),
+		"uv":             probeDepInfo(uvPath, "--version"),
+		"git":            probeDepInfo(gitPath, "--version"),
+		"python3":        probeDepInfo(pyPath, "--version"),
+		"curl":           probeDepInfo(curlPath, "--version"),
+		"diskFreeMb":     diskFreeMb,
+		"writableBinDir": writable,
+		"binDir":         binDir,
+		"runningAsRoot":  os.Geteuid() == 0,
+	}
+}
+
+func probeDepInfo(binPath, flag string) map[string]any {
+	if binPath == "" {
+		return map[string]any{"installed": false}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	cmd := exec.CommandContext(ctx, binPath, flag)
+	cmd.Env = append(os.Environ(), "NO_COLOR=1")
+	raw, _ := cmd.CombinedOutput()
+	cancel()
+	ver := firstNonEmptyLine(string(raw))
+	return map[string]any{
+		"installed": true,
+		"path":      binPath,
+		"version":   ver,
+	}
+}
+
+func isDirWritable(dir string) bool {
+	f, err := os.CreateTemp(dir, ".rf-write-check-*")
+	if err != nil {
+		return false
+	}
+	name := f.Name()
+	_ = f.Close()
+	_ = os.Remove(name)
+	return true
+}
+
+func freeDiskMB(path string) int64 {
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(path, &st); err != nil {
+		return -1
+	}
+	return int64((uint64(st.Bavail) * uint64(st.Bsize)) / (1024 * 1024))
+}
+
+func runPreInstallDependencyCheck(stateDir, tool string, onLog func(stream, line string)) error {
+	logLine := func(stream, msg string) {
+		if onLog != nil {
+			onLog(stream, msg)
+		}
+	}
+
+	binDir := filepath.Join(stateDir, "bin")
+	_ = os.MkdirAll(binDir, 0o755)
+	logLine("stdout", fmt.Sprintf("--- Dependency check for %s ---", tool))
+
+	if !isDirWritable(binDir) {
+		msg := fmt.Sprintf("  [FAIL] Agent bin directory is not writable: %s", binDir)
+		logLine("stderr", msg)
+		return fmt.Errorf("dependency check failed for %s: %s is not writable", tool, binDir)
+	}
+	logLine("stdout", fmt.Sprintf("  [OK]   State bin dir writable (%s)", binDir))
+
+	diskMb := freeDiskMB(stateDir)
+	if diskMb >= 0 {
+		if diskMb < 150 {
+			msg := fmt.Sprintf("  [FAIL] Insufficient free disk space (%d MB free; need >= 150 MB)", diskMb)
+			logLine("stderr", msg)
+			return fmt.Errorf("dependency check failed for %s: only %d MB free on %s", tool, diskMb, stateDir)
+		}
+		logLine("stdout", fmt.Sprintf("  [OK]   Disk space: %d MB free", diskMb))
+	}
+
+	if _, isGo := GoToolPackages[tool]; isGo {
+		if goBin := findGoBinary(stateDir); goBin != "" {
+			info := probeDepInfo(goBin, "version")
+			logLine("stdout", fmt.Sprintf("  [OK]   go: %s (%s)", info["version"], goBin))
+		} else {
+			logLine("stdout", "  [AUTO] go: not found — will auto-bootstrap into "+filepath.Join(stateDir, "toolchain", "go")+" (no sudo)")
+		}
+		if gitBin, err := exec.LookPath("git"); err == nil {
+			info := probeDepInfo(gitBin, "--version")
+			logLine("stdout", fmt.Sprintf("  [OK]   git: %s (%s)", info["version"], gitBin))
+		} else {
+			logLine("stderr", "  [WARN] git: not found (some Go modules may require git)")
+		}
+	} else if _, isUv := UvToolSpecs[tool]; isUv {
+		if uvBin := findUvBinary(stateDir); uvBin != "" {
+			info := probeDepInfo(uvBin, "--version")
+			logLine("stdout", fmt.Sprintf("  [OK]   uv: %s (%s)", info["version"], uvBin))
+		} else {
+			logLine("stdout", "  [AUTO] uv: not found — will auto-download official uv binary into "+binDir+" (no sudo)")
+		}
+		if tool == "theHarvester" {
+			if gitBin, err := exec.LookPath("git"); err == nil {
+				info := probeDepInfo(gitBin, "--version")
+				logLine("stdout", fmt.Sprintf("  [OK]   git: %s (%s)", info["version"], gitBin))
+			} else {
+				logLine("stderr", "  [FAIL] git: missing (required to install theHarvester from GitHub)")
+				return fmt.Errorf("dependency check failed for theHarvester: git is not installed; install git (e.g. sudo apt-get install -y git) and retry")
+			}
+		}
+		if pyBin, err := exec.LookPath("python3"); err == nil {
+			info := probeDepInfo(pyBin, "--version")
+			logLine("stdout", fmt.Sprintf("  [OK]   python3: %s", info["version"]))
+		} else {
+			logLine("stdout", "  [AUTO] python3: not found — uv will provision an isolated Python runtime automatically")
+		}
+	}
+
+	logLine("stdout", fmt.Sprintf("--- Dependency check passed for %s ---", tool))
+	return nil
 }
 
 func DetectSystemFacts() map[string]any {

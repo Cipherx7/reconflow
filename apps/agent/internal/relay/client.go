@@ -255,6 +255,7 @@ func (c *Client) handleSignedJob(ctx context.Context, signed *protocol.SignedJob
 	case "system_info":
 		facts := installer.DetectSystemFacts()
 		facts["tools"] = installer.DetectTools(c.execMgr)
+		facts["dependencies"] = installer.DetectDependencies(c.cfg.StateDir)
 		c.sendReliable("result", jobID, map[string]any{
 			"jobId":      jobID,
 			"exitCode":   0,

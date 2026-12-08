@@ -44,6 +44,10 @@ import {
   buildAgentInstallCommands,
   classifyServerReachability,
 } from '../shared/serverReachability';
+import {
+  evaluateToolDependencies,
+  type AgentDependencySnapshot,
+} from '../shared/toolDependencies';
 import type { ServerRecord, ServerSystemFamily } from '../shared/types';
 import { useReconStore, type AgentEnrollResponse } from '../store/useReconStore';
 import { LiveInstallTerminal, type LiveTerminalEntry } from './LiveInstallTerminal';
@@ -655,15 +659,57 @@ export function AddServerWizard({
     if (!serverId) return;
     setActiveInstallTool(tool);
     setInstallStartedAtMs(Date.now());
-    const startLine = `Signing & dispatching tool_install job for ${tool}...`;
-    appendTerminalEntry(tool, 'system', startLine);
+    const depCheckStart = `Running pre-install dependency check for ${tool}...`;
+    appendTerminalEntry(tool, 'system', depCheckStart);
     setToolStates((prev) => ({
       ...prev,
-      [tool]: { status: 'running', logs: [startLine] },
+      [tool]: { status: 'running', logs: [depCheckStart] },
     }));
 
-    const streamedLines: string[] = [startLine];
+    const streamedLines: string[] = [depCheckStart];
     try {
+      // Pre-install dependency probe on the agent host
+      try {
+        const probeRes = await runSignedAgentJob(serverId, {
+          type: 'system_info',
+          timeoutSec: 30,
+        });
+        const deps = (probeRes.result?.data?.dependencies ?? null) as AgentDependencySnapshot | null;
+        const depReport = evaluateToolDependencies(tool, deps);
+        for (const line of depReport.summaryLines) {
+          streamedLines.push(line);
+          const streamKind: LiveTerminalEntry['stream'] = line.includes('[FAIL]')
+            ? 'err'
+            : line.includes('[WARN]')
+              ? 'stderr'
+              : line.includes('passed')
+                ? 'ok'
+                : 'system';
+          appendTerminalEntry(tool, streamKind, line);
+        }
+        setToolStates((prev) => ({
+          ...prev,
+          [tool]: { status: 'running', logs: [...streamedLines] },
+        }));
+        if (!depReport.ready) {
+          const errText = depReport.blockers.join(' ');
+          appendTerminalEntry(tool, 'err', `ERROR: ${errText}`);
+          setToolStates((prev) => ({
+            ...prev,
+            [tool]: { status: 'failed', logs: [...streamedLines, `ERROR: ${errText}`], error: errText },
+          }));
+          return;
+        }
+      } catch (probeErr) {
+        const warnLine = `Dependency pre-check warning: ${probeErr instanceof Error ? probeErr.message : 'probe failed'} — continuing to agent-side check...`;
+        streamedLines.push(warnLine);
+        appendTerminalEntry(tool, 'stderr', warnLine);
+      }
+
+      const startLine = `Signing & dispatching tool_install job for ${tool}...`;
+      streamedLines.push(startLine);
+      appendTerminalEntry(tool, 'system', startLine);
+
       const res = await runSignedAgentJob(serverId, {
         type: 'tool_install',
         tool,
