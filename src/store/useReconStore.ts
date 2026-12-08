@@ -6,6 +6,7 @@ import {
   decryptSecretsFromCloud,
   deriveAuthVerifier,
   encryptSecretsForCloud,
+  generateClientRandomId,
   generateRecoveryKey,
   generateWorkspaceId,
   loadLocalWorkspaceSession,
@@ -513,7 +514,7 @@ function getOrCreateClientTabId(): string {
   try {
     const existing = window.sessionStorage.getItem('reconflow-tab-id');
     if (existing) return existing;
-    const fresh = `tab-${crypto.randomUUID().slice(0, 12)}`;
+    const fresh = generateClientRandomId('tab', 6);
     window.sessionStorage.setItem('reconflow-tab-id', fresh);
     return fresh;
   } catch {
@@ -3527,7 +3528,7 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
                 }
               : {};
       const jobPayload = {
-        jobId: `job-${crypto.randomUUID().slice(0, 12)}`,
+        jobId: generateClientRandomId('job', 6),
         serverId,
         workspaceKeyId: signingKey.fingerprint,
         type: spec.type,
@@ -3613,7 +3614,7 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
       const daysValid = Math.min(90, Math.max(1, opts?.daysValid ?? 30));
       const now = Date.now();
       const payload = {
-        grantId: `grant-${crypto.randomUUID().slice(0, 12)}`,
+        grantId: generateClientRandomId('grant', 6),
         workspaceId: wsId,
         workspaceKeyId: signingKey.fingerprint,
         workflowId,

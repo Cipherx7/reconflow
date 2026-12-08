@@ -7,6 +7,11 @@ import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { isSelfHostedMode, ReconDatabase, resolveStorageConfig } from '../../server/db';
 import { formatPgStartupErrorHint } from '../../server/pg/pool';
+import {
+  computeClientFingerprint,
+  deriveAuthVerifier,
+  generateClientRandomId,
+} from '../../client/cryptoVault';
 
 const ROOT_DIR = process.cwd();
 
@@ -489,5 +494,35 @@ test('scripts/setup.sh option 5 (0.0.0.0) rejects an occupied TCP port and only 
   } finally {
     await new Promise<void>((resolve) => blocker.close(() => resolve()));
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('client cryptoVault works identically on plain HTTP IP origins where crypto.subtle is undefined', async () => {
+  const sampleKey = 'rf_test_recovery_key_for_http_lan_0123456789';
+  const expectedVerifier = await deriveAuthVerifier(sampleKey);
+  const expectedFingerprint = await computeClientFingerprint('ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest');
+
+  const originalCrypto = globalThis.crypto;
+  Object.defineProperty(globalThis, 'crypto', {
+    configurable: true,
+    value: {
+      getRandomValues: originalCrypto.getRandomValues.bind(originalCrypto),
+      subtle: undefined,
+    },
+  });
+
+  try {
+    const fallbackVerifier = await deriveAuthVerifier(sampleKey);
+    const fallbackFingerprint = await computeClientFingerprint('ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest');
+    const id = generateClientRandomId('tab', 6);
+
+    assert.equal(fallbackVerifier, expectedVerifier, 'SHA-256 auth verifier must match WebCrypto bit-for-bit');
+    assert.equal(fallbackFingerprint, expectedFingerprint, 'SHA-256 fingerprint must match WebCrypto bit-for-bit');
+    assert.match(id, /^tab-[0-9a-f]{12}$/);
+  } finally {
+    Object.defineProperty(globalThis, 'crypto', {
+      configurable: true,
+      value: originalCrypto,
+    });
   }
 });

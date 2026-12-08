@@ -13,6 +13,8 @@
  *        before upload. The server stores ONLY ciphertext and can never decrypt secrets.
  */
 
+import { sha256 } from '@noble/hashes/sha2.js';
+
 export interface ClientSecretPayload {
   secret: string;
   passphrase?: string;
@@ -81,17 +83,41 @@ export function generateWorkspaceId(): string {
   return `ws-${bytesToBase64Url(random).toLowerCase()}`;
 }
 
+export function isSubtleCryptoAvailable(): boolean {
+  return typeof crypto !== 'undefined' && typeof crypto.subtle !== 'undefined';
+}
+
+export function generateClientRandomId(prefix: string, byteLength = 6): string {
+  const bytes = new Uint8Array(byteLength);
+  crypto.getRandomValues(bytes);
+  return `${prefix}-${bytesToHex(bytes)}`;
+}
+
+export async function sha256Bytes(data: Uint8Array): Promise<Uint8Array> {
+  if (isSubtleCryptoAvailable()) {
+    const digest = await crypto.subtle.digest('SHA-256', data as BufferSource);
+    return new Uint8Array(digest);
+  }
+  return sha256(data);
+}
+
 /**
  * Domain-separated SHA-256 verifier sent to the server for workspace authentication.
  * Server stores only scrypt(authVerifier) and never sees the recovery key itself.
+ * Works on both HTTPS and plain HTTP (LAN/IP) origins via @noble/hashes fallback.
  */
 export async function deriveAuthVerifier(recoveryKey: string): Promise<string> {
   const data = new TextEncoder().encode(`reconflow-auth-v1:${recoveryKey}`);
-  const digest = await crypto.subtle.digest('SHA-256', data);
-  return bytesToHex(new Uint8Array(digest));
+  const digest = await sha256Bytes(data);
+  return bytesToHex(digest);
 }
 
 async function deriveAesKey(recoveryKey: string, salt: Uint8Array, iterations: number): Promise<CryptoKey> {
+  if (!isSubtleCryptoAvailable()) {
+    throw new Error(
+      'Browser WebCrypto (crypto.subtle) is unavailable on plain HTTP IP addresses. Open ReconFlow over HTTPS (Caddy/Nginx UI) or http://127.0.0.1 to encrypt client vault secrets.',
+    );
+  }
   const keyMaterial = await crypto.subtle.importKey(
     'raw',
     new TextEncoder().encode(`reconflow-vault-v1:${recoveryKey}`),
@@ -172,8 +198,8 @@ export async function decryptSecretsFromCloud(
  * Compute a non-reversible credential fingerprint locally so the server never sees raw SSH keys.
  */
 export async function computeClientFingerprint(secret: string): Promise<string> {
-  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(secret));
-  return `sha256:${bytesToHex(new Uint8Array(digest)).slice(0, 16)}`;
+  const digest = await sha256Bytes(new TextEncoder().encode(secret));
+  return `sha256:${bytesToHex(digest).slice(0, 16)}`;
 }
 
 /**

@@ -186,6 +186,28 @@ function UnauthenticatedExposureBanner() {
   );
 }
 
+function InsecureHttpContextBanner() {
+  const isInsecureHttp =
+    typeof window !== 'undefined' &&
+    window.location.protocol === 'http:' &&
+    !window.isSecureContext;
+  if (!isInsecureHttp) return null;
+  return (
+    <div
+      role="status"
+      data-testid="insecure-http-banner"
+      className="shrink-0 border-b border-[var(--rf-warn)]/40 bg-[var(--rf-warn)]/10 px-4 py-2 text-[12px] text-[var(--rf-fg)] flex items-center justify-between gap-3"
+    >
+      <span>
+        <strong className="text-[var(--rf-warn)]">Plain HTTP mode:</strong> Browsers disable{' '}
+        <code className="font-mono">crypto.subtle</code> on non-HTTPS IP addresses, so browser-side ECDSA agent job signing &amp; vault encryption require HTTPS (run{' '}
+        <code className="font-mono">sh scripts/setup.sh</code> with Caddy or Nginx UI) or an SSH tunnel to{' '}
+        <code className="font-mono">http://127.0.0.1</code>.
+      </span>
+    </div>
+  );
+}
+
 function AppShell() {
   const view = useReconStore((s) => s.view);
   const loading = useReconStore((s) => s.loading);
@@ -230,6 +252,7 @@ function AppShell() {
     <div className="h-full flex flex-col bg-[var(--rf-bg)] text-[var(--rf-fg)] overflow-hidden">
       <TopBar />
       <UnauthenticatedExposureBanner />
+      <InsecureHttpContextBanner />
       <RecoveryKeyBanner />
 
       {view === 'workspace' && <WorkspaceDashboard />}

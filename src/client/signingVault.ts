@@ -18,7 +18,12 @@ import {
   type SignedAgentJob,
   type SignedScheduleGrant,
 } from '../../packages/core/agentProtocol';
-import { decryptSecretsFromCloud, encryptSecretsForCloud } from './cryptoVault';
+import {
+  decryptSecretsFromCloud,
+  encryptSecretsForCloud,
+  isSubtleCryptoAvailable,
+  sha256Bytes,
+} from './cryptoVault';
 
 export interface WorkspaceSigningKeyBundle {
   publicKeyPem: string;
@@ -73,13 +78,18 @@ function unwrapPem(pem: string): Uint8Array {
  * `sha256:<64-char lowercase hex>`. Matches the Go agent's `sha256.Sum256(spkiDER)`.
  */
 export async function computePublicKeyFingerprint(spkiDer: Uint8Array): Promise<string> {
-  const digest = await crypto.subtle.digest('SHA-256', spkiDer as BufferSource);
-  return `sha256:${bytesToHex(new Uint8Array(digest))}`;
+  const digest = await sha256Bytes(spkiDer);
+  return `sha256:${bytesToHex(digest)}`;
 }
 
 export async function generateWorkspaceSigningKeyPair(
   recoveryKey: string,
 ): Promise<WorkspaceSigningKeyBundle> {
+  if (!isSubtleCryptoAvailable()) {
+    throw new Error(
+      'Browser WebCrypto (crypto.subtle) requires HTTPS or http://localhost to generate ECDSA P-256 signing keys.',
+    );
+  }
   const keyPair = await crypto.subtle.generateKey(
     { name: 'ECDSA', namedCurve: 'P-256' },
     true,
