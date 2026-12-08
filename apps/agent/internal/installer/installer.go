@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync"
@@ -197,7 +198,9 @@ func InstallTool(ctx context.Context, cfg *config.Config, tool string, onLog fun
 		if err := runStreamingCommand(ctx, cmd, onLog); err != nil {
 			return fmt.Errorf("go install %s failed: %w", tool, err)
 		}
-		onLog("stdout", fmt.Sprintf("Installed %s into %s", tool, filepath.Join(binDir, tool)))
+		installedPath := filepath.Join(binDir, tool)
+		onLog("stdout", fmt.Sprintf("Installed %s into %s", tool, installedPath))
+		linkToSystemBin(tool, installedPath, onLog)
 		if tool == "nuclei" {
 			_ = UpdateNucleiTemplates(ctx, cfg, onLog)
 		}
@@ -237,7 +240,9 @@ func InstallTool(ctx context.Context, cfg *config.Config, tool string, onLog fun
 		if err := runStreamingCommand(ctx, cmd, onLog); err != nil {
 			return fmt.Errorf("uv tool install %s failed: %w", tool, err)
 		}
-		onLog("stdout", fmt.Sprintf("Installed %s into %s", tool, filepath.Join(binDir, tool)))
+		installedPath := filepath.Join(binDir, tool)
+		onLog("stdout", fmt.Sprintf("Installed %s into %s", tool, installedPath))
+		linkToSystemBin(tool, installedPath, onLog)
 		return nil
 	}
 
@@ -310,15 +315,45 @@ func detectPackageManager() string {
 	return "unknown"
 }
 
+var (
+	ansiEscapeRe = regexp.MustCompile(`\x1b\[[0-9;]*[a-zA-Z]`)
+	pdPrefixRe   = regexp.MustCompile(`(?i)^\[?(?:INF|WRN|ERR|FTL|DBG|VRB)\]?\s*`)
+	verLabelRe   = regexp.MustCompile(`(?i)^(?:current\s+version|version)\s*[:=]\s*`)
+)
+
 func firstNonEmptyLine(s string) string {
-	for _, line := range strings.Split(s, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if trimmed != "" {
-			if len(trimmed) > 90 {
-				return trimmed[:90]
-			}
-			return trimmed
+	clean := ansiEscapeRe.ReplaceAllString(s, "")
+	for _, line := range strings.Split(clean, "\n") {
+		trimmed := strings.TrimSpace(strings.TrimRight(line, "\r"))
+		if trimmed == "" {
+			continue
 		}
+		trimmed = strings.TrimSpace(pdPrefixRe.ReplaceAllString(trimmed, ""))
+		trimmed = strings.TrimSpace(verLabelRe.ReplaceAllString(trimmed, ""))
+		if trimmed == "" {
+			continue
+		}
+		if len(trimmed) > 90 {
+			return trimmed[:90]
+		}
+		return trimmed
 	}
 	return ""
+}
+
+// linkToSystemBin creates a best-effort symlink in /usr/local/bin so operators can
+// also invoke agent-installed recon tools directly from an interactive shell.
+// Silently skipped if /usr/local/bin is not writable (non-root mode) or a different
+// non-symlink binary already exists at that path.
+func linkToSystemBin(tool, target string, onLog func(stream, line string)) {
+	linkPath := filepath.Join("/usr/local/bin", tool)
+	if fi, err := os.Lstat(linkPath); err == nil {
+		if fi.Mode()&os.ModeSymlink == 0 {
+			return
+		}
+		_ = os.Remove(linkPath)
+	}
+	if err := os.Symlink(target, linkPath); err == nil && onLog != nil {
+		onLog("stdout", fmt.Sprintf("Linked %s -> %s", linkPath, target))
+	}
 }

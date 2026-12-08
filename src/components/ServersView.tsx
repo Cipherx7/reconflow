@@ -27,6 +27,7 @@ import {
   type WizardStep,
 } from '../shared/addServerWizardLogic';
 import { CORE_TOOL_BINARIES } from '../shared/nodes';
+import { cleanToolVersion } from '../shared/toolVersion';
 import type { ServerRecord } from '../shared/types';
 import { useReconStore } from '../store/useReconStore';
 import { AddServerWizard } from './AddServerWizard';
@@ -927,7 +928,7 @@ export function ServersView() {
                         <span>{bin}</span>
                       </div>
                       <div className={`font-mono text-[11px] mt-0.5 ${installed ? 'text-[var(--rf-ok)]' : 'text-[var(--rf-mut)]'}`}>
-                        {installed ? info?.version ?? 'installed' : 'not installed'}
+                        {installed ? cleanToolVersion(info?.version) ?? 'installed' : 'not installed'}
                       </div>
                     </div>
                     <button

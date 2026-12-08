@@ -35,6 +35,7 @@ import {
   buildWorkspaceSnapshot,
   emitWorkspaceSnapshot,
   emitWorkspaceWorkflowUpdate,
+  getWorkspacePendingSignRequests,
   pauseRun,
   recordWorkspaceActivity,
   recoverRunningRuns,
@@ -43,9 +44,11 @@ import {
   startWorkflowRun,
   stopActiveRunsForWorkflow,
   stopRun,
+  submitSignedRunJob,
   subscribeRun,
   subscribeWorkspace,
 } from './src/server/engine';
+import { sanitizeToolsRecord } from './src/shared/toolVersion';
 import { getNextCronDate } from './src/shared/cron';
 import { startScheduler, stopScheduler } from './src/server/scheduler';
 import {
@@ -839,6 +842,9 @@ async function bootstrap() {
     const unsub = subscribeWorkspace(wsId, (evt) => {
       res.write(`data: ${JSON.stringify(evt)}\n\n`);
     });
+    for (const reqEvt of getWorkspacePendingSignRequests(wsId)) {
+      res.write(`data: ${JSON.stringify({ type: 'sign_request', workspaceId: wsId, payload: reqEvt })}\n\n`);
+    }
     const ping = setInterval(() => res.write(': ping\n\n'), 15000);
     req.on('close', () => {
       clearInterval(ping);
@@ -1411,9 +1417,10 @@ async function bootstrap() {
       db.setAgentConnectionState(serverId, true, { latencyMs });
     }
     if (jobType === 'system_info' && result.data) {
-      const tools = result.data.tools as
+      const rawTools = result.data.tools as
         | Record<string, { installed: boolean; version: string | null; path?: string; checkedAt: string }>
         | undefined;
+      const tools = rawTools ? sanitizeToolsRecord(rawTools) : undefined;
       db.updateServerRuntime(workspaceId, serverId, {
         osInfo: typeof result.data.osInfo === 'string' ? result.data.osInfo : undefined,
         arch: typeof result.data.arch === 'string' ? result.data.arch : undefined,
@@ -1424,11 +1431,11 @@ async function bootstrap() {
       });
     }
     if ((jobType === 'tool_install' || jobType === 'tool_update') && result.exitCode === 0 && result.data?.tools) {
-      const tools = result.data.tools as Record<
+      const rawTools = result.data.tools as Record<
         string,
         { installed: boolean; version: string | null; path?: string; checkedAt: string }
       >;
-      db.updateServerRuntime(workspaceId, serverId, { tools });
+      db.updateServerRuntime(workspaceId, serverId, { tools: sanitizeToolsRecord(rawTools) });
     }
   };
 
@@ -2140,6 +2147,21 @@ async function bootstrap() {
     }
     const force = req.body?.force === true;
     res.json({ ok: stopRun(runId, { force, workspaceId: req.user!.workspaceId }), force });
+  });
+
+  app.post('/api/runs/:id/sign-job', (req: AuthenticatedRequest, res) => {
+    const runId = String(req.params.id);
+    const requestId = typeof req.body?.requestId === 'string' ? req.body.requestId : '';
+    if (!requestId) {
+      res.status(400).json({ error: 'Missing requestId' });
+      return;
+    }
+    const verdict = submitSignedRunJob(req.user!.workspaceId, runId, requestId, req.body?.signedJob);
+    if (!verdict.ok) {
+      res.status(verdict.status).json({ error: verdict.error });
+      return;
+    }
+    res.json({ ok: true });
   });
 
   app.get('/api/runs/:id/stream', (req: AuthenticatedRequest, res) => {

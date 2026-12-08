@@ -38,6 +38,7 @@ export interface AgentJobExecutionCallbacks {
   onProgress?: (percent: number | null, message: string, seq: number) => void;
   onResult?: (result: AgentJobResultPayload) => void;
   onError?: (message: string) => void;
+  timeoutMs?: number;
 }
 
 export interface AgentJobResultPayload {
@@ -313,8 +314,19 @@ export class AgentRelayHub {
         payload.type === 'tool_update' ||
         payload.type === 'nuclei_templates_update';
       const baseWaitMs = Math.max(5_000, Math.min(3_600_000, expiresAtMs - now + 60_000));
-      const hardCeilingMs = isLongInstall ? Math.max(baseWaitMs, 15 * 60 * 1000) : baseWaitMs;
-      const idleTimeoutMs = isLongInstall ? 5 * 60 * 1000 : baseWaitMs;
+      const toolRunTimeoutSec =
+        payload.type === 'tool_run' && typeof payload.args?.timeoutSec === 'number'
+          ? Math.max(30, Math.min(3600, payload.args.timeoutSec))
+          : 0;
+      const requestedCeilingMs = Math.max(
+        callbacks.timeoutMs ?? 0,
+        toolRunTimeoutSec > 0 ? (toolRunTimeoutSec + 60) * 1000 : 0,
+      );
+      const hardCeilingMs = Math.max(
+        isLongInstall ? Math.max(baseWaitMs, 15 * 60 * 1000) : baseWaitMs,
+        Math.min(3_660_000, requestedCeilingMs),
+      );
+      const idleTimeoutMs = isLongInstall ? 5 * 60 * 1000 : hardCeilingMs;
 
       const tracker: PendingJobTracker = {
         jobId: payload.jobId,

@@ -43,16 +43,36 @@ import {
   type DetachedLaunchInfo,
   type ExecutionTransport,
 } from './transport';
+import {
+  canonicalJson,
+  SignedAgentJobSchema,
+  type AgentJobPayload,
+  type AllowlistedTool,
+  type SignedAgentJob,
+} from '../../packages/core/agentProtocol';
 import type { Realtime } from '../../packages/core/providers';
+import { sanitizeToolsRecord } from '../shared/toolVersion';
+import { agentRelay, verifyEcdsaP256Signature, type AgentRelayHub } from './agentRelay';
+import { mapToolBinaryToAllowlisted } from './agentTransport';
+
+export interface RunSignRequestEvent {
+  requestId: string;
+  runId: string;
+  nodeId: string;
+  nodeLabel: string;
+  serverId: string;
+  serverName: string;
+  payload: AgentJobPayload;
+}
 
 export interface RunStreamEvent {
-  type: 'snapshot' | 'log' | 'node_update' | 'run_status';
+  type: 'snapshot' | 'log' | 'node_update' | 'run_status' | 'sign_request';
   runId: string;
   payload: unknown;
 }
 
 export interface WorkspaceStreamEvent {
-  type: 'workspace_snapshot' | 'workflow_update' | 'activity' | 'servers_health';
+  type: 'workspace_snapshot' | 'workflow_update' | 'activity' | 'servers_health' | 'sign_request';
   workspaceId: string;
   payload: unknown;
 }
@@ -65,6 +85,13 @@ export interface WorkspaceSnapshotPayload {
   activities: ActivityEntry[];
 }
 
+interface PendingSignRequest {
+  request: RunSignRequestEvent;
+  resolve: (job: SignedAgentJob) => void;
+  reject: (err: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
 interface ActiveRunControl {
   abortController: AbortController;
   paused: boolean;
@@ -73,6 +100,7 @@ interface ActiveRunControl {
   workspaceId: string;
   detachedHandles: Map<string, { serverId: string; handle: DetachedLaunchInfo }>;
   ephemeralServerSecrets?: Record<string, StoredServerSecrets>;
+  pendingSignRequests: Map<string, PendingSignRequest>;
 }
 
 const runBus = new EventEmitter();
@@ -429,7 +457,64 @@ export function recordWorkspaceActivity(entry: Omit<ActivityEntry, 'id' | 'creat
   return saved;
 }
 
-// ---- Per-Run SSE Subscriptions ----
+// ---- Per-Run SSE Subscriptions & Browser Signing Bridge ----
+export function getPendingSignRequests(runId: string): RunSignRequestEvent[] {
+  const ctrl = activeRuns.get(runId);
+  if (!ctrl) return [];
+  return Array.from(ctrl.pendingSignRequests.values()).map((p) => p.request);
+}
+
+export function getWorkspacePendingSignRequests(workspaceId: string): RunSignRequestEvent[] {
+  const out: RunSignRequestEvent[] = [];
+  for (const ctrl of activeRuns.values()) {
+    if (ctrl.workspaceId !== workspaceId) continue;
+    for (const p of ctrl.pendingSignRequests.values()) {
+      out.push(p.request);
+    }
+  }
+  return out;
+}
+
+export function submitSignedRunJob(
+  workspaceId: string,
+  runId: string,
+  requestId: string,
+  rawSignedJob: unknown,
+): { ok: true } | { ok: false; status: number; error: string } {
+  const ctrl = activeRuns.get(runId);
+  if (!ctrl || ctrl.workspaceId !== workspaceId) {
+    return { ok: false, status: 404, error: 'Active workflow run not found.' };
+  }
+  const pending = ctrl.pendingSignRequests.get(requestId);
+  if (!pending) {
+    return { ok: false, status: 404, error: 'Sign request expired or already fulfilled.' };
+  }
+  const parsed = SignedAgentJobSchema.safeParse(rawSignedJob);
+  if (!parsed.success) {
+    return { ok: false, status: 400, error: parsed.error.issues[0]?.message ?? 'Invalid signed job payload.' };
+  }
+  const signedJob = parsed.data;
+  if (canonicalJson(signedJob.payload) !== canonicalJson(pending.request.payload)) {
+    return { ok: false, status: 400, error: 'Signed job payload does not match the requested workflow node job.' };
+  }
+  const wsKey = db.getWorkspaceSigningKey(workspaceId);
+  if (wsKey) {
+    const sigOk = verifyEcdsaP256Signature(
+      wsKey.publicKeyPem,
+      canonicalJson(signedJob.payload),
+      signedJob.signature,
+    );
+    if (!sigOk) {
+      return { ok: false, status: 400, error: 'Browser ECDSA P-256 job signature verification failed.' };
+    }
+  }
+
+  clearTimeout(pending.timer);
+  ctrl.pendingSignRequests.delete(requestId);
+  pending.resolve(signedJob);
+  return { ok: true };
+}
+
 export function subscribeRun(runId: string, listener: (evt: RunStreamEvent) => void): () => void {
   const channel = `run:${runId}`;
   runBus.on(channel, listener);
@@ -441,6 +526,9 @@ export function subscribeRun(runId: string, listener: (evt: RunStreamEvent) => v
   const current = liveRunCache.get(runId);
   if (current) {
     listener({ type: 'snapshot', runId, payload: current });
+  }
+  for (const req of getPendingSignRequests(runId)) {
+    listener({ type: 'sign_request', runId, payload: req });
   }
   return () => {
     runBus.off(channel, listener);
@@ -532,6 +620,11 @@ export function stopRun(runId: string, options?: { force?: boolean; workspaceId?
   while (ctrl.resumeResolvers.length > 0) {
     ctrl.resumeResolvers.shift()?.();
   }
+  for (const pending of ctrl.pendingSignRequests.values()) {
+    clearTimeout(pending.timer);
+    pending.reject(new Error('Run stopped while waiting for browser job signature.'));
+  }
+  ctrl.pendingSignRequests.clear();
   ctrl.abortController.abort();
 
   // Terminate any detached remote process groups (SIGKILL immediately on force, SIGTERM -> SIGKILL otherwise)
@@ -688,6 +781,8 @@ export interface StartRunOptions {
   waitForCompletion?: boolean;
   fastReconnectBackoff?: boolean;
   ephemeralServerSecrets?: Record<string, StoredServerSecrets>;
+  agentRelayHub?: AgentRelayHub;
+  signRequestTimeoutMs?: number;
 }
 
 export async function startWorkflowRun(options: StartRunOptions): Promise<RunRecord> {
@@ -703,6 +798,8 @@ export async function startWorkflowRun(options: StartRunOptions): Promise<RunRec
     trigger = 'manual',
     fastReconnectBackoff = false,
     ephemeralServerSecrets,
+    agentRelayHub = agentRelay,
+    signRequestTimeoutMs = 30_000,
   } = options;
 
   // If pinnedVersionId is supplied (e.g. scheduled run pinned to vN), resolve that immutable snapshot
@@ -814,6 +911,14 @@ export async function startWorkflowRun(options: StartRunOptions): Promise<RunRec
     }
   }
 
+  const usesAgentServer =
+    transport.mode !== 'mock' &&
+    graph.nodes.some((n) => {
+      if (targetNodeIds && !targetNodeIds.has(n.id)) return false;
+      const srv = n.data.serverId ? serverMap.get(n.data.serverId) : null;
+      return srv?.connectionType === 'agent';
+    });
+
   const initialWeighted = computeWeightedRunProgress(nodeResults);
   const run: RunRecord = {
     id: runId,
@@ -824,7 +929,7 @@ export async function startWorkflowRun(options: StartRunOptions): Promise<RunRec
     versionNumber: runVersion.number,
     status: 'running',
     trigger,
-    transportMode: transport.mode,
+    transportMode: usesAgentServer ? 'agent' : transport.mode,
     startedAt,
     finishedAt: null,
     durationMs: null,
@@ -858,8 +963,54 @@ export async function startWorkflowRun(options: StartRunOptions): Promise<RunRec
     workspaceId,
     detachedHandles: new Map(),
     ephemeralServerSecrets,
+    pendingSignRequests: new Map(),
   };
   activeRuns.set(runId, ctrl);
+
+  const requestBrowserSignedJob = (
+    nodeId: string,
+    nodeLabel: string,
+    serverId: string,
+    serverName: string,
+    payload: AgentJobPayload,
+  ): Promise<SignedAgentJob> => {
+    const requestId = `sreq-${crypto.randomUUID().slice(0, 12)}`;
+    const reqEvent: RunSignRequestEvent = {
+      requestId,
+      runId,
+      nodeId,
+      nodeLabel,
+      serverId,
+      serverName,
+      payload,
+    };
+    return new Promise<SignedAgentJob>((resolve, reject) => {
+      if (ctrl.abortController.signal.aborted) {
+        reject(new Error('Run was stopped before signing job.'));
+        return;
+      }
+      const timer = setTimeout(() => {
+        ctrl.pendingSignRequests.delete(requestId);
+        reject(
+          new Error(
+            `Timed out waiting for your browser to sign the "${payload.tool ?? payload.type}" job for agent "${serverName}". Keep the ReconFlow tab open while running workflows on agent servers.`,
+          ),
+        );
+      }, signRequestTimeoutMs);
+      ctrl.pendingSignRequests.set(requestId, {
+        request: reqEvent,
+        resolve,
+        reject,
+        timer,
+      });
+      emitEvent(runId, 'sign_request', reqEvent);
+      broadcastWorkspaceEvent({
+        type: 'sign_request',
+        workspaceId,
+        payload: reqEvent,
+      });
+    });
+  };
 
   recordWorkspaceActivity({
     workspaceId,
@@ -1135,12 +1286,26 @@ export async function startWorkflowRun(options: StartRunOptions): Promise<RunRec
                 if (!server) {
                   throw new Error(`Bound server not found for node "${node.data.label}".`);
                 }
-                const secrets =
-                  ephemeralServerSecrets?.[server.id] ?? db.getServerDecryptedSecrets(workspaceId, server.id);
-                if (!secrets) {
-                  throw new Error(
-                    `Credentials for server "${server.name}" could not be unlocked. Ensure your workspace recovery key is loaded in this browser or update credentials in Servers.`,
-                  );
+
+                const isAgentServer = server.connectionType === 'agent' && transport.mode !== 'mock';
+                let secrets: StoredServerSecrets | null = null;
+                if (isAgentServer) {
+                  if (server.agentRevokedAt) {
+                    throw new Error(`Agent server "${server.name}" has been revoked. Rotate key or re-enroll in Servers.`);
+                  }
+                  if (!agentRelayHub.isAgentConnected(server.id)) {
+                    throw new Error(
+                      `Agent "${server.name}" is currently offline. Start reconflow-agent on the host and verify it shows online in Servers.`,
+                    );
+                  }
+                } else {
+                  secrets =
+                    ephemeralServerSecrets?.[server.id] ?? db.getServerDecryptedSecrets(workspaceId, server.id);
+                  if (!secrets) {
+                    throw new Error(
+                      `Credentials for server "${server.name}" could not be unlocked. Ensure your workspace recovery key is loaded in this browser or update credentials in Servers.`,
+                    );
+                  }
                 }
 
                 // Mandatory pre-flight scope enforcement
@@ -1156,8 +1321,10 @@ export async function startWorkflowRun(options: StartRunOptions): Promise<RunRec
                   let safeCmd: ReturnType<NonNullable<typeof plugin.buildCommand>> | null = null;
                   try {
                     safeCmd = plugin.buildCommand(cfg, scopedIn.kept, {
-                      runDir: `~/reconflow/runs/${runId}`,
-                      providerConfigPath: server.hasProviderConfig ? '~/reconflow/configs/providers.yaml' : undefined,
+                      // Agent isolates each job in its own working directory and rejects `~/` paths
+                      runDir: isAgentServer ? undefined : `~/reconflow/runs/${runId}`,
+                      providerConfigPath:
+                        !isAgentServer && server.hasProviderConfig ? '~/reconflow/configs/providers.yaml' : undefined,
                     });
                   } catch (buildErr) {
                     if (buildErr instanceof NoActionableTargetsError) {
@@ -1172,7 +1339,7 @@ export async function startWorkflowRun(options: StartRunOptions): Promise<RunRec
                     }
                   }
 
-                  // Hard defense-in-depth scope check on command stdin targets before opening SSH
+                  // Hard defense-in-depth scope check on command stdin targets before execution
                   if (safeCmd && safeCmd.stdinLines && safeCmd.stdinLines.length > 0) {
                     const allowedStdin: string[] = [];
                     for (const line of safeCmd.stdinLines) {
@@ -1217,232 +1384,489 @@ export async function startWorkflowRun(options: StartRunOptions): Promise<RunRec
                     emitWorkspaceServersHealth(workspaceId);
 
                     try {
-                      pushLog(nodeId, 'sys', `Connecting to ${server.name} (${server.host}:${server.port}) via ${transport.mode.toUpperCase()}...`);
-
-                      // Runtime tool auto-install check
-                      nr.status = 'installing';
-                      nr.progressNote = `checking ${plugin.tool.binary}`;
-                      emitNode(nodeId, true);
-                      const wasInstalled = Boolean(server.tools[plugin.tool.binary]?.installed);
-                      const toolInfo = await ensureToolInstalled({
-                        workspaceId,
-                        server,
-                        secrets,
-                        tool: plugin.tool,
-                        transport,
-                        onLog: (lvl, msg) => pushLog(nodeId, lvl, msg),
-                        signal: ctrl.abortController.signal,
-                      });
-                      if (!wasInstalled && toolInfo.installed) {
-                        recordWorkspaceActivity({
-                          workspaceId,
-                          workflowId: graph.id,
-                          workflowName: graph.name,
-                          runId,
-                          type: 'tool_installed',
-                          message: `${plugin.tool.binary} installed ${toolInfo.version ?? ''} on ${server.name}`.trim(),
-                        });
-                      }
-                      pushLog(nodeId, 'sys', `${plugin.tool.binary} ${toolInfo.version ?? 'ready'} confirmed on ${server.name}.`);
-
-                      nr.status = 'running';
-                      nr.progress = null; // null until the tool reports an explicit signal
-                      nr.progressNote = null;
-                      emitNode(nodeId, true);
-
-                      const nodeTimeoutSec = Math.min(safeCmd.timeoutSec, Math.max(60, (graph.settings?.nodeTimeoutMin ?? 30) * 60));
-                      safeCmd.timeoutSec = nodeTimeoutSec;
-
-                      const cmdPreview = renderCommandPreview(safeCmd);
-                      nr.commandPreview = cmdPreview;
-                      emitNode(nodeId);
-                      pushLog(nodeId, 'cmd', `$ ${cmdPreview}`);
-
-                      db.appendAuditLog({
-                        workspaceId,
-                        userId,
-                        userEmail,
-                        runId,
-                        nodeId,
-                        serverId: server.id,
-                        serverName: server.name,
-                        action: `node.exec.${plugin.type}`,
-                        commandRedacted: cmdPreview,
-                      });
-
-                      // Stream stdout lines into parser concurrently, counting malformed lines without throwing
-                      const stream = new LineStream();
-                      const parsedItems: ReconItem[] = [];
-                      let malformedLines = 0;
-                      const malformedReasons: string[] = [];
-                      const parseTask = (async () => {
-                        for await (const item of plugin.parseOutput!(stream, node.data.label, {
-                          onMalformedLine: (_rawLine, reason) => {
-                            malformedLines += 1;
-                            nr.malformedLines = malformedLines;
-                            if (reason && malformedReasons.length < 2 && !malformedReasons.includes(reason)) {
-                              malformedReasons.push(reason);
-                            }
-                          },
-                        })) {
-                          parsedItems.push(item);
-                          nr.items = parsedItems;
-                          nr.itemCount = parsedItems.length;
+                      if (isAgentServer) {
+                        const allowlistedTool = mapToolBinaryToAllowlisted(plugin.tool.binary);
+                        if (!allowlistedTool) {
+                          throw new Error(`Tool "${plugin.tool.binary}" is not allowlisted for BYOS Agent execution.`);
                         }
-                      })();
+                        const wsKey = db.getWorkspaceSigningKey(workspaceId);
+                        if (!wsKey) {
+                          throw new Error(
+                            `Workspace signing key is not initialized. Open Servers and initialize the workspace trust key before running workflows on agent "${server.name}".`,
+                          );
+                        }
 
-                    const handleRef: { current: DetachedLaunchInfo | null } = { current: null };
-                    let deliveredLines = 0;
+                        pushLog(
+                          nodeId,
+                          'sys',
+                          `Dispatching to ${server.name} (${server.agentHostname || server.host}) via signed BYOS Agent relay...`,
+                        );
 
-                    const handleOutputLine = (line: string, isStderr: boolean) => {
-                      deliveredLines++;
-                      pushLog(nodeId, isStderr ? 'stderr' : 'stdout', line);
-                      if (!isStderr) stream.push(line);
+                        // Tool installation check / auto-install over signed agent job
+                        nr.status = 'installing';
+                        nr.progressNote = `checking ${plugin.tool.binary}`;
+                        emitNode(nodeId, true);
 
-                      const sig = parseToolProgressSignal(plugin.type, line);
-                      if (sig) {
-                        nr.progress = sig.ratio;
-                        nr.progressNote = sig.note ?? null;
-                        emitNode(nodeId);
-                      }
-                    };
-
-                    let execRes: { exitCode: number; durationMs: number; truncated: boolean } | null = null;
-                    try {
-                      execRes = await transport.runDetachedCommand(server, secrets, safeCmd, {
-                        runId,
-                        nodeId,
-                        onLaunched: (info) => {
-                          handleRef.current = info;
-                          nr.remotePid = info.remotePid;
-                          nr.remoteLogPath = info.remoteLogPath;
-                          ctrl.detachedHandles.set(nodeId, { serverId: server.id, handle: info });
-                          db.saveRun(run);
-                          pushLog(nodeId, 'sys', `Detached remote process started (PID ${info.remotePid}, log ${info.remoteLogPath}).`);
-                        },
-                        onStdout: (line) => handleOutputLine(line, false),
-                        onStderr: (line) => handleOutputLine(line, true),
-                        signal: ctrl.abortController.signal,
-                      });
-                    } catch (err) {
-                      const launched = handleRef.current;
-                      if (err instanceof SshDisconnectError && launched) {
-                        // Resilient reconnect loop with exponential backoff
-                        deliveredLines = err.linesDelivered;
-                        const maxAttempts = 4;
-                        let reattached = false;
-                        for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-                          if (ctrl.abortController.signal.aborted) break;
-                          nr.status = 'reconnecting';
-                          nr.progressNote = `SSH dropped — reconnecting (${attempt}/${maxAttempts})`;
-                          emitNode(nodeId, true);
+                        const cachedTool = server.tools[plugin.tool.binary];
+                        if (cachedTool?.installed) {
                           pushLog(
                             nodeId,
-                            'stderr',
-                            `SSH connection to ${server.name} dropped (${err.message}). Reconnecting to PID ${launched.remotePid} (attempt ${attempt}/${maxAttempts})...`,
+                            'sys',
+                            `${plugin.tool.binary} ${cachedTool.version ?? 'ready'} confirmed on ${server.name}.`,
                           );
-                          if (attempt === 1) {
+                        } else if (server.agentMode === 'allow-installs') {
+                          pushLog(
+                            nodeId,
+                            'sys',
+                            `${plugin.tool.binary} not yet installed on ${server.name} — requesting browser signature to auto-install...`,
+                          );
+                          const installPayload: AgentJobPayload = {
+                            v: 1,
+                            jobId: `job-${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
+                            workspaceId,
+                            serverId: server.id,
+                            workspaceKeyId: wsKey.fingerprint,
+                            type: 'tool_install',
+                            tool: allowlistedTool,
+                            args: {
+                              target: allowlistedTool,
+                              upgrade: false,
+                              allowSystemHelper: true,
+                            },
+                            runId,
+                            nonce: crypto.randomBytes(16).toString('hex'),
+                            issuedAt: new Date().toISOString(),
+                            expiresAt: new Date(Date.now() + 9 * 60_000).toISOString(),
+                          };
+                          const signedInstall = await requestBrowserSignedJob(
+                            nodeId,
+                            node.data.label,
+                            server.id,
+                            server.name,
+                            installPayload,
+                          );
+                          const installRes = await agentRelayHub.submitSignedJob(signedInstall, {
+                            onLog: (s, line) => pushLog(nodeId, s === 'stderr' ? 'stderr' : 'stdout', line),
+                          });
+                          if (installRes.exitCode !== 0) {
+                            throw new Error(
+                              installRes.error || `Failed to auto-install ${plugin.tool.binary} on agent "${server.name}".`,
+                            );
+                          }
+                          if (installRes.data?.tools) {
+                            const sanitized = sanitizeToolsRecord(
+                              installRes.data.tools as Record<
+                                string,
+                                { installed: boolean; version: string | null; path?: string; checkedAt: string }
+                              >,
+                            );
+                            db.updateServerRuntime(workspaceId, server.id, { tools: sanitized });
+                            const installedVer = sanitized[plugin.tool.binary]?.version ?? 'installed';
                             recordWorkspaceActivity({
                               workspaceId,
                               workflowId: graph.id,
                               workflowName: graph.name,
                               runId,
-                              type: 'server_dropped',
-                              message: `SSH dropped on ${server.name} during ${plugin.label} — reattaching to PID ${launched.remotePid}`,
+                              type: 'tool_installed',
+                              message: `${plugin.tool.binary} installed ${installedVer} on ${server.name}`.trim(),
                             });
+                            pushLog(nodeId, 'ok', `${plugin.tool.binary} ${installedVer} installed and verified on ${server.name}.`);
                           }
-                          const delayMs = fastReconnectBackoff ? 25 * attempt : 1000 * Math.pow(2, attempt - 1);
-                          await new Promise((r) => setTimeout(r, delayMs));
-                          if (ctrl.abortController.signal.aborted) break;
-
-                          try {
-                            nr.status = 'running';
-                            nr.progressNote = `reattached to PID ${launched.remotePid}`;
-                            emitNode(nodeId, true);
-                            execRes = await transport.reattachDetachedCommand(server, secrets, launched, {
-                              fromLine: deliveredLines,
-                              onStdout: (line) => handleOutputLine(line, false),
-                              onStderr: (line) => handleOutputLine(line, true),
-                              signal: ctrl.abortController.signal,
-                            });
-                            pushLog(nodeId, 'ok', `Reattached to PID ${launched.remotePid} on ${server.name} cleanly.`);
-                            reattached = true;
-                            break;
-                          } catch (reErr) {
-                            if (reErr instanceof SshDisconnectError) {
-                              deliveredLines = reErr.linesDelivered;
-                              continue;
-                            }
-                            throw reErr;
-                          }
-                        }
-                        if (!reattached && !ctrl.abortController.signal.aborted) {
-                          throw new Error(
-                            `SSH connection to ${server.name} dropped and could not reattach to PID ${launched.remotePid} after ${maxAttempts} attempts.`,
+                        } else {
+                          pushLog(
+                            nodeId,
+                            'sys',
+                            `${plugin.tool.binary} is not cached as installed on ${server.name} (recon-only mode) — attempting direct run...`,
                           );
                         }
+
+                        nr.status = 'running';
+                        nr.progress = null;
+                        nr.progressNote = 'signing job in browser';
+                        emitNode(nodeId, true);
+
+                        const nodeTimeoutSec = Math.min(
+                          safeCmd.timeoutSec,
+                          Math.max(60, (graph.settings?.nodeTimeoutMin ?? 30) * 60),
+                        );
+                        safeCmd.timeoutSec = nodeTimeoutSec;
+
+                        const cmdPreview = renderCommandPreview(safeCmd);
+                        nr.commandPreview = cmdPreview;
+                        emitNode(nodeId);
+                        pushLog(nodeId, 'cmd', `$ ${cmdPreview}`);
+
+                        db.appendAuditLog({
+                          workspaceId,
+                          userId,
+                          userEmail,
+                          runId,
+                          nodeId,
+                          serverId: server.id,
+                          serverName: server.name,
+                          action: `node.exec.${plugin.type}`,
+                          commandRedacted: cmdPreview,
+                        });
+
+                        const jobPayload: AgentJobPayload = {
+                          v: 1,
+                          jobId: `job-${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
+                          workspaceId,
+                          serverId: server.id,
+                          workspaceKeyId: wsKey.fingerprint,
+                          type: 'tool_run',
+                          tool: allowlistedTool as AllowlistedTool,
+                          args: {
+                            targets: [],
+                            args: safeCmd.args,
+                            ...(safeCmd.stdinLines && safeCmd.stdinLines.length > 0
+                              ? { stdinLines: safeCmd.stdinLines }
+                              : {}),
+                            timeoutSec: nodeTimeoutSec,
+                            maxOutputBytes: 25 * 1024 * 1024,
+                          },
+                          runId,
+                          nonce: crypto.randomBytes(16).toString('hex'),
+                          issuedAt: new Date().toISOString(),
+                          expiresAt: new Date(Date.now() + 9 * 60_000).toISOString(),
+                        };
+
+                        const signedRunJob = await requestBrowserSignedJob(
+                          nodeId,
+                          node.data.label,
+                          server.id,
+                          server.name,
+                          jobPayload,
+                        );
+
+                        nr.progressNote = null;
+                        emitNode(nodeId);
+
+                        // Stream stdout lines into parser concurrently
+                        const stream = new LineStream();
+                        const parsedItems: ReconItem[] = [];
+                        let malformedLines = 0;
+                        const malformedReasons: string[] = [];
+                        const parseTask = (async () => {
+                          for await (const item of plugin.parseOutput!(stream, node.data.label, {
+                            onMalformedLine: (_rawLine, reason) => {
+                              malformedLines += 1;
+                              nr.malformedLines = malformedLines;
+                              if (reason && malformedReasons.length < 2 && !malformedReasons.includes(reason)) {
+                                malformedReasons.push(reason);
+                              }
+                            },
+                          })) {
+                            parsedItems.push(item);
+                            nr.items = parsedItems;
+                            nr.itemCount = parsedItems.length;
+                          }
+                        })();
+
+                        const handleOutputLine = (line: string, isStderr: boolean) => {
+                          pushLog(nodeId, isStderr ? 'stderr' : 'stdout', line);
+                          if (!isStderr) stream.push(line);
+                          const sig = parseToolProgressSignal(plugin.type, line);
+                          if (sig) {
+                            nr.progress = sig.ratio;
+                            nr.progressNote = sig.note ?? null;
+                            emitNode(nodeId);
+                          }
+                        };
+
+                        let agentResult: Awaited<ReturnType<AgentRelayHub['submitSignedJob']>>;
+                        try {
+                          agentResult = await agentRelayHub.submitSignedJob(signedRunJob, {
+                            onAck: () => {
+                              nr.remoteLogPath = `agent://${server.id}/jobs/${signedRunJob.payload.jobId}`;
+                              emitNode(nodeId);
+                              pushLog(nodeId, 'sys', `Agent "${server.name}" verified signature & started job ${signedRunJob.payload.jobId}.`);
+                            },
+                            onLog: (streamName, line) => handleOutputLine(line, streamName === 'stderr'),
+                            timeoutMs: Math.max(60_000, (nodeTimeoutSec + 60) * 1000),
+                          });
+                        } finally {
+                          stream.end();
+                          await parseTask;
+                        }
+
+                        if (ctrl.abortController.signal.aborted) {
+                          nr.status = 'stopped';
+                          nr.exitCode = 143;
+                          nr.finishedAt = new Date().toISOString();
+                          nr.durationMs = Date.now() - t0;
+                          emitNode(nodeId, true);
+                          return;
+                        }
+
+                        nr.exitCode = agentResult.exitCode;
+                        if (agentResult.exitCode !== 0) {
+                          throw new Error(
+                            agentResult.error ||
+                              `${plugin.label} exited with code ${agentResult.exitCode} on agent "${server.name}".`,
+                          );
+                        }
+
+                        const scopedOut = scopeEngine.filterItems(parsedItems);
+                        produced = scopedOut.kept;
+                        nr.droppedOutOfScope += scopedOut.dropped.length;
+                        run.totalDroppedOutOfScope += scopedOut.dropped.length;
+                        logScopeDrops(nodeId, server.id, server.name, scopedOut.dropped, 'Dropped out-of-scope hit');
+
+                        const findingsFound = produced.filter((i) => i.kind === 'finding');
+                        if (findingsFound.length > 0) {
+                          const top = findingsFound[0]!;
+                          const sev = String(top.metadata?.severity ?? 'info');
+                          recordWorkspaceActivity({
+                            workspaceId,
+                            workflowId: graph.id,
+                            workflowName: graph.name,
+                            runId,
+                            type: 'finding_discovered',
+                            message: `${plugin.label} found ${findingsFound.length} finding${findingsFound.length === 1 ? '' : 's'} (${sev}) on ${graph.targetLabel ?? graph.name}`,
+                          });
+                        }
+
+                        if (malformedLines > 0) {
+                          const suffix = malformedReasons.length > 0 ? ` (${malformedReasons.join('; ')})` : '';
+                          pushLog(
+                            nodeId,
+                            'sys',
+                            `Skipped ${malformedLines} unrecognized/malformed output line${malformedLines === 1 ? '' : 's'} from ${plugin.label}${suffix}.`,
+                          );
+                        }
+                        pushLog(
+                          nodeId,
+                          'ok',
+                          `${plugin.label} completed in ${((agentResult.durationMs || Date.now() - t0) / 1000).toFixed(1)}s — ${produced.length} in-scope item(s).`,
+                        );
                       } else {
-                        throw err;
+                        const sshSecrets = secrets!;
+                        pushLog(nodeId, 'sys', `Connecting to ${server.name} (${server.host}:${server.port}) via ${transport.mode.toUpperCase()}...`);
+
+                        // Runtime tool auto-install check
+                        nr.status = 'installing';
+                        nr.progressNote = `checking ${plugin.tool.binary}`;
+                        emitNode(nodeId, true);
+                        const wasInstalled = Boolean(server.tools[plugin.tool.binary]?.installed);
+                        const toolInfo = await ensureToolInstalled({
+                          workspaceId,
+                          server,
+                          secrets: sshSecrets,
+                          tool: plugin.tool,
+                          transport,
+                          onLog: (lvl, msg) => pushLog(nodeId, lvl, msg),
+                          signal: ctrl.abortController.signal,
+                        });
+                        if (!wasInstalled && toolInfo.installed) {
+                          recordWorkspaceActivity({
+                            workspaceId,
+                            workflowId: graph.id,
+                            workflowName: graph.name,
+                            runId,
+                            type: 'tool_installed',
+                            message: `${plugin.tool.binary} installed ${toolInfo.version ?? ''} on ${server.name}`.trim(),
+                          });
+                        }
+                        pushLog(nodeId, 'sys', `${plugin.tool.binary} ${toolInfo.version ?? 'ready'} confirmed on ${server.name}.`);
+
+                        nr.status = 'running';
+                        nr.progress = null; // null until the tool reports an explicit signal
+                        nr.progressNote = null;
+                        emitNode(nodeId, true);
+
+                        const nodeTimeoutSec = Math.min(safeCmd.timeoutSec, Math.max(60, (graph.settings?.nodeTimeoutMin ?? 30) * 60));
+                        safeCmd.timeoutSec = nodeTimeoutSec;
+
+                        const cmdPreview = renderCommandPreview(safeCmd);
+                        nr.commandPreview = cmdPreview;
+                        emitNode(nodeId);
+                        pushLog(nodeId, 'cmd', `$ ${cmdPreview}`);
+
+                        db.appendAuditLog({
+                          workspaceId,
+                          userId,
+                          userEmail,
+                          runId,
+                          nodeId,
+                          serverId: server.id,
+                          serverName: server.name,
+                          action: `node.exec.${plugin.type}`,
+                          commandRedacted: cmdPreview,
+                        });
+
+                        // Stream stdout lines into parser concurrently, counting malformed lines without throwing
+                        const stream = new LineStream();
+                        const parsedItems: ReconItem[] = [];
+                        let malformedLines = 0;
+                        const malformedReasons: string[] = [];
+                        const parseTask = (async () => {
+                          for await (const item of plugin.parseOutput!(stream, node.data.label, {
+                            onMalformedLine: (_rawLine, reason) => {
+                              malformedLines += 1;
+                              nr.malformedLines = malformedLines;
+                              if (reason && malformedReasons.length < 2 && !malformedReasons.includes(reason)) {
+                                malformedReasons.push(reason);
+                              }
+                            },
+                          })) {
+                            parsedItems.push(item);
+                            nr.items = parsedItems;
+                            nr.itemCount = parsedItems.length;
+                          }
+                        })();
+
+                        const handleOutputLine = (line: string, isStderr: boolean) => {
+                          deliveredLines++;
+                          pushLog(nodeId, isStderr ? 'stderr' : 'stdout', line);
+                          if (!isStderr) stream.push(line);
+
+                          const sig = parseToolProgressSignal(plugin.type, line);
+                          if (sig) {
+                            nr.progress = sig.ratio;
+                            nr.progressNote = sig.note ?? null;
+                            emitNode(nodeId);
+                          }
+                        };
+
+                        const handleRef: { current: DetachedLaunchInfo | null } = { current: null };
+                        let deliveredLines = 0;
+                        let execRes: { exitCode: number; durationMs: number; truncated: boolean } | null = null;
+                        try {
+                          execRes = await transport.runDetachedCommand(server, sshSecrets, safeCmd, {
+                            runId,
+                            nodeId,
+                            onLaunched: (info) => {
+                              handleRef.current = info;
+                              nr.remotePid = info.remotePid;
+                              nr.remoteLogPath = info.remoteLogPath;
+                              ctrl.detachedHandles.set(nodeId, { serverId: server.id, handle: info });
+                              db.saveRun(run);
+                              pushLog(nodeId, 'sys', `Detached remote process started (PID ${info.remotePid}, log ${info.remoteLogPath}).`);
+                            },
+                            onStdout: (line) => handleOutputLine(line, false),
+                            onStderr: (line) => handleOutputLine(line, true),
+                            signal: ctrl.abortController.signal,
+                          });
+                        } catch (err) {
+                          const launched = handleRef.current;
+                          if (err instanceof SshDisconnectError && launched) {
+                            // Resilient reconnect loop with exponential backoff
+                            deliveredLines = err.linesDelivered;
+                            const maxAttempts = 4;
+                            let reattached = false;
+                            for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+                              if (ctrl.abortController.signal.aborted) break;
+                              nr.status = 'reconnecting';
+                              nr.progressNote = `SSH dropped — reconnecting (${attempt}/${maxAttempts})`;
+                              emitNode(nodeId, true);
+                              pushLog(
+                                nodeId,
+                                'stderr',
+                                `SSH connection to ${server.name} dropped (${err.message}). Reconnecting to PID ${launched.remotePid} (attempt ${attempt}/${maxAttempts})...`,
+                              );
+                              if (attempt === 1) {
+                                recordWorkspaceActivity({
+                                  workspaceId,
+                                  workflowId: graph.id,
+                                  workflowName: graph.name,
+                                  runId,
+                                  type: 'server_dropped',
+                                  message: `SSH dropped on ${server.name} during ${plugin.label} — reattaching to PID ${launched.remotePid}`,
+                                });
+                              }
+                              const delayMs = fastReconnectBackoff ? 25 * attempt : 1000 * Math.pow(2, attempt - 1);
+                              await new Promise((r) => setTimeout(r, delayMs));
+                              if (ctrl.abortController.signal.aborted) break;
+
+                              try {
+                                nr.status = 'running';
+                                nr.progressNote = `reattached to PID ${launched.remotePid}`;
+                                emitNode(nodeId, true);
+                                execRes = await transport.reattachDetachedCommand(server, sshSecrets, launched, {
+                                  fromLine: deliveredLines,
+                                  onStdout: (line) => handleOutputLine(line, false),
+                                  onStderr: (line) => handleOutputLine(line, true),
+                                  signal: ctrl.abortController.signal,
+                                });
+                                pushLog(nodeId, 'ok', `Reattached to PID ${launched.remotePid} on ${server.name} cleanly.`);
+                                reattached = true;
+                                break;
+                              } catch (reErr) {
+                                if (reErr instanceof SshDisconnectError) {
+                                  deliveredLines = reErr.linesDelivered;
+                                  continue;
+                                }
+                                throw reErr;
+                              }
+                            }
+                            if (!reattached && !ctrl.abortController.signal.aborted) {
+                              throw new Error(
+                                `SSH connection to ${server.name} dropped and could not reattach to PID ${launched.remotePid} after ${maxAttempts} attempts.`,
+                              );
+                            }
+                          } else {
+                            throw err;
+                          }
+                        } finally {
+                          ctrl.detachedHandles.delete(nodeId);
+                        }
+
+                        stream.end();
+                        await parseTask;
+
+                        if (ctrl.abortController.signal.aborted) {
+                          nr.status = 'stopped';
+                          nr.exitCode = 143;
+                          nr.finishedAt = new Date().toISOString();
+                          nr.durationMs = Date.now() - t0;
+                          emitNode(nodeId, true);
+                          return;
+                        }
+
+                        nr.exitCode = execRes?.exitCode ?? 0;
+                        if (!execRes || execRes.exitCode !== 0) {
+                          throw new Error(
+                            `${plugin.label} exited with code ${execRes?.exitCode ?? 1} on ${server.name}.`,
+                          );
+                        }
+
+                        // Mandatory post-flight scope filter
+                        const scopedOut = scopeEngine.filterItems(parsedItems);
+                        produced = scopedOut.kept;
+                        nr.droppedOutOfScope += scopedOut.dropped.length;
+                        run.totalDroppedOutOfScope += scopedOut.dropped.length;
+                        logScopeDrops(nodeId, server.id, server.name, scopedOut.dropped, 'Dropped out-of-scope hit');
+
+                        // Record finding discovery activity if nuclei found anything
+                        const findingsFound = produced.filter((i) => i.kind === 'finding');
+                        if (findingsFound.length > 0) {
+                          const top = findingsFound[0]!;
+                          const sev = String(top.metadata?.severity ?? 'info');
+                          recordWorkspaceActivity({
+                            workspaceId,
+                            workflowId: graph.id,
+                            workflowName: graph.name,
+                            runId,
+                            type: 'finding_discovered',
+                            message: `${plugin.label} found ${findingsFound.length} finding${findingsFound.length === 1 ? '' : 's'} (${sev}) on ${graph.targetLabel ?? graph.name}`,
+                          });
+                        }
+
+                        if (malformedLines > 0) {
+                          const suffix = malformedReasons.length > 0 ? ` (${malformedReasons.join('; ')})` : '';
+                          pushLog(
+                            nodeId,
+                            'sys',
+                            `Skipped ${malformedLines} unrecognized/malformed output line${malformedLines === 1 ? '' : 's'} from ${plugin.label}${suffix}.`,
+                          );
+                        }
+                        pushLog(
+                          nodeId,
+                          'ok',
+                          `${plugin.label} completed in ${((execRes.durationMs || Date.now() - t0) / 1000).toFixed(1)}s — ${produced.length} in-scope item(s).`,
+                        );
                       }
-                    } finally {
-                      ctrl.detachedHandles.delete(nodeId);
-                    }
-
-                    stream.end();
-                    await parseTask;
-
-                    if (ctrl.abortController.signal.aborted) {
-                      nr.status = 'stopped';
-                      nr.exitCode = 143;
-                      nr.finishedAt = new Date().toISOString();
-                      nr.durationMs = Date.now() - t0;
-                      emitNode(nodeId, true);
-                      return;
-                    }
-
-                    nr.exitCode = execRes?.exitCode ?? 0;
-                    if (!execRes || execRes.exitCode !== 0) {
-                      throw new Error(
-                        `${plugin.label} exited with code ${execRes?.exitCode ?? 1} on ${server.name}.`,
-                      );
-                    }
-
-                    // Mandatory post-flight scope filter
-                    const scopedOut = scopeEngine.filterItems(parsedItems);
-                    produced = scopedOut.kept;
-                    nr.droppedOutOfScope += scopedOut.dropped.length;
-                    run.totalDroppedOutOfScope += scopedOut.dropped.length;
-                    logScopeDrops(nodeId, server.id, server.name, scopedOut.dropped, 'Dropped out-of-scope hit');
-
-                    // Record finding discovery activity if nuclei found anything
-                    const findingsFound = produced.filter((i) => i.kind === 'finding');
-                    if (findingsFound.length > 0) {
-                      const top = findingsFound[0]!;
-                      const sev = String(top.metadata?.severity ?? 'info');
-                      recordWorkspaceActivity({
-                        workspaceId,
-                        workflowId: graph.id,
-                        workflowName: graph.name,
-                        runId,
-                        type: 'finding_discovered',
-                        message: `${plugin.label} found ${findingsFound.length} finding${findingsFound.length === 1 ? '' : 's'} (${sev}) on ${graph.targetLabel ?? graph.name}`,
-                      });
-                    }
-
-                    if (malformedLines > 0) {
-                      const reasonSuffix = malformedReasons.length > 0 ? `: ${malformedReasons.join('; ')}` : '';
-                      pushLog(
-                        nodeId,
-                        'stderr',
-                        `Warning: skipped ${malformedLines} malformed output line(s) from ${plugin.label} (strict JSON envelope validation${reasonSuffix}).`,
-                      );
-                    }
-
-                    pushLog(
-                      nodeId,
-                      'ok',
-                      `${plugin.label} completed in ${(execRes.durationMs / 1000).toFixed(2)}s — ${produced.length} item(s)${malformedLines > 0 ? ` (${malformedLines} malformed line(s) skipped)` : ''}${execRes.truncated ? ' (output capped)' : ''}.`,
-                    );
                     } finally {
                       release();
                       emitWorkspaceServersHealth(workspaceId);

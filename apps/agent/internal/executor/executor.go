@@ -305,7 +305,12 @@ func (e *Executor) CancelJob(jobID string) bool {
 
 func (e *Executor) buildSafeEnv() []string {
 	pathVal := strings.Join(e.binDirs, ":")
-	home, _ := os.UserHomeDir()
+	home := filepath.Join(e.stateDir, "home")
+	if e.stateDir == "" {
+		home, _ = os.UserHomeDir()
+	} else {
+		_ = os.MkdirAll(home, 0o755)
+	}
 	env := []string{
 		"PATH=" + pathVal,
 		"HOME=" + home,

@@ -963,6 +963,40 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
     }
   };
 
+  const handledSignRequestIds = new Set<string>();
+  const handleRunSignRequest = async (rawPayload: unknown) => {
+    const req = rawPayload as {
+      requestId?: string;
+      runId?: string;
+      payload?: import('../../packages/core/agentProtocol').AgentJobPayload;
+    };
+    if (!req?.requestId || !req.runId || !req.payload) return;
+    if (handledSignRequestIds.has(req.requestId)) return;
+    handledSignRequestIds.add(req.requestId);
+    if (handledSignRequestIds.size > 500) {
+      const first = handledSignRequestIds.values().next().value;
+      if (first) handledSignRequestIds.delete(first);
+    }
+    try {
+      let signingKey = get().workspaceSigningKey;
+      if (!signingKey && get().recoveryKey) {
+        signingKey = await get().initializeWorkspaceSigningKey();
+      }
+      if (!signingKey) return;
+      const signedJob = await signAgentJob(signingKey.privateKeyCrypto, req.payload);
+      await apiFetch(
+        `/api/runs/${encodeURIComponent(req.runId)}/sign-job`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ requestId: req.requestId, signedJob }),
+        },
+        getAuth(),
+      );
+    } catch {
+      // If sign-job fails (e.g. run stopped), allow retry only if server re-emits a new requestId
+    }
+  };
+
   const attachRunStream = (runId: string) => {
     runStreamAbort?.abort();
     runStreamAbort = new AbortController();
@@ -972,6 +1006,10 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
       runStreamAbort.signal,
       (rawEvt) => {
         const evt = rawEvt as { type: string; runId: string; payload: unknown };
+        if (evt.type === 'sign_request') {
+          void handleRunSignRequest(evt.payload);
+          return;
+        }
         const current = get().activeRun;
         if (!current || current.id !== evt.runId) return;
 
@@ -1046,6 +1084,10 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
         signal,
         (rawEvt) => {
           const evt = rawEvt as { type: string; payload: unknown };
+          if (evt.type === 'sign_request') {
+            void handleRunSignRequest(evt.payload);
+            return;
+          }
           if (evt.type === 'workspace_snapshot') {
             const snap = evt.payload as WorkspaceSnapshotResponse;
             set({
@@ -2445,8 +2487,12 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
       }
       try {
         const wf = get().workflows.find((w) => w.id === workflowId);
-        const serverIds = wf ? wf.nodes.map((n) => n.data.serverId).filter((id): id is string => Boolean(id)) : get().servers.map((s) => s.id);
-        const ephemeralServerSecrets = await decryptEphemeralSecretsForServers(serverIds);
+        const allServerIds = wf ? wf.nodes.map((n) => n.data.serverId).filter((id): id is string => Boolean(id)) : get().servers.map((s) => s.id);
+        const sshServerIds = allServerIds.filter((id) => {
+          const srv = get().servers.find((s) => s.id === id);
+          return !srv || srv.connectionType !== 'agent';
+        });
+        const ephemeralServerSecrets = sshServerIds.length > 0 ? await decryptEphemeralSecretsForServers(sshServerIds) : {};
         const skipNextScheduledRun = Boolean(opts?.skipNextScheduledRun);
         const res = await apiFetch<{ run: RunRecord; summary: WorkflowSummary; skippedScheduledAt?: string | null }>(
           `/api/workflows/${encodeURIComponent(workflowId)}/run`,
@@ -2509,10 +2555,14 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
       }
       try {
         const runRecord = get().runs.find((r) => r.id === runId);
-        const serverIds = runRecord
+        const allServerIds = runRecord
           ? runRecord.graphSnapshot.nodes.map((n) => n.data.serverId).filter((id): id is string => Boolean(id))
           : get().servers.map((s) => s.id);
-        const ephemeralServerSecrets = await decryptEphemeralSecretsForServers(serverIds);
+        const sshServerIds = allServerIds.filter((id) => {
+          const srv = get().servers.find((s) => s.id === id);
+          return !srv || srv.connectionType !== 'agent';
+        });
+        const ephemeralServerSecrets = sshServerIds.length > 0 ? await decryptEphemeralSecretsForServers(sshServerIds) : {};
         const res = await apiFetch<{ run: RunRecord }>(
           `/api/runs/${encodeURIComponent(runId)}/retry`,
           { method: 'POST', body: JSON.stringify({ ephemeralServerSecrets }) },
@@ -2760,8 +2810,12 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
         // Flush any pending local graph edits cleanly via the single-flight saver before launching the run
         await workflowSaver.flushNow();
         const latestWf = get().workflow ?? wf;
-        const serverIds = latestWf.nodes.map((n) => n.data.serverId).filter((id): id is string => Boolean(id));
-        const ephemeralServerSecrets = await decryptEphemeralSecretsForServers(serverIds);
+        const allServerIds = latestWf.nodes.map((n) => n.data.serverId).filter((id): id is string => Boolean(id));
+        const sshServerIds = allServerIds.filter((id) => {
+          const srv = get().servers.find((s) => s.id === id);
+          return !srv || srv.connectionType !== 'agent';
+        });
+        const ephemeralServerSecrets = sshServerIds.length > 0 ? await decryptEphemeralSecretsForServers(sshServerIds) : {};
         const res = await apiFetch<{ run: RunRecord }>(
           '/api/runs',
           {

@@ -148,7 +148,7 @@ export interface ReconNodePlugin<
 }
 
 export interface CommandBuildContext {
-  runDir: string;
+  runDir?: string;
   providerConfigPath?: string;
 }
 
