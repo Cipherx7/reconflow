@@ -193,6 +193,20 @@ export const nucleiNode: ReconNodePlugin<NucleiCfg> = {
               ? obj.response.slice(0, 300)
               : undefined;
 
+      const rawIp =
+        typeof obj.ip === 'string' && obj.ip.trim()
+          ? obj.ip.trim()
+          : typeof obj.host_ip === 'string' && obj.host_ip.trim()
+            ? obj.host_ip.trim()
+            : undefined;
+      const cnames = Array.isArray(obj.cname)
+        ? obj.cname.map(String).map((s) => s.trim()).filter(Boolean)
+        : typeof obj.cname === 'string' && obj.cname.trim()
+          ? [obj.cname.trim()]
+          : [];
+      const port = typeof obj.port === 'string' || typeof obj.port === 'number' ? String(obj.port) : undefined;
+      const scheme = typeof obj.scheme === 'string' && obj.scheme.trim() ? obj.scheme.trim() : undefined;
+
       const env = NucleiEnvelopeSchema.safeParse({
         type: 'finding',
         value: `[${severity}] ${templateId} — ${matchedAt}`,
@@ -204,6 +218,10 @@ export const nucleiNode: ReconNodePlugin<NucleiCfg> = {
           matchedAt,
           tags,
           ...(evidence ? { evidence } : {}),
+          ...(rawIp ? { ip: rawIp, ips: [rawIp] } : {}),
+          ...(cnames.length > 0 ? { cname: cnames } : {}),
+          ...(port ? { port } : {}),
+          ...(scheme ? { scheme } : {}),
         },
       });
       if (!env.success) {
@@ -227,6 +245,9 @@ export const nucleiNode: ReconNodePlugin<NucleiCfg> = {
           templateName,
           matchedAt,
           tags,
+          ip: rawIp,
+          ips: rawIp ? [rawIp] : undefined,
+          cname: cnames.length > 0 ? cnames : undefined,
           requestSnippet: typeof obj.request === 'string' ? obj.request.slice(0, 1500) : undefined,
           responseSnippet: typeof obj.response === 'string' ? obj.response.slice(0, 1500) : undefined,
         },

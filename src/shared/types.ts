@@ -118,6 +118,8 @@ export interface ReconItem {
     title?: string;
     tech?: string[];
     ip?: string;
+    ips?: string[];
+    cname?: string[];
     httpx?: HttpxResultData;
     recordType?: string;
     recordValue?: string;

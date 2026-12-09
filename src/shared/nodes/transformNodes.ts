@@ -191,11 +191,43 @@ export function applyMergeAndDedupe(items: ReconItem[], cfg: MergeCfg): ReconIte
       });
     } else if (cfg.trackSources) {
       const mergedSources = Array.from(new Set([...existing.sources, ...item.sources, item.source]));
+      const mergedMeta: Record<string, unknown> = { ...(existing.meta ?? {}) };
+      for (const [k, v] of Object.entries(item.meta ?? {})) {
+        if (v !== undefined) mergedMeta[k] = v;
+      }
+      const mergedMetadata: NonNullable<ReconItem['metadata']> = { ...(existing.metadata ?? {}) };
+      for (const [k, v] of Object.entries(item.metadata ?? {})) {
+        if (v !== undefined) mergedMetadata[k] = v;
+      }
+      const combinedIps = Array.from(
+        new Set([
+          ...(existing.metadata?.ip ? [existing.metadata.ip] : []),
+          ...(existing.metadata?.ips ?? []),
+          ...(item.metadata?.ip ? [item.metadata.ip] : []),
+          ...(item.metadata?.ips ?? []),
+        ]),
+      );
+      if (combinedIps.length > 0) {
+        mergedMetadata.ip = mergedMetadata.ip ?? combinedIps[0];
+        mergedMetadata.ips = combinedIps;
+      }
+      const combinedCnames = Array.from(
+        new Set([...(existing.metadata?.cname ?? []), ...(item.metadata?.cname ?? [])]),
+      );
+      if (combinedCnames.length > 0) {
+        mergedMetadata.cname = combinedCnames;
+      }
+      const combinedTech = Array.from(
+        new Set([...(existing.metadata?.tech ?? []), ...(item.metadata?.tech ?? [])]),
+      );
+      if (combinedTech.length > 0) {
+        mergedMetadata.tech = combinedTech;
+      }
       map.set(dedupeKey, {
         ...existing,
         sources: mergedSources,
-        meta: { ...existing.meta, ...item.meta },
-        metadata: { ...existing.metadata, ...item.metadata },
+        meta: mergedMeta,
+        metadata: mergedMetadata,
       });
     }
   }
@@ -547,6 +579,9 @@ export const httpxNode: ReconNodePlugin<HttpxCfg> = {
             continue;
           }
 
+          const allIps = Array.from(
+            new Set([...(parsed.hostIp ? [parsed.hostIp] : []), ...(parsed.a ?? [])]),
+          );
           yield {
             key,
             kind: 'host',
@@ -561,7 +596,9 @@ export const httpxNode: ReconNodePlugin<HttpxCfg> = {
               statusCode: parsed.statusCode,
               title: parsed.title,
               tech: tech.length > 0 ? tech : undefined,
-              ip: parsed.hostIp,
+              ip: parsed.hostIp ?? allIps[0],
+              ips: allIps.length > 0 ? allIps : undefined,
+              cname: parsed.cname && parsed.cname.length > 0 ? parsed.cname : undefined,
               httpx: parsed,
             },
           };

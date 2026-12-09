@@ -130,7 +130,7 @@ export const subfinderNode: ReconNodePlugin<SubfinderCfg> = {
       if (!line) continue;
       let host = '';
       let providerSources: string[] = [];
-      let ip: string | undefined;
+      let ips: string[] = [];
 
       if (line.startsWith('{')) {
         try {
@@ -139,6 +139,9 @@ export const subfinderNode: ReconNodePlugin<SubfinderCfg> = {
             source?: unknown;
             sources?: unknown;
             ip?: unknown;
+            host_ip?: unknown;
+            ips?: unknown;
+            a?: unknown;
           };
           if (typeof parsed.host === 'string') host = parsed.host.trim().toLowerCase();
           if (Array.isArray(parsed.sources)) {
@@ -146,9 +149,16 @@ export const subfinderNode: ReconNodePlugin<SubfinderCfg> = {
           } else if (typeof parsed.source === 'string' && parsed.source.trim()) {
             providerSources = [parsed.source.trim()];
           }
-          if (typeof parsed.ip === 'string' && parsed.ip.trim()) {
-            ip = parsed.ip.trim();
+          const rawIps: string[] = [];
+          if (typeof parsed.ip === 'string' && parsed.ip.trim()) rawIps.push(parsed.ip.trim());
+          if (typeof parsed.host_ip === 'string' && parsed.host_ip.trim()) rawIps.push(parsed.host_ip.trim());
+          if (Array.isArray(parsed.ips)) {
+            for (const x of parsed.ips) if (typeof x === 'string' && x.trim()) rawIps.push(x.trim());
           }
+          if (Array.isArray(parsed.a)) {
+            for (const x of parsed.a) if (typeof x === 'string' && x.trim()) rawIps.push(x.trim());
+          }
+          ips = Array.from(new Set(rawIps.filter((x) => isValidIpOrCidr(x))));
         } catch {
           options?.onMalformedLine?.(line, 'Invalid JSON line from subfinder');
           continue;
@@ -169,10 +179,12 @@ export const subfinderNode: ReconNodePlugin<SubfinderCfg> = {
       if (seen.has(key)) continue;
       seen.add(key);
 
+      const ip = ips[0];
       const firstSeen = new Date().toISOString();
       const meta = {
         sources: providerSources.length > 0 ? providerSources : [sourceNode],
         ...(ip ? { ip } : {}),
+        ...(ips.length > 0 ? { ips } : {}),
       };
       const envelope = SubfinderEnvelopeSchema.safeParse({
         type: 'subdomain',
@@ -196,7 +208,7 @@ export const subfinderNode: ReconNodePlugin<SubfinderCfg> = {
         sources: [sourceNode, ...providerSources.map((p) => `${sourceNode}:${p}`)],
         firstSeen: envelope.data.firstSeen,
         meta: envelope.data.meta,
-        metadata: ip ? { ip } : undefined,
+        metadata: ip ? { ip, ips } : undefined,
       };
     }
   },
@@ -304,7 +316,7 @@ export const amassNode: ReconNodePlugin<AmassCfg> = {
             name?: unknown;
             asset?: { name?: unknown };
             sources?: unknown;
-            addresses?: Array<{ ip?: unknown }>;
+            addresses?: Array<{ ip?: unknown; asn?: unknown; desc?: unknown }>;
           };
           const rawName =
             typeof parsed.name === 'string'
@@ -321,16 +333,40 @@ export const amassNode: ReconNodePlugin<AmassCfg> = {
           if (seen.has(key)) continue;
           seen.add(key);
           const sources = Array.isArray(parsed.sources) ? parsed.sources.map(String).filter(Boolean) : [sourceNode];
-          const ip =
-            Array.isArray(parsed.addresses) && typeof parsed.addresses[0]?.ip === 'string'
-              ? parsed.addresses[0].ip
+          const ips = Array.isArray(parsed.addresses)
+            ? Array.from(
+                new Set(
+                  parsed.addresses
+                    .map((a) => (typeof a?.ip === 'string' ? a.ip.trim() : ''))
+                    .filter((x) => Boolean(x) && isValidIpOrCidr(x)),
+                ),
+              )
+            : [];
+          const ip = ips[0];
+          const firstAsn = Array.isArray(parsed.addresses)
+            ? parsed.addresses.find((a) => a?.asn !== undefined && a?.asn !== null)
+            : undefined;
+          const asnNum =
+            firstAsn && (typeof firstAsn.asn === 'number' || typeof firstAsn.asn === 'string')
+              ? String(firstAsn.asn).trim()
               : undefined;
+          const asnObj = asnNum
+            ? {
+                as_number: asnNum.toUpperCase().startsWith('AS') ? asnNum.toUpperCase() : `AS${asnNum}`,
+                ...(typeof firstAsn?.desc === 'string' && firstAsn.desc ? { as_name: firstAsn.desc } : {}),
+              }
+            : undefined;
           const env = AmassEnvelopeSchema.safeParse({
             type: 'subdomain',
             value: host,
             source: sourceNode,
             firstSeen: new Date().toISOString(),
-            meta: { sources, ...(ip ? { ip } : {}) },
+            meta: {
+              sources,
+              ...(ip ? { ip } : {}),
+              ...(ips.length > 0 ? { ips } : {}),
+              ...(asnObj ? { asn: asnObj } : {}),
+            },
           });
           if (!env.success) {
             options?.onMalformedLine?.(line, env.error.issues[0]?.message);
@@ -346,7 +382,7 @@ export const amassNode: ReconNodePlugin<AmassCfg> = {
             sources: [sourceNode, ...sources],
             firstSeen: env.data.firstSeen,
             meta: env.data.meta,
-            metadata: ip ? { ip } : undefined,
+            metadata: ip ? { ip, ips } : undefined,
           };
         } catch {
           options?.onMalformedLine?.(line, 'Invalid JSON line from amass');
@@ -371,7 +407,7 @@ export const amassNode: ReconNodePlugin<AmassCfg> = {
             firstSeen: new Date().toISOString(),
             meta: {
               sources: [sourceNode],
-              ...(ip ? { ip } : {}),
+              ...(ip ? { ip, ips: [ip] } : {}),
               relation,
               targetNode: dstClean,
               recordType: dstType,
@@ -388,7 +424,41 @@ export const amassNode: ReconNodePlugin<AmassCfg> = {
               sources: [sourceNode],
               firstSeen: env.data.firstSeen,
               meta: env.data.meta,
-              metadata: { relation, targetNode: dstClean, recordType: dstType, ...(ip ? { ip } : {}) },
+              metadata: {
+                relation,
+                targetNode: dstClean,
+                recordType: dstType,
+                ...(ip ? { ip, ips: [ip] } : {}),
+              },
+            };
+          }
+        } else {
+          // Preserve secondary relations (e.g. additional A/AAAA/CNAME/ASN edges for the same host)
+          const edgeKey = `edge:${srcClean}:${relation}:${dstClean}`;
+          if (!seen.has(edgeKey)) {
+            seen.add(edgeKey);
+            yield {
+              key: edgeKey,
+              kind: 'graph_edge',
+              type: 'subdomain',
+              value: srcClean,
+              rootDomain: isValidDomain(srcClean) ? extractRootDomain(srcClean) : undefined,
+              source: sourceNode,
+              sources: [sourceNode],
+              firstSeen: new Date().toISOString(),
+              meta: {
+                sources: [sourceNode],
+                relation,
+                targetNode: dstClean,
+                recordType: dstType,
+                ...(ip ? { ip, ips: [ip] } : {}),
+              },
+              metadata: {
+                relation,
+                targetNode: dstClean,
+                recordType: dstType,
+                ...(ip ? { ip, ips: [ip] } : {}),
+              },
             };
           }
         }
@@ -401,15 +471,24 @@ export const amassNode: ReconNodePlugin<AmassCfg> = {
         if (seen.has(`subdomain:${hostCandidate}`)) continue;
         seen.add(`subdomain:${hostCandidate}`);
         const srcTag = subsMatch?.[1]?.trim();
-        const ipPart = subsMatch?.[3]?.split(',')[0]?.trim();
-        const ip = ipPart && isValidIpOrCidr(ipPart) ? ipPart : undefined;
+        const ips = subsMatch?.[3]
+          ? Array.from(
+              new Set(
+                subsMatch[3]
+                  .split(',')
+                  .map((s) => s.trim())
+                  .filter((s) => Boolean(s) && isValidIpOrCidr(s)),
+              ),
+            )
+          : [];
+        const ip = ips[0];
         const sources = srcTag ? [srcTag] : [sourceNode];
         const env = AmassEnvelopeSchema.safeParse({
           type: 'subdomain',
           value: hostCandidate,
           source: sourceNode,
           firstSeen: new Date().toISOString(),
-          meta: { sources, ...(ip ? { ip } : {}) },
+          meta: { sources, ...(ip ? { ip } : {}), ...(ips.length > 0 ? { ips } : {}) },
         });
         if (env.success) {
           yield {
@@ -422,7 +501,7 @@ export const amassNode: ReconNodePlugin<AmassCfg> = {
             sources: srcTag ? [sourceNode, `${sourceNode}:${srcTag}`] : [sourceNode],
             firstSeen: env.data.firstSeen,
             meta: env.data.meta,
-            metadata: ip ? { ip } : undefined,
+            metadata: ip ? { ip, ips } : undefined,
           };
         }
       } else {
@@ -786,16 +865,30 @@ export const theHarvesterNode: ReconNodePlugin<TheHarvesterCfg> = {
             }
           }
           for (const h of Array.isArray(obj.hosts) ? obj.hosts : []) {
-            const [hostPart, ipPart] = String(h).split(':');
-            const host = (hostPart ?? '').trim().toLowerCase();
+            const rawHostEntry = String(h).trim();
+            const colonIdx = rawHostEntry.indexOf(':');
+            const hostPart = colonIdx >= 0 ? rawHostEntry.slice(0, colonIdx) : rawHostEntry;
+            const ipTail = colonIdx >= 0 ? rawHostEntry.slice(colonIdx + 1) : '';
+            const host = hostPart.trim().toLowerCase();
             if (!isValidDomain(host) || seen.has(`subdomain:${host}`)) continue;
             seen.add(`subdomain:${host}`);
+            const ips = ipTail
+              ? Array.from(
+                  new Set(
+                    ipTail
+                      .split(',')
+                      .map((s) => s.trim())
+                      .filter((s) => Boolean(s) && isValidIpOrCidr(s)),
+                  ),
+                )
+              : [];
+            const ip = ips[0];
             const env = TheHarvesterEnvelopeSchema.safeParse({
               type: 'subdomain',
               value: host,
               source: sourceNode,
               firstSeen: new Date().toISOString(),
-              meta: { sourceEngine: engine, ...(ipPart && isValidIpOrCidr(ipPart) ? { ip: ipPart } : {}) },
+              meta: { sourceEngine: engine, ...(ip ? { ip } : {}), ...(ips.length > 0 ? { ips } : {}) },
             });
             if (env.success) {
               yield {
@@ -808,7 +901,7 @@ export const theHarvesterNode: ReconNodePlugin<TheHarvesterCfg> = {
                 sources: [sourceNode],
                 firstSeen: env.data.firstSeen,
                 meta: env.data.meta,
-                metadata: ipPart && isValidIpOrCidr(ipPart) ? { ip: ipPart } : undefined,
+                metadata: ip ? { ip, ips } : undefined,
               };
             }
           }
@@ -875,12 +968,25 @@ export const theHarvesterNode: ReconNodePlugin<TheHarvesterCfg> = {
         continue;
       }
 
-      const [hostPart, ipPart] = line.split(':');
-      const host = (hostPart ?? '').trim().toLowerCase();
+      const colonIdx = line.indexOf(':');
+      const hostPart = colonIdx >= 0 ? line.slice(0, colonIdx) : line;
+      const ipTail = colonIdx >= 0 ? line.slice(colonIdx + 1) : '';
+      const host = hostPart.trim().toLowerCase();
       if (section === 'hosts' && isValidDomain(host)) {
         const key = `subdomain:${host}`;
         if (!seen.has(key)) {
           seen.add(key);
+          const ips = ipTail
+            ? Array.from(
+                new Set(
+                  ipTail
+                    .split(',')
+                    .map((s) => s.trim())
+                    .filter((s) => Boolean(s) && isValidIpOrCidr(s)),
+                ),
+              )
+            : [];
+          const ip = ips[0];
           const env = TheHarvesterEnvelopeSchema.safeParse({
             type: 'subdomain',
             value: host,
@@ -888,7 +994,8 @@ export const theHarvesterNode: ReconNodePlugin<TheHarvesterCfg> = {
             firstSeen: new Date().toISOString(),
             meta: {
               sourceEngine: currentEngine,
-              ...(ipPart && isValidIpOrCidr(ipPart) ? { ip: ipPart } : {}),
+              ...(ip ? { ip } : {}),
+              ...(ips.length > 0 ? { ips } : {}),
             },
           });
           if (env.success) {
@@ -902,7 +1009,7 @@ export const theHarvesterNode: ReconNodePlugin<TheHarvesterCfg> = {
               sources: [sourceNode],
               firstSeen: env.data.firstSeen,
               meta: env.data.meta,
-              metadata: ipPart && isValidIpOrCidr(ipPart) ? { ip: ipPart } : undefined,
+              metadata: ip ? { ip, ips } : undefined,
             };
           }
         }

@@ -1,6 +1,7 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, ChevronRight, ChevronUp, Copy, Download, Search, ShieldAlert } from 'lucide-react';
 import { formatItemsExport } from '../shared/nodes/outputNodes';
+import { extractItemIps, normalizeGraphHost } from '../shared/assetGraph';
 import { groupTableItems } from '../shared/tableGrouping';
 import type { FindingSeverity, LogEntry, ReconItem } from '../shared/types';
 import { useReconStore } from '../store/useReconStore';
@@ -84,7 +85,8 @@ export function RunConsole() {
         item.sources.some((s) => s.toLowerCase().includes(q)) ||
         (item.metadata?.title ?? '').toLowerCase().includes(q) ||
         (item.metadata?.recordType ?? '').toLowerCase().includes(q) ||
-        (item.metadata?.recordValue ?? '').toLowerCase().includes(q)
+        (item.metadata?.recordValue ?? '').toLowerCase().includes(q) ||
+        extractItemIps(item).some((ip) => ip.toLowerCase().includes(q))
       );
     });
     list.sort((a, b) => {
@@ -110,11 +112,44 @@ export function RunConsole() {
 
   const treeByRoot = useMemo(() => {
     const groups = new Map<string, { subdomains: ReconItem[]; ips: ReconItem[]; urls: ReconItem[]; findings: ReconItem[] }>();
+    const seenIpPerRoot = new Map<string, Set<string>>();
+
+    const addResolvedIps = (root: string, g: { ips: ReconItem[] }, item: ReconItem) => {
+      const ips = extractItemIps(item);
+      if (ips.length === 0) return;
+      let seen = seenIpPerRoot.get(root);
+      if (!seen) {
+        seen = new Set<string>();
+        seenIpPerRoot.set(root, seen);
+      }
+      const rawHost =
+        item.kind === 'finding' && item.metadata?.matchedAt
+          ? item.metadata.matchedAt
+          : item.metadata?.httpx?.input ?? item.value;
+      const host = normalizeGraphHost(rawHost);
+      for (const ip of ips) {
+        const dedupeKey = `${host}->${ip}`;
+        if (seen.has(dedupeKey)) continue;
+        seen.add(dedupeKey);
+        g.ips.push({
+          key: `resolved-ip:${root}:${dedupeKey}`,
+          kind: 'ip',
+          value: host && host !== ip ? `${host} → ${ip}` : ip,
+          rootDomain: root,
+          source: item.source,
+          sources: item.sources,
+          firstSeen: item.firstSeen,
+          metadata: { ip },
+        });
+      }
+    };
+
     for (const item of mergedItems) {
       const root = item.rootDomain || 'other';
       const g = groups.get(root) ?? { subdomains: [], ips: [], urls: [], findings: [] };
       if (item.kind === 'subdomain' || item.kind === 'host' || item.kind === 'domain') {
         g.subdomains.push(item);
+        addResolvedIps(root, g, item);
       } else if (item.kind === 'dns_record') {
         g.ips.push(item);
         const assetClass = item.metadata?.assetClass ?? item.meta?.assetClass;
@@ -127,6 +162,7 @@ export function RunConsole() {
         g.urls.push(item);
       } else if (item.kind === 'finding') {
         g.findings.push(item);
+        addResolvedIps(root, g, item);
       }
       groups.set(root, g);
     }
@@ -486,13 +522,24 @@ export function RunConsole() {
                         const item = row.primary;
                         const isGrouped = row.extraCount > 0;
                         const isExpanded = Boolean(expandedGroups[row.groupKey]);
-                        const renderDetails = (targetItem: ReconItem) => (
-                          <>
-                            {targetItem.metadata?.statusCode && <span>HTTP {targetItem.metadata.statusCode}</span>}
-                            {targetItem.metadata?.title && <span> · {targetItem.metadata.title}</span>}
-                            {targetItem.metadata?.tech && targetItem.metadata.tech.length > 0 && (
-                              <span> · {targetItem.metadata.tech.join(', ')}</span>
-                            )}
+                        const renderDetails = (targetItem: ReconItem) => {
+                          const resolvedIps =
+                            targetItem.kind !== 'dns_record' && targetItem.kind !== 'ip'
+                              ? extractItemIps(targetItem)
+                              : [];
+                          return (
+                            <>
+                              {targetItem.metadata?.statusCode && <span>HTTP {targetItem.metadata.statusCode}</span>}
+                              {resolvedIps.length > 0 && (
+                                <span>
+                                  {targetItem.metadata?.statusCode ? ' · ' : ''}
+                                  IP {resolvedIps.join(', ')}
+                                </span>
+                              )}
+                              {targetItem.metadata?.title && <span> · {targetItem.metadata.title}</span>}
+                              {targetItem.metadata?.tech && targetItem.metadata.tech.length > 0 && (
+                                <span> · {targetItem.metadata.tech.join(', ')}</span>
+                              )}
                             {targetItem.metadata?.recordType && (
                               <span className="inline-flex items-center gap-1.5 flex-wrap">
                                 <span>
@@ -520,11 +567,13 @@ export function RunConsole() {
                             )}
                             {targetItem.metadata?.severity && (
                               <span className={severityColor(targetItem.metadata.severity)}>
+                                {resolvedIps.length > 0 ? ' · ' : ''}
                                 {targetItem.metadata.severity.toUpperCase()}
                               </span>
                             )}
                           </>
-                        );
+                          );
+                        };
                         const renderSources = (srcs: string[]) => {
                           if (srcs.length > 2) {
                             return (
