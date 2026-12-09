@@ -285,9 +285,7 @@ func InstallTool(ctx context.Context, cfg *config.Config, tool string, forceRein
 			return fmt.Errorf("system install of %s failed: %w", tool, err)
 		}
 		installedPath := filepath.Join("/usr/local/bin", tool)
-		if onLog != nil {
-			onLog("stdout", fmt.Sprintf("Verified %s installed at %s (system scope)", tool, installedPath))
-		}
+		verifyPostInstallEnvironment(ctx, tool, installedPath, "system", "", onLog)
 		recordManagedTool(stateDir, tool, installedPath, "system")
 		if tool == "nuclei" {
 			updateNucleiTemplatesBestEffort(ctx, cfg, onLog)
@@ -341,9 +339,7 @@ func InstallTool(ctx context.Context, cfg *config.Config, tool string, forceRein
 			return fmt.Errorf("go install %s failed: %w", tool, err)
 		}
 		installedPath := filepath.Join(goBinDir, tool)
-		if onLog != nil {
-			onLog("stdout", fmt.Sprintf("Installed %s into %s (user scope). Open a new login shell to run %s directly.", tool, installedPath, tool))
-		}
+		verifyPostInstallEnvironment(ctx, tool, installedPath, "user", home, onLog)
 		recordManagedTool(stateDir, tool, installedPath, "user")
 		if tool == "nuclei" {
 			updateNucleiTemplatesBestEffort(ctx, cfg, onLog)
@@ -386,9 +382,7 @@ func InstallTool(ctx context.Context, cfg *config.Config, tool string, forceRein
 		if err := os.WriteFile(launcherPath, []byte(launcherScript), 0o755); err != nil {
 			return fmt.Errorf("write launcher %s: %w", launcherPath, err)
 		}
-		if onLog != nil {
-			onLog("stdout", fmt.Sprintf("Installed %s into %s with launcher %s (user scope).", tool, repoDir, launcherPath))
-		}
+		verifyPostInstallEnvironment(ctx, tool, launcherPath, "user", home, onLog)
 		recordManagedTool(stateDir, tool, launcherPath, "user")
 		return nil
 	}
@@ -499,7 +493,18 @@ func ensureUserStandardPathBlock(home string, onLog func(stream, line string)) {
 	begin := "# >>> reconflow standard paths >>>"
 	end := "# <<< reconflow standard paths <<<"
 	block := begin + "\nexport PATH=\"$HOME/.local/go/bin:$HOME/go/bin:$HOME/.local/bin:$PATH\"\n" + end + "\n"
-	for _, rc := range []string{filepath.Join(home, ".profile"), filepath.Join(home, ".bashrc")} {
+	rcFiles := []string{
+		filepath.Join(home, ".profile"),
+		filepath.Join(home, ".bashrc"),
+	}
+	// Also update ~/.zshrc if the user already has one or zsh is installed
+	zshrc := filepath.Join(home, ".zshrc")
+	if _, err := os.Stat(zshrc); err == nil {
+		rcFiles = append(rcFiles, zshrc)
+	} else if _, err := exec.LookPath("zsh"); err == nil {
+		rcFiles = append(rcFiles, zshrc)
+	}
+	for _, rc := range rcFiles {
 		raw, _ := os.ReadFile(rc)
 		content := string(raw)
 		if strings.Contains(content, begin) {
@@ -509,8 +514,70 @@ func ensureUserStandardPathBlock(home string, onLog func(stream, line string)) {
 			content += "\n"
 		}
 		if err := os.WriteFile(rc, []byte(content+block), 0o644); err == nil && onLog != nil {
-			onLog("stdout", "Added standard PATH entries to "+rc+" (idempotent)")
+			onLog("stdout", "Added standard PATH entries ($HOME/go/bin, $HOME/.local/bin, $HOME/.local/go/bin) to "+rc)
 		}
+	}
+}
+
+// verifyPostInstallEnvironment checks after installation that the tool binary exists,
+// executes cleanly (version check), and is reachable via PATH in a standard shell environment.
+// In user scope, if PATH resolution fails, it automatically updates shell rc files and re-checks.
+func verifyPostInstallEnvironment(ctx context.Context, tool, installedPath, scope, home string, onLog func(stream, line string)) {
+	logLine := func(stream, msg string) {
+		if onLog != nil {
+			onLog(stream, msg)
+		}
+	}
+	logLine("stdout", fmt.Sprintf("--- Post-install environment check for %s ---", tool))
+
+	// 1. Verify binary exists and executes with version flag
+	ver, raw := detectToolVersion(installedPath)
+	if ver != "" {
+		logLine("stdout", fmt.Sprintf("  [OK]   Binary verified: %s (%s)", installedPath, ver))
+	} else {
+		logLine("stderr", fmt.Sprintf("  [WARN] Binary installed at %s, but version probe returned empty output", installedPath))
+	}
+	if tool == "httpx" && raw != "" && !strings.Contains(strings.ToLower(raw), "projectdiscovery") {
+		logLine("stderr", "  [WARN] Installed httpx binary does not appear to be ProjectDiscovery httpx")
+	}
+
+	// 2. Check if the tool is resolvable in a clean login shell environment (PATH check)
+	resolveInShell := func() string {
+		checkCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		shellBin := "sh"
+		if p, err := exec.LookPath("bash"); err == nil && p != "" {
+			shellBin = p
+		}
+		probeScript := fmt.Sprintf("command -v %s 2>/dev/null || true", tool)
+		if scope == "user" && home != "" {
+			probeScript = fmt.Sprintf("[ -f \"$HOME/.profile\" ] && . \"$HOME/.profile\" >/dev/null 2>&1 || true; [ -f \"$HOME/.bashrc\" ] && . \"$HOME/.bashrc\" >/dev/null 2>&1 || true; command -v %s 2>/dev/null || true", tool)
+		}
+		cmd := exec.CommandContext(checkCtx, shellBin, "-lc", probeScript)
+		if home != "" {
+			cmd.Env = append(os.Environ(), "HOME="+home)
+		}
+		out, _ := cmd.Output()
+		return strings.TrimSpace(string(out))
+	}
+
+	resolved := resolveInShell()
+	if resolved == "" && scope == "user" && home != "" {
+		ensureUserStandardPathBlock(home, onLog)
+		resolved = resolveInShell()
+	}
+
+	switch {
+	case resolved == installedPath:
+		logLine("stdout", fmt.Sprintf("  [OK]   Environment PATH: %s is on PATH (%s) — ready to run directly", tool, resolved))
+	case resolved != "":
+		logLine("stderr", fmt.Sprintf("  [WARN] Environment PATH: \"%s\" resolves to %s instead of %s; ensure %s appears earlier in PATH", tool, resolved, installedPath, filepath.Dir(installedPath)))
+	default:
+		binDir := filepath.Dir(installedPath)
+		logLine("stderr", fmt.Sprintf("  [WARN] Environment PATH: %s was not found on default login PATH (installed at %s). Add to your shell: export PATH=\"$PATH:%s\" && source ~/.bashrc", tool, installedPath, binDir))
+	}
+	if scope == "user" {
+		logLine("stdout", fmt.Sprintf("  [INFO] For already-open terminals, run: source ~/.bashrc  (then test with: %s -version)", tool))
 	}
 }
 

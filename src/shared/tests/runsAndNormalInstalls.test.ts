@@ -1,4 +1,8 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import Database from 'better-sqlite3';
 import { db } from '../../server/db';
@@ -21,6 +25,7 @@ import {
   serializeRunsFilterToSearchParams,
 } from '../runsQuery';
 import {
+  buildPostInstallEnvCheckSnippet,
   classifyToolInstallScope,
   evaluateToolUninstallSafety,
   isProjectDiscoveryHttpx,
@@ -547,4 +552,74 @@ test('Part B: Indexed SQLite queryRuns supports all 7 AND filters + EXPLAIN QUER
   // Clean up benchmark rows so the dev SQLite file stays lean
   rawDb.prepare('DELETE FROM run_nodes WHERE run_id LIKE ?').run(`run-${benchTag}-%`);
   rawDb.prepare('DELETE FROM runs WHERE workspace_id = ?').run(wsId);
+});
+
+test('Part A: allow-installs systemd unit permits install-helper writes (ProtectSystem=no) while recon-only stays strict, and install-helper handles stray dirs & read-only /root', () => {
+  const rootDir = process.cwd();
+  const installSh = fs.readFileSync(path.join(rootDir, 'scripts/install.sh'), 'utf8');
+  const systemdGo = fs.readFileSync(path.join(rootDir, 'apps/agent/internal/systemd/systemd.go'), 'utf8');
+
+  // allow-installs must use ProtectSystem=no (not full/strict) so root-owned install-helper can write /usr/local/bin, /usr/local/go, /opt, /etc/profile.d
+  assert.match(installSh, /if \[ "\$MODE" = "allow-installs" \]; then[\s\S]*?PROTECT_SYS="no"[\s\S]*?else[\s\S]*?PROTECT_SYS="strict"/);
+  assert.match(systemdGo, /if mode == "allow-installs" \{[\s\S]*?protectSystem = "no"/);
+  assert.match(systemdGo, /protectSystem := "strict"/);
+
+  // Both install-helper copies must handle stray directory at /usr/local/bin/<tool>, atomic mv, UV_NO_MODIFY_PATH=1, and UV_CACHE_DIR/UV_PYTHON_INSTALL_DIR outside /root
+  for (const [label, src] of [
+    ['scripts/install.sh', installSh],
+    ['apps/agent/internal/systemd/systemd.go', systemdGo],
+  ] as const) {
+    assert.ok(src.includes('UV_NO_MODIFY_PATH=1'), `${label} must set UV_NO_MODIFY_PATH=1 for uv installer`);
+    assert.ok(src.includes('UV_CACHE_DIR="/tmp/reconflow-uv-cache"'), `${label} must keep uv cache outside read-only /root`);
+    assert.ok(src.includes('UV_PYTHON_INSTALL_DIR="/opt/uv-python"'), `${label} must keep uv python outside read-only /root`);
+    assert.ok(src.includes('if [ -d "$TARGET" ] && [ ! -L "$TARGET" ]; then'), `${label} must clean stray directory at /usr/local/bin/<tool>`);
+    assert.ok(src.includes('mv -f "${TARGET}.tmp.$$" "$TARGET"'), `${label} must atomically install into /usr/local/bin/<tool>`);
+    assert.ok(src.includes('ensure_system_env'), `${label} must configure /etc/profile.d/go.sh with Go and tool PATHs`);
+    assert.ok(src.includes('verify_tool_in_env'), `${label} must verify tool is resolvable in login PATH after install`);
+  }
+
+  const installerGo = fs.readFileSync(path.join(rootDir, 'apps/agent/internal/installer/installer.go'), 'utf8');
+  assert.ok(installerGo.includes('func verifyPostInstallEnvironment'), 'agent installer must verify post-install environment PATH');
+  assert.ok(installerGo.includes('.zshrc'), 'agent installer must also update ~/.zshrc when present');
+});
+
+test('Part A: post-install environment PATH check detects missing $HOME/go/bin, updates ~/.bashrc & ~/.profile, and verifies command -v subfinder', () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'rf-env-check-'));
+  try {
+    const goBin = path.join(tmpHome, 'go', 'bin');
+    fs.mkdirSync(goBin, { recursive: true });
+    const fakeSubfinder = path.join(goBin, 'subfinder');
+    fs.writeFileSync(fakeSubfinder, '#!/bin/sh\necho "Current Version: v2.17.0"\n', { mode: 0o755 });
+
+    // Start with empty ~/.bashrc and ~/.profile (no $HOME/go/bin in PATH)
+    fs.writeFileSync(path.join(tmpHome, '.bashrc'), '# initial bashrc\n', 'utf8');
+    fs.writeFileSync(path.join(tmpHome, '.profile'), '# initial profile\n', 'utf8');
+
+    const snippet = buildPostInstallEnvCheckSnippet('subfinder', '$HOME/go/bin/subfinder', 'user', false);
+    const out = execFileSync('sh', ['-c', snippet], {
+      encoding: 'utf8',
+      env: {
+        HOME: tmpHome,
+        PATH: '/usr/bin:/bin',
+      },
+    });
+
+    assert.ok(
+      out.includes(`Environment PATH check OK: subfinder -> ${fakeSubfinder}`),
+      `Expected PATH check OK resolving ${fakeSubfinder}, got:\n${out}`,
+    );
+    const updatedBashrc = fs.readFileSync(path.join(tmpHome, '.bashrc'), 'utf8');
+    const updatedProfile = fs.readFileSync(path.join(tmpHome, '.profile'), 'utf8');
+    assert.ok(updatedBashrc.includes('$HOME/go/bin'), '~/.bashrc must include $HOME/go/bin after post-install check');
+    assert.ok(updatedProfile.includes('$HOME/go/bin'), '~/.profile must include $HOME/go/bin after post-install check');
+
+    // Also verify buildToolInstallScript wires the env check for both user and system modes
+    const userScript = buildToolInstallScript('subfinder', { mode: 'user_only' });
+    assert.ok(userScript.primaryScript.includes('Checking environment PATH for subfinder'));
+    const sysScript = buildToolInstallScript('subfinder', { mode: 'full', useSudo: true });
+    assert.ok(sysScript.primaryScript.includes('Checking environment PATH for subfinder'));
+    assert.ok(sysScript.primaryScript.includes('/etc/profile.d/go.sh'));
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
 });

@@ -260,7 +260,31 @@ set -eu
 ACTION="${1:-}"
 TOOL="${2:-}"
 
+ensure_system_env() {
+  mkdir -p /etc/profile.d
+  cat > /etc/profile.d/go.sh <<'EOF_GO_PATH'
+# Added by ReconFlow (standard Go and recon tool locations)
+export PATH="/usr/local/go/bin:/usr/local/bin:$HOME/go/bin:$HOME/.local/bin:$PATH"
+EOF_GO_PATH
+  chmod 644 /etc/profile.d/go.sh
+}
+
+verify_tool_in_env() {
+  NAME="$1"
+  EXPECTED="/usr/local/bin/${NAME}"
+  ensure_system_env
+  RESOLVED="$(sh -lc "command -v ${NAME} 2>/dev/null" || true)"
+  if [ "$RESOLVED" = "$EXPECTED" ]; then
+    printf '[OK] Environment PATH check: %s resolved at %s\n' "$NAME" "$RESOLVED"
+  elif [ -n "$RESOLVED" ]; then
+    printf '[WARN] Environment PATH check: %s resolves to %s instead of %s (check PATH order)\n' "$NAME" "$RESOLVED" "$EXPECTED"
+  else
+    printf '[WARN] Environment PATH check: %s not found in default login PATH (installed at %s; ensure /usr/local/bin is in PATH)\n' "$NAME" "$EXPECTED"
+  fi
+}
+
 ensure_go() {
+  ensure_system_env
   if [ -x /usr/local/go/bin/go ]; then
     return 0
   fi
@@ -279,15 +303,14 @@ ensure_go() {
   rm -rf /usr/local/go
   tar -C /usr/local -xzf "${T}/${TARBALL}"
   ln -sf /usr/local/go/bin/go /usr/local/bin/go
-  printf '# Added by ReconFlow (standard Go location)\nexport PATH="/usr/local/go/bin:$PATH"\n' > /etc/profile.d/go.sh
-  chmod 644 /etc/profile.d/go.sh
+  ensure_system_env
 }
 
 ensure_uv() {
   if [ -x /usr/local/bin/uv ]; then
     return 0
   fi
-  curl -fsSL https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh
+  curl -fsSL https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin UV_NO_MODIFY_PATH=1 sh
   chmod 755 /usr/local/bin/uv
 }
 
@@ -304,7 +327,13 @@ install_go_tool() {
     GOCACHE="${BUILD_DIR}/gocache" \
     CGO_ENABLED="$CGO_VAL" \
     /usr/local/go/bin/go install -v "$PKG"
-  install -m 0755 "${BUILD_DIR}/${NAME}" "/usr/local/bin/${NAME}"
+  TARGET="/usr/local/bin/${NAME}"
+  if [ -d "$TARGET" ] && [ ! -L "$TARGET" ]; then
+    rm -rf "$TARGET"
+  fi
+  install -m 0755 "${BUILD_DIR}/${NAME}" "${TARGET}.tmp.$$"
+  mv -f "${TARGET}.tmp.$$" "$TARGET"
+  verify_tool_in_env "$NAME"
 }
 
 install_uv_repo_tool() {
@@ -319,12 +348,20 @@ install_uv_repo_tool() {
     rm -rf "$DEST"
     git clone --depth 1 "$REPO" "$DEST"
   fi
-  (cd "$DEST" && /usr/local/bin/uv sync)
-  cat > "/usr/local/bin/${NAME}" <<EOF_LAUNCH
+  mkdir -p /opt/uv-python /tmp/reconflow-uv-cache
+  (cd "$DEST" && env UV_CACHE_DIR="/tmp/reconflow-uv-cache" UV_PYTHON_INSTALL_DIR="/opt/uv-python" /usr/local/bin/uv sync)
+  chmod -R a+rX /opt/uv-python "$DEST" 2>/dev/null || true
+  TARGET="/usr/local/bin/${NAME}"
+  if [ -d "$TARGET" ] && [ ! -L "$TARGET" ]; then
+    rm -rf "$TARGET"
+  fi
+  cat > "${TARGET}.tmp.$$" <<EOF_LAUNCH
 #!/bin/sh
-exec /usr/local/bin/uv run --project /opt/${NAME} ${ENTRY} "\$@"
+exec env UV_PYTHON_INSTALL_DIR="/opt/uv-python" /usr/local/bin/uv run --project /opt/${NAME} ${ENTRY} "\$@"
 EOF_LAUNCH
-  chmod 0755 "/usr/local/bin/${NAME}"
+  chmod 0755 "${TARGET}.tmp.$$"
+  mv -f "${TARGET}.tmp.$$" "$TARGET"
+  verify_tool_in_env "$NAME"
 }
 
 case "$ACTION" in
@@ -412,7 +449,10 @@ fi
 if [ "$USER_ONLY" != "true" ] && [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
   if [ "$MODE" = "allow-installs" ]; then
     NO_NEW_PRIVS="no"
-    PROTECT_SYS="full"
+    # allow-installs invokes root-owned install-helper to write /usr/local/bin, /usr/local/go,
+    # /opt, /etc/profile.d, and system packages (apt/dnf); ProtectSystem=full/strict would
+    # mount /usr and /etc read-only even for sudo/root. The agent user itself remains unprivileged.
+    PROTECT_SYS="no"
     RESTRICT_SUID="no"
   else
     NO_NEW_PRIVS="yes"

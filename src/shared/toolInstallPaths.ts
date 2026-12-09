@@ -111,10 +111,11 @@ export const USER_STANDARD_PATH_EXPORT =
   'export PATH="$HOME/.local/go/bin:$HOME/go/bin:$HOME/.local/bin:$PATH"';
 
 export const SYSTEM_GO_PROFILE_PATH = '/etc/profile.d/go.sh';
-export const SYSTEM_GO_PROFILE_CONTENT = 'export PATH="/usr/local/go/bin:$PATH"\n';
+export const SYSTEM_GO_PROFILE_CONTENT =
+  'export PATH="/usr/local/go/bin:/usr/local/bin:$HOME/go/bin:$HOME/.local/bin:$PATH"\n';
 
 /**
- * Pure idempotent updater for `~/.profile` or `~/.bashrc` in user-only mode.
+ * Pure idempotent updater for `~/.profile`, `~/.bashrc`, or `~/.zshrc` in user-only mode.
  * Adds `~/.local/go/bin`, `~/go/bin`, and `~/.local/bin` once with zero duplicates on repeated runs.
  */
 export function upsertUserStandardPathBlock(existingContent: string): {
@@ -147,8 +148,8 @@ export function upsertUserStandardPathBlock(existingContent: string): {
 }
 
 /**
- * Generates the POSIX shell snippet that idempotently updates `~/.profile` and `~/.bashrc`
- * with the standard user directories (`~/.local/go/bin`, `~/go/bin`, `~/.local/bin`) — never ReconFlow dirs.
+ * Generates the POSIX shell snippet that idempotently updates `~/.profile`, `~/.bashrc`,
+ * and `~/.zshrc` (when present) with the standard user directories (`~/.local/go/bin`, `~/go/bin`, `~/.local/bin`) — never ReconFlow dirs.
  */
 export function buildUserProfilePathUpdateSnippet(): string {
   return [
@@ -158,17 +159,64 @@ export function buildUserProfilePathUpdateSnippet(): string {
     `    printf '\\n${USER_PATH_MARKER_START}\\n${USER_STANDARD_PATH_EXPORT}\\n${USER_PATH_MARKER_END}\\n' >> "$rc"`,
     '  fi',
     'done',
+    'if [ -f "$HOME/.zshrc" ] || command -v zsh >/dev/null 2>&1; then',
+    '  touch "$HOME/.zshrc"',
+    `  if ! grep -Fq '${USER_STANDARD_PATH_EXPORT}' "$HOME/.zshrc"; then`,
+    `    printf '\\n${USER_PATH_MARKER_START}\\n${USER_STANDARD_PATH_EXPORT}\\n${USER_PATH_MARKER_END}\\n' >> "$HOME/.zshrc"`,
+    '  fi',
+    'fi',
+    USER_STANDARD_PATH_EXPORT,
   ].join('\n');
 }
 
 /**
- * Generates the POSIX shell snippet that writes `/etc/profile.d/go.sh` for system-wide Go PATH.
+ * Generates the POSIX shell snippet that writes `/etc/profile.d/go.sh` for system-wide Go & tool PATH.
  */
 export function buildSystemGoProfileSnippet(useSudo: boolean): string {
   const sudo = useSudo ? "sudo -S -p '' " : '';
   return [
-    `printf '%s\\n' 'export PATH="/usr/local/go/bin:$PATH"' | ${sudo}tee /etc/profile.d/go.sh >/dev/null`,
+    `printf '%s\\n' '${SYSTEM_GO_PROFILE_CONTENT.trim()}' | ${sudo}tee /etc/profile.d/go.sh >/dev/null`,
     `${sudo}chmod 644 /etc/profile.d/go.sh`,
+  ].join('\n');
+}
+
+/**
+ * Generates a post-install environment check snippet that verifies `<tool>` is reachable
+ * on a fresh shell PATH (sourcing ~/.profile & ~/.bashrc in user mode, /etc/profile in system mode).
+ * If missing, it ensures the standard PATH block is written and re-checks.
+ */
+export function buildPostInstallEnvCheckSnippet(
+  tool: string,
+  expectedPath: string,
+  scope: InstallTargetScope,
+  useSudo = false,
+): string {
+  const safeTool = tool.replace(/[^a-zA-Z0-9_-]/g, '');
+  const ensureSnippet =
+    scope === 'system'
+      ? buildSystemGoProfileSnippet(useSudo)
+      : buildUserProfilePathUpdateSnippet();
+  const shellProbe =
+    scope === 'system'
+      ? `sh -lc 'command -v ${safeTool} 2>/dev/null || true'`
+      : `sh -lc '[ -f "$HOME/.profile" ] && . "$HOME/.profile" >/dev/null 2>&1 || true; [ -f "$HOME/.bashrc" ] && . "$HOME/.bashrc" >/dev/null 2>&1 || true; command -v ${safeTool} 2>/dev/null || true'`;
+
+  return [
+    `echo "[phase:verifying] Checking environment PATH for ${safeTool}..."`,
+    `ENV_RESOLVED=$(${shellProbe})`,
+    'if [ -z "$ENV_RESOLVED" ]; then',
+    `  echo "[phase:verifying] ${safeTool} not yet in login PATH — updating standard shell PATH profile..."`,
+    ensureSnippet
+      .split('\n')
+      .map((l) => `  ${l}`)
+      .join('\n'),
+    `  ENV_RESOLVED=$(${shellProbe})`,
+    'fi',
+    'if [ -n "$ENV_RESOLVED" ]; then',
+    `  echo "[phase:verifying] Environment PATH check OK: ${safeTool} -> $ENV_RESOLVED"`,
+    'else',
+    `  echo "[phase:verifying] WARN: ${safeTool} installed at ${expectedPath} but not in default login PATH; run: export PATH=\\"$PATH:$HOME/go/bin:/usr/local/bin\\" && source ~/.bashrc"`,
+    'fi',
   ].join('\n');
 }
 

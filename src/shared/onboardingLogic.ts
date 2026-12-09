@@ -1,5 +1,6 @@
 import { redactSecrets } from './safeCommand';
 import {
+  buildPostInstallEnvCheckSnippet,
   buildSystemGoProfileSnippet,
   buildUserProfilePathUpdateSnippet,
   getStandardToolPaths,
@@ -802,10 +803,23 @@ export function buildToolInstallScript(
       : 'mkdir -p "$HOME/go/bin" "$HOME/.local/bin" "$HOME/.local/share"',
   ].join('\n');
 
-  const finalizeGoBinary = (bin: string): string =>
-    mode === 'full'
-      ? `echo "[phase:installing] Installing ${bin} to /usr/local/bin/${bin}..."\n${sudo}install -m 0755 "$HOME/go/bin/${bin}" "/usr/local/bin/${bin}"`
-      : buildUserProfilePathUpdateSnippet();
+  const finalizeGoBinary = (bin: string): string => {
+    const target = std.toolBinaryPath(bin);
+    if (mode === 'full') {
+      return [
+        `echo "[phase:installing] Installing ${bin} to /usr/local/bin/${bin}..."`,
+        `if [ -d "/usr/local/bin/${bin}" ] && [ ! -L "/usr/local/bin/${bin}" ]; then ${sudo}rm -rf "/usr/local/bin/${bin}"; fi`,
+        `${sudo}install -m 0755 "$HOME/go/bin/${bin}" "/usr/local/bin/${bin}.tmp.$$"`,
+        `${sudo}mv -f "/usr/local/bin/${bin}.tmp.$$" "/usr/local/bin/${bin}"`,
+        buildSystemGoProfileSnippet(useSudo),
+        buildPostInstallEnvCheckSnippet(bin, target, scope, useSudo),
+      ].join('\n');
+    }
+    return [
+      buildUserProfilePathUpdateSnippet(),
+      buildPostInstallEnvCheckSnippet(bin, target, scope, false),
+    ].join('\n');
+  };
 
   const ensureUvSnippet = (): string[] => {
     if (mode === 'full') {
@@ -866,6 +880,7 @@ export function buildToolInstallScript(
       lines.push(`chmod 755 "${launcherPath}"`);
       lines.push(buildUserProfilePathUpdateSnippet());
     }
+    lines.push(buildPostInstallEnvCheckSnippet(tool, launcherPath, scope, useSudo));
     return lines.join('\n');
   };
 
