@@ -255,8 +255,78 @@ if [ "$USER_ONLY" != "true" ] && [ "$MODE" = "allow-installs" ]; then
   mkdir -p /usr/local/lib/reconflow
   cat > /usr/local/lib/reconflow/install-helper <<'EOF_HELPER'
 #!/bin/sh
+# ReconFlow fixed-recipe root helper (strict allowlist — never accepts arbitrary commands)
 set -eu
 ACTION="${1:-}"
+TOOL="${2:-}"
+
+ensure_go() {
+  if [ -x /usr/local/go/bin/go ]; then
+    return 0
+  fi
+  ARCH="$(uname -m)"
+  case "$ARCH" in
+    x86_64|amd64) GOARCH="amd64" ;;
+    aarch64|arm64) GOARCH="arm64" ;;
+    *) printf 'Unsupported architecture: %s\n' "$ARCH" >&2; exit 1 ;;
+  esac
+  GO_JSON="$(curl -fsSL 'https://go.dev/dl/?mode=json')"
+  GO_VER="$(printf '%s' "$GO_JSON" | grep -oE '"version":[[:space:]]*"go[0-9]+\.[0-9]+(\.[0-9]+)?"' | head -n1 | cut -d'"' -f4)"
+  TARBALL="${GO_VER}.linux-${GOARCH}.tar.gz"
+  T="$(mktemp -d)"
+  trap 'rm -rf "$T"' EXIT
+  curl -fsSL "https://go.dev/dl/${TARBALL}" -o "${T}/${TARBALL}"
+  rm -rf /usr/local/go
+  tar -C /usr/local -xzf "${T}/${TARBALL}"
+  ln -sf /usr/local/go/bin/go /usr/local/bin/go
+  printf '# Added by ReconFlow (standard Go location)\nexport PATH="/usr/local/go/bin:$PATH"\n' > /etc/profile.d/go.sh
+  chmod 644 /etc/profile.d/go.sh
+}
+
+ensure_uv() {
+  if [ -x /usr/local/bin/uv ]; then
+    return 0
+  fi
+  curl -fsSL https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh
+  chmod 755 /usr/local/bin/uv
+}
+
+install_go_tool() {
+  NAME="$1"
+  PKG="$2"
+  CGO_VAL="$3"
+  ensure_go
+  BUILD_DIR="$(mktemp -d)"
+  trap 'rm -rf "$BUILD_DIR"' EXIT
+  env PATH="/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin" \
+    GOBIN="$BUILD_DIR" \
+    GOPATH="${BUILD_DIR}/gopath" \
+    GOCACHE="${BUILD_DIR}/gocache" \
+    CGO_ENABLED="$CGO_VAL" \
+    /usr/local/go/bin/go install -v "$PKG"
+  install -m 0755 "${BUILD_DIR}/${NAME}" "/usr/local/bin/${NAME}"
+}
+
+install_uv_repo_tool() {
+  NAME="$1"
+  REPO="$2"
+  ENTRY="$3"
+  ensure_uv
+  DEST="/opt/${NAME}"
+  if [ -d "${DEST}/.git" ]; then
+    git -C "$DEST" pull --ff-only
+  else
+    rm -rf "$DEST"
+    git clone --depth 1 "$REPO" "$DEST"
+  fi
+  (cd "$DEST" && /usr/local/bin/uv sync)
+  cat > "/usr/local/bin/${NAME}" <<EOF_LAUNCH
+#!/bin/sh
+exec /usr/local/bin/uv run --project /opt/${NAME} ${ENTRY} "\$@"
+EOF_LAUNCH
+  chmod 0755 "/usr/local/bin/${NAME}"
+}
+
 case "$ACTION" in
   install-base)
     if command -v apt-get >/dev/null 2>&1; then
@@ -271,24 +341,43 @@ case "$ACTION" in
     fi
     ;;
   install-go)
-    ARCH="$(uname -m)"
-    case "$ARCH" in
-      x86_64|amd64) GOARCH="amd64" ;;
-      aarch64|arm64) GOARCH="arm64" ;;
-      *) exit 1 ;;
-    esac
-    GO_JSON="$(curl -fsSL 'https://go.dev/dl/?mode=json')"
-    GO_VER="$(printf '%s' "$GO_JSON" | grep -oE '"version":[[:space:]]*"go[0-9]+\.[0-9]+(\.[0-9]+)?"' | head -n1 | cut -d'"' -f4)"
-    TARBALL="${GO_VER}.linux-${GOARCH}.tar.gz"
-    T="$(mktemp -d)"
-    trap 'rm -rf "$T"' EXIT
-    curl -fsSL "https://go.dev/dl/${TARBALL}" -o "${T}/${TARBALL}"
-    rm -rf /usr/local/go
-    tar -C /usr/local -xzf "${T}/${TARBALL}"
-    ln -sf /usr/local/go/bin/go /usr/local/bin/go
+    ensure_go
     ;;
   install-uv)
-    curl -fsSL https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh
+    ensure_uv
+    ;;
+  install-tool)
+    case "$TOOL" in
+      subfinder) install_go_tool subfinder "github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest" "1" ;;
+      nuclei)    install_go_tool nuclei    "github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest"       "1" ;;
+      httpx)     install_go_tool httpx     "github.com/projectdiscovery/httpx/cmd/httpx@latest"            "1" ;;
+      gau)       install_go_tool gau       "github.com/lc/gau/v2/cmd/gau@latest"                           "1" ;;
+      amass)     install_go_tool amass     "github.com/owasp-amass/amass/v5/cmd/amass@main"                "0" ;;
+      dnsrecon)     install_uv_repo_tool dnsrecon     "https://github.com/darkoperator/dnsrecon.git"   "dnsrecon" ;;
+      theHarvester) install_uv_repo_tool theHarvester "https://github.com/laramies/theHarvester.git"   "theHarvester" ;;
+      *) printf 'Tool %s is not allowlisted\n' "$TOOL" >&2; exit 2 ;;
+    esac
+    ;;
+  uninstall-tool)
+    case "$TOOL" in
+      subfinder|nuclei|httpx|gau|amass)
+        rm -f "/usr/local/bin/${TOOL}"
+        ;;
+      dnsrecon|theHarvester)
+        rm -f "/usr/local/bin/${TOOL}"
+        rm -rf "/opt/${TOOL}"
+        ;;
+      *) printf 'Tool %s is not allowlisted\n' "$TOOL" >&2; exit 2 ;;
+    esac
+    ;;
+  cleanup-legacy)
+    case "$TOOL" in
+      subfinder|nuclei|httpx|gau|amass|dnsrecon|theHarvester)
+        rm -f "/var/lib/reconflow-agent/bin/${TOOL}"
+        rm -rf "/var/lib/reconflow-agent/uv-tools/${TOOL}"
+        ;;
+      *) printf 'Tool %s is not allowlisted\n' "$TOOL" >&2; exit 2 ;;
+    esac
     ;;
   *)
     printf 'Unknown install-helper action: %s\n' "$ACTION" >&2
@@ -299,19 +388,37 @@ EOF_HELPER
   chmod 755 /usr/local/lib/reconflow/install-helper
   chown root:root /usr/local/lib/reconflow/install-helper
   if [ -d /etc/sudoers.d ]; then
-    printf '# ReconFlow fixed-recipe installer (no arbitrary commands)\n%s ALL=(root) NOPASSWD: /usr/local/lib/reconflow/install-helper install-base, /usr/local/lib/reconflow/install-helper install-go, /usr/local/lib/reconflow/install-helper install-uv\n' "$RUN_USER" > /etc/sudoers.d/reconflow-agent
+    H="/usr/local/lib/reconflow/install-helper"
+    cat > /etc/sudoers.d/reconflow-agent <<EOF_SUDO
+# ReconFlow fixed-recipe installer (no arbitrary commands, no wildcards)
+${RUN_USER} ALL=(root) NOPASSWD: ${H} install-base, ${H} install-go, ${H} install-uv, \\
+  ${H} install-tool subfinder, ${H} install-tool nuclei, ${H} install-tool httpx, ${H} install-tool gau, ${H} install-tool amass, ${H} install-tool dnsrecon, ${H} install-tool theHarvester, \\
+  ${H} uninstall-tool subfinder, ${H} uninstall-tool nuclei, ${H} uninstall-tool httpx, ${H} uninstall-tool gau, ${H} uninstall-tool amass, ${H} uninstall-tool dnsrecon, ${H} uninstall-tool theHarvester, \\
+  ${H} cleanup-legacy subfinder, ${H} cleanup-legacy nuclei, ${H} cleanup-legacy httpx, ${H} cleanup-legacy gau, ${H} cleanup-legacy amass, ${H} cleanup-legacy dnsrecon, ${H} cleanup-legacy theHarvester
+EOF_SUDO
     chmod 440 /etc/sudoers.d/reconflow-agent
   fi
-  if ! command -v uv >/dev/null 2>&1 && [ ! -x "${STATE_DIR}/bin/uv" ] && [ ! -x /usr/local/bin/uv ]; then
+  if ! command -v uv >/dev/null 2>&1 && [ ! -x /usr/local/bin/uv ]; then
     printf 'Pre-installing uv (Python tool runtime) into /usr/local/bin...\n'
     if ! /usr/local/lib/reconflow/install-helper install-uv >/dev/null 2>&1; then
-      printf 'Note: uv pre-install skipped; agent will auto-download uv into %s/bin/uv when needed.\n' "$STATE_DIR"
+      printf 'Note: uv pre-install skipped; agent will invoke install-helper install-uv when needed.\n'
     fi
   fi
 fi
 
 # Start hardened systemd service when available
+# recon-only keeps NoNewPrivileges=yes + ProtectSystem=strict;
+# allow-installs permits sudo to ONLY the fixed-recipe root-owned install-helper.
 if [ "$USER_ONLY" != "true" ] && [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+  if [ "$MODE" = "allow-installs" ]; then
+    NO_NEW_PRIVS="no"
+    PROTECT_SYS="full"
+    RESTRICT_SUID="no"
+  else
+    NO_NEW_PRIVS="yes"
+    PROTECT_SYS="strict"
+    RESTRICT_SUID="yes"
+  fi
   cat > /etc/systemd/system/reconflow-agent.service <<EOF_UNIT
 [Unit]
 Description=ReconFlow Outbound Recon Agent
@@ -325,14 +432,14 @@ Group=${RUN_USER}
 ExecStart=${BIN_DIR}/reconflow-agent run --config ${CFG_DIR}/config.json
 Restart=always
 RestartSec=5
-NoNewPrivileges=yes
-ProtectSystem=strict
-ProtectHome=yes
+NoNewPrivileges=${NO_NEW_PRIVS}
+ProtectSystem=${PROTECT_SYS}
+ProtectHome=read-only
 PrivateTmp=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
-RestrictSUIDSGID=yes
+RestrictSUIDSGID=${RESTRICT_SUID}
 ReadWritePaths=${STATE_DIR}
 MemoryMax=2G
 CPUQuota=150%
@@ -349,3 +456,4 @@ else
   printf 'Start it in the foreground (or with your init manager):\n'
   printf '  %s/reconflow-agent run --config %s/config.json\n' "$BIN_DIR" "$CFG_DIR"
 fi
+

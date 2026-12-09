@@ -1,4 +1,10 @@
 import { redactSecrets } from './safeCommand';
+import {
+  buildSystemGoProfileSnippet,
+  buildUserProfilePathUpdateSnippet,
+  getStandardToolPaths,
+  type InstallTargetScope,
+} from './toolInstallPaths';
 import type {
   LatencyRating,
   OnboardingMode,
@@ -142,19 +148,24 @@ export const REQUIRED_BASE_PACKAGES = [
 export const MIN_DISK_FREE_MB = 3072; // 3 GB
 
 /**
- * Builds the explicit PATH and GOBIN prefix prepended to EVERY non-interactive SSH command.
- * Non-interactive SSH shells do not source ~/.profile or ~/.bashrc, so ReconFlow never
- * relies on shell rc files to locate Go, uv, or installed recon tools.
+ * Builds the explicit PATH prefix prepended to non-interactive SSH commands.
+ * Standard system & user directories take precedence so newly installed normal-location tools
+ * always win; legacy ~/reconflow/bin stays last ONLY as a backwards-compatible fallback until repaired.
  */
-export function buildPathPrefix(options?: { includeGobin?: boolean; extraEntries?: string[] }): string {
+export function buildPathPrefix(options?: {
+  includeGobin?: boolean;
+  extraEntries?: string[];
+  mode?: OnboardingMode;
+}): string {
   const entries = [
-    '$HOME/reconflow/bin',
+    '/usr/local/bin',
+    '/usr/local/go/bin',
     '$HOME/go/bin',
     '$HOME/.local/bin',
     '$HOME/.local/go/bin',
-    '/usr/local/go/bin',
     ...(options?.extraEntries ?? []),
     '$PATH',
+    '$HOME/reconflow/bin',
   ];
   const deduped = Array.from(new Set(entries));
   const pathExport = `export PATH="${deduped.join(':')}"`;
@@ -685,19 +696,14 @@ export function buildGoInstallScript(params: {
   if (mode === 'full') {
     lines.push(`${sudo}rm -rf /usr/local/go`);
     lines.push(`${sudo}tar -C /usr/local -xzf "$TMPDIR/$GO_FILE"`);
-    lines.push(
-      `printf '%s\\n' 'export PATH="$PATH:/usr/local/go/bin:$HOME/go/bin:$HOME/.local/bin:$HOME/reconflow/bin"' | ${sudo}tee /etc/profile.d/reconflow.sh >/dev/null`,
-    );
-    lines.push(`${sudo}chmod 644 /etc/profile.d/reconflow.sh`);
+    lines.push(`${sudo}ln -sf /usr/local/go/bin/go /usr/local/bin/go`);
+    lines.push(`${sudo}ln -sf /usr/local/go/bin/gofmt /usr/local/bin/gofmt`);
+    lines.push(buildSystemGoProfileSnippet(useSudo));
   } else {
-    lines.push('mkdir -p "$HOME/.local"');
+    lines.push('mkdir -p "$HOME/.local" "$HOME/go/bin" "$HOME/.local/bin"');
     lines.push('rm -rf "$HOME/.local/go"');
     lines.push('tar -C "$HOME/.local" -xzf "$TMPDIR/$GO_FILE"');
-    lines.push('LINE=\'export PATH="$HOME/reconflow/bin:$HOME/go/bin:$HOME/.local/bin:$HOME/.local/go/bin:/usr/local/go/bin:$PATH"\'');
-    lines.push('for rc in "$HOME/.profile" "$HOME/.bashrc"; do');
-    lines.push('  touch "$rc"');
-    lines.push('  grep -Fq "reconflow/bin" "$rc" || printf "\\n# ReconFlow PATH\\n%s\\n" "$LINE" >> "$rc"');
-    lines.push('done');
+    lines.push(buildUserProfilePathUpdateSnippet());
   }
 
   lines.push('echo "[phase:verifying] Checking Go binary..."');
@@ -707,14 +713,26 @@ export function buildGoInstallScript(params: {
 
 /**
  * Self-contained POSIX shell fallback script that downloads a matching GitHub Release archive
- * directly via curl + uname -m + jq/grep + tar/unzip into ~/go/bin.
- * Never depends on any pre-installed `reconflow-fetch-release` helper binary.
+ * directly via curl + uname -m + jq + tar/unzip and installs it into the standard target location
+ * (`/usr/local/bin/<tool>` in full/system mode, `~/go/bin/<tool>` in user-only mode).
  */
-export function buildGithubReleaseFallbackScript(repo: string, binaryName: string): string {
+export function buildGithubReleaseFallbackScript(
+  repo: string,
+  binaryName: string,
+  options?: { mode?: OnboardingMode; useSudo?: boolean },
+): string {
+  const mode = options?.mode ?? 'user_only';
+  const useSudo = Boolean(options?.useSudo && mode === 'full');
+  const sudo = useSudo ? "sudo -S -p '' " : '';
+  const targetDir = mode === 'full' ? '/usr/local/bin' : '$HOME/go/bin';
+  const installLine =
+    mode === 'full'
+      ? `${sudo}install -m 0755 "$FOUND_BIN" "/usr/local/bin/${binaryName}"`
+      : `mkdir -p "$HOME/go/bin" && install -m 0755 "$FOUND_BIN" "$HOME/go/bin/${binaryName}"`;
+
   return [
     'set -eu',
     buildPathPrefix({ includeGobin: true }),
-    'mkdir -p "$HOME/go/bin" "$HOME/reconflow/bin"',
     'TMPDIR=$(mktemp -d "${TMPDIR:-/tmp}/rf-rel-XXXXXX")',
     'trap \'rm -rf "$TMPDIR"\' EXIT',
     'UNAME_M=$(uname -m)',
@@ -738,178 +756,284 @@ export function buildGithubReleaseFallbackScript(repo: string, binaryName: strin
     'esac',
     `FOUND_BIN=$(find "$TMPDIR/out" -type f -name "${binaryName}" | head -n 1)`,
     `[ -n "$FOUND_BIN" ] || { echo "Binary ${binaryName} not found inside release archive" >&2; exit 1; }`,
-    'echo "[phase:installing] Installing ' + binaryName + ' into $HOME/go/bin..."',
-    'chmod 755 "$FOUND_BIN"',
-    `mv -f "$FOUND_BIN" "$HOME/go/bin/${binaryName}"`,
+    `echo "[phase:installing] Installing ${binaryName} into ${targetDir}..."`,
+    installLine,
   ].join('\n');
 }
 
 /**
- * Generates the official Nov 2026 install & verification script for each recon tool (Stage G).
- * Always runs as the normal user (never through sudo).
+ * Generates the official manual-equivalent install & verification script for each recon tool (Stage G).
+ *
+ * Standard locations (A1/A2):
+ * - Full / root / sudo (`mode === 'full'`):
+ *     - Go tools -> built with `go install`, installed into `/usr/local/bin/<tool>` (`install -m 0755`)
+ *     - uv -> `/usr/local/bin/uv`
+ *     - dnsrecon / theHarvester -> cloned to `/opt/<tool>`, synced with `uv sync`, launcher in `/usr/local/bin/<tool>`
+ *     - nuclei templates -> `~/nuclei-templates`
+ * - User-only (`mode === 'user_only'`):
+ *     - Go tools -> `~/go/bin/<tool>`
+ *     - uv -> `~/.local/bin/uv`
+ *     - dnsrecon / theHarvester -> cloned to `~/.local/share/<tool>`, launcher in `~/.local/bin/<tool>`
+ *     - Idempotent PATH lines written once to `~/.profile` and `~/.bashrc`
+ *
+ * ZERO tool binaries, Go toolchains, virtualenvs, or repos are ever placed under ~/reconflow.
  */
-export function buildToolInstallScript(toolId: SelectableToolInfo['id']): {
+export function buildToolInstallScript(
+  toolId: SelectableToolInfo['id'],
+  options?: { mode?: OnboardingMode; useSudo?: boolean },
+): {
   primaryScript: string;
   fallbackScript?: string;
   verifyScript: string;
   expectedBinaryPath: string;
+  scope: InstallTargetScope;
 } {
-  const pathSetup = [
+  const mode: OnboardingMode = options?.mode ?? 'user_only';
+  const scope: InstallTargetScope = mode === 'full' ? 'system' : 'user';
+  const useSudo = Boolean(options?.useSudo && mode === 'full');
+  const sudo = useSudo ? "sudo -S -p '' " : '';
+  const std = getStandardToolPaths(scope);
+
+  const baseSetup = [
     'set -eu',
-    buildPathPrefix({ includeGobin: true }),
-    'mkdir -p "$HOME/go/bin" "$HOME/reconflow/bin" "$HOME/reconflow/tools" "$HOME/reconflow/runs" "$HOME/reconflow/configs"',
+    buildPathPrefix({ includeGobin: true, mode }),
+    mode === 'full'
+      ? 'mkdir -p "$HOME/go/bin"'
+      : 'mkdir -p "$HOME/go/bin" "$HOME/.local/bin" "$HOME/.local/share"',
   ].join('\n');
 
+  const finalizeGoBinary = (bin: string): string =>
+    mode === 'full'
+      ? `echo "[phase:installing] Installing ${bin} to /usr/local/bin/${bin}..."\n${sudo}install -m 0755 "$HOME/go/bin/${bin}" "/usr/local/bin/${bin}"`
+      : buildUserProfilePathUpdateSnippet();
+
+  const ensureUvSnippet = (): string[] => {
+    if (mode === 'full') {
+      return [
+        'if ! command -v uv >/dev/null 2>&1 || [ ! -x /usr/local/bin/uv ]; then',
+        '  echo "[phase:downloading] Installing Astral uv system-wide into /usr/local/bin..."',
+        '  TMPUV=$(mktemp -d "${TMPDIR:-/tmp}/rf-uv-XXXXXX")',
+        '  curl -LsSf "https://astral.sh/uv/install.sh" -o "$TMPUV/uv-install.sh"',
+        `  ${sudo}env UV_INSTALL_DIR="/usr/local/bin" UV_NO_MODIFY_PATH=1 sh "$TMPUV/uv-install.sh"`,
+        '  rm -rf "$TMPUV"',
+        'fi',
+      ];
+    }
+    return [
+      'if ! command -v uv >/dev/null 2>&1; then',
+      '  echo "[phase:downloading] Installing Astral uv into ~/.local/bin..."',
+      '  TMPUV=$(mktemp -d "${TMPDIR:-/tmp}/rf-uv-XXXXXX")',
+      '  curl -LsSf "https://astral.sh/uv/install.sh" -o "$TMPUV/uv-install.sh"',
+      '  UV_INSTALL_DIR="$HOME/.local/bin" UV_NO_MODIFY_PATH=1 sh "$TMPUV/uv-install.sh"',
+      '  rm -rf "$TMPUV"',
+      'fi',
+    ];
+  };
+
+  const buildPythonUvToolScript = (tool: 'dnsrecon' | 'theHarvester', repoUrl: string): string => {
+    const repoDir = std.pythonRepoDir(tool);
+    const launcherPath = std.pythonLauncherPath(tool);
+    const lines: string[] = [baseSetup, ...ensureUvSnippet(), buildPathPrefix({ includeGobin: true, mode })];
+
+    if (mode === 'full') {
+      lines.push(`echo "[phase:downloading] Cloning/updating ${tool} in ${repoDir}..."`);
+      lines.push(`if [ -d "${repoDir}/.git" ]; then`);
+      lines.push(`  ${sudo}git -C "${repoDir}" pull --ff-only`);
+      lines.push('else');
+      lines.push(`  ${sudo}rm -rf "${repoDir}"`);
+      lines.push(`  ${sudo}git clone --depth 1 "${repoUrl}" "${repoDir}"`);
+      lines.push('fi');
+      lines.push(`echo "[phase:installing] Syncing ${tool} environment with uv in ${repoDir}..."`);
+      lines.push(`${sudo}env PATH="/usr/local/bin:$PATH" uv sync --project "${repoDir}"`);
+      lines.push(`${sudo}chmod -R a+rX "${repoDir}"`);
+      lines.push(`printf '%s\\n' '#!/usr/bin/env sh' 'export PATH="/usr/local/bin:$PATH"' 'exec /usr/local/bin/uv run --no-sync --project "${repoDir}" ${tool} "$@"' | ${sudo}tee "${launcherPath}" >/dev/null`);
+      lines.push(`${sudo}chmod 755 "${launcherPath}"`);
+    } else {
+      lines.push(`echo "[phase:downloading] Cloning/updating ${tool} in ${repoDir}..."`);
+      lines.push(`if [ -d "${repoDir}/.git" ]; then`);
+      lines.push(`  git -C "${repoDir}" pull --ff-only`);
+      lines.push('else');
+      lines.push(`  rm -rf "${repoDir}"`);
+      lines.push(`  git clone --depth 1 "${repoUrl}" "${repoDir}"`);
+      lines.push('fi');
+      lines.push(`echo "[phase:installing] Syncing ${tool} environment with uv in ${repoDir}..."`);
+      lines.push(`(cd "${repoDir}" && uv sync)`);
+      lines.push(`cat <<'EOF' > "${launcherPath}"`);
+      lines.push('#!/usr/bin/env sh');
+      lines.push('export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"');
+      lines.push(`exec uv run --no-sync --project "$HOME/.local/share/${tool}" ${tool} "$@"`);
+      lines.push('EOF');
+      lines.push(`chmod 755 "${launcherPath}"`);
+      lines.push(buildUserProfilePathUpdateSnippet());
+    }
+    return lines.join('\n');
+  };
+
   switch (toolId) {
-    case 'subfinder':
+    case 'subfinder': {
+      const target = std.toolBinaryPath('subfinder');
       return {
         primaryScript: [
-          pathSetup,
+          baseSetup,
           'echo "[phase:compiling] Compiling subfinder from source (Go modules may take 1–2 minutes)..."',
           'go install -v github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest',
+          finalizeGoBinary('subfinder'),
         ].join('\n'),
-        fallbackScript: buildGithubReleaseFallbackScript('projectdiscovery/subfinder', 'subfinder'),
-        verifyScript: `${buildPathPrefix()} echo "[phase:verifying] Checking subfinder -version..."; "$HOME/go/bin/subfinder" -version 2>&1 || subfinder -version 2>&1`,
-        expectedBinaryPath: '$HOME/go/bin/subfinder',
+        fallbackScript: buildGithubReleaseFallbackScript('projectdiscovery/subfinder', 'subfinder', { mode, useSudo }),
+        verifyScript: `${buildPathPrefix({ mode })} echo "[phase:verifying] Checking subfinder -version..."; subfinder -version 2>&1`,
+        expectedBinaryPath: target,
+        scope,
       };
+    }
 
-    case 'nuclei':
+    case 'nuclei': {
+      const target = std.toolBinaryPath('nuclei');
       return {
         primaryScript: [
-          pathSetup,
+          baseSetup,
           'echo "[phase:compiling] Compiling nuclei v3 from source (may take 2–4 minutes)..."',
           'go install -v github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest',
-          'echo "[phase:installing] Updating nuclei templates..."',
-          '"$HOME/go/bin/nuclei" -update-templates',
+          finalizeGoBinary('nuclei'),
+          'echo "[phase:installing] Updating nuclei templates in ~/nuclei-templates..."',
+          `"${target}" -update-templates`,
         ].join('\n'),
         fallbackScript: [
-          buildGithubReleaseFallbackScript('projectdiscovery/nuclei', 'nuclei'),
-          'echo "[phase:installing] Updating nuclei templates..."',
-          '"$HOME/go/bin/nuclei" -update-templates',
+          buildGithubReleaseFallbackScript('projectdiscovery/nuclei', 'nuclei', { mode, useSudo }),
+          'echo "[phase:installing] Updating nuclei templates in ~/nuclei-templates..."',
+          `"${target}" -update-templates`,
         ].join('\n'),
-        verifyScript: `${buildPathPrefix()} echo "[phase:verifying] Checking nuclei -version..."; "$HOME/go/bin/nuclei" -version 2>&1 || nuclei -version 2>&1`,
-        expectedBinaryPath: '$HOME/go/bin/nuclei',
+        verifyScript: `${buildPathPrefix({ mode })} echo "[phase:verifying] Checking nuclei -version..."; nuclei -version 2>&1`,
+        expectedBinaryPath: target,
+        scope,
       };
+    }
 
-    case 'httpx':
+    case 'httpx': {
+      const target = std.toolBinaryPath('httpx');
       return {
         primaryScript: [
-          pathSetup,
+          baseSetup,
           'echo "[phase:compiling] Compiling ProjectDiscovery httpx (may take 1–2 minutes)..."',
           'go install -v github.com/projectdiscovery/httpx/cmd/httpx@latest',
+          finalizeGoBinary('httpx'),
         ].join('\n'),
-        fallbackScript: buildGithubReleaseFallbackScript('projectdiscovery/httpx', 'httpx'),
+        fallbackScript: buildGithubReleaseFallbackScript('projectdiscovery/httpx', 'httpx', { mode, useSudo }),
         verifyScript: [
           'set -eu',
-          buildPathPrefix(),
-          'echo "[phase:verifying] Checking ~/go/bin/httpx -version (verifying ProjectDiscovery binary)..."',
-          'OUT=$("$HOME/go/bin/httpx" -version 2>&1)',
+          buildPathPrefix({ mode }),
+          `echo "[phase:verifying] Checking ${target} -version (verifying ProjectDiscovery binary)..."`,
+          `OUT=$("${target}" -version 2>&1 || httpx -version 2>&1)`,
           'echo "$OUT"',
-          'echo "$OUT" | grep -qi "projectdiscovery" || { echo "Binary at ~/go/bin/httpx is not ProjectDiscovery httpx (possible Python httpx conflict)" >&2; exit 1; }',
+          'echo "$OUT" | grep -qi "projectdiscovery" || { echo "Installed httpx binary is not ProjectDiscovery httpx (possible Python httpx conflict)" >&2; exit 1; }',
         ].join('\n'),
-        expectedBinaryPath: '$HOME/go/bin/httpx',
+        expectedBinaryPath: target,
+        scope,
       };
+    }
 
-    case 'gau':
+    case 'gau': {
+      const target = std.toolBinaryPath('gau');
       return {
         primaryScript: [
-          pathSetup,
+          baseSetup,
           'echo "[phase:compiling] Compiling gau v2..."',
           'go install github.com/lc/gau/v2/cmd/gau@latest',
+          finalizeGoBinary('gau'),
         ].join('\n'),
-        fallbackScript: buildGithubReleaseFallbackScript('lc/gau', 'gau'),
-        verifyScript: `${buildPathPrefix()} echo "[phase:verifying] Checking gau --version..."; "$HOME/go/bin/gau" --version 2>&1 || gau --version 2>&1`,
-        expectedBinaryPath: '$HOME/go/bin/gau',
+        fallbackScript: buildGithubReleaseFallbackScript('lc/gau', 'gau', { mode, useSudo }),
+        verifyScript: `${buildPathPrefix({ mode })} echo "[phase:verifying] Checking gau --version..."; gau --version 2>&1`,
+        expectedBinaryPath: target,
+        scope,
       };
+    }
 
-    case 'amass':
+    case 'amass': {
+      const target = std.toolBinaryPath('amass');
       return {
         primaryScript: [
-          pathSetup,
+          baseSetup,
           'echo "[phase:compiling] Compiling OWASP Amass v5 (CGO_ENABLED=0; compiling can take 2–5 minutes)..."',
           'CGO_ENABLED=0 go install -v github.com/owasp-amass/amass/v5/cmd/amass@main',
+          finalizeGoBinary('amass'),
         ].join('\n'),
-        fallbackScript: buildGithubReleaseFallbackScript('owasp-amass/amass', 'amass'),
-        verifyScript: `${buildPathPrefix()} echo "[phase:verifying] Checking amass -version..."; "$HOME/go/bin/amass" -version 2>&1 || amass -version 2>&1`,
-        expectedBinaryPath: '$HOME/go/bin/amass',
+        fallbackScript: buildGithubReleaseFallbackScript('owasp-amass/amass', 'amass', { mode, useSudo }),
+        verifyScript: `${buildPathPrefix({ mode })} echo "[phase:verifying] Checking amass -version..."; amass -version 2>&1`,
+        expectedBinaryPath: target,
+        scope,
       };
+    }
 
     case 'dnsrecon':
       return {
-        primaryScript: [
-          pathSetup,
-          'if ! command -v uv >/dev/null 2>&1; then',
-          '  echo "[phase:downloading] Installing Astral uv..."',
-          '  TMPUV=$(mktemp -d "${TMPDIR:-/tmp}/rf-uv-XXXXXX")',
-          '  curl -LsSf "https://astral.sh/uv/install.sh" -o "$TMPUV/uv-install.sh"',
-          '  sh "$TMPUV/uv-install.sh"',
-          '  rm -rf "$TMPUV"',
-          'fi',
-          buildPathPrefix({ includeGobin: true }),
-          'echo "[phase:downloading] Cloning/updating dnsrecon..."',
-          'if [ -d "$HOME/reconflow/tools/dnsrecon/.git" ]; then',
-          '  git -C "$HOME/reconflow/tools/dnsrecon" pull --ff-only',
-          'else',
-          '  rm -rf "$HOME/reconflow/tools/dnsrecon"',
-          '  git clone --depth 1 https://github.com/darkoperator/dnsrecon.git "$HOME/reconflow/tools/dnsrecon"',
-          'fi',
-          'echo "[phase:installing] Syncing dnsrecon Python environment with uv..."',
-          '(cd "$HOME/reconflow/tools/dnsrecon" && uv sync)',
-          'cat <<\'EOF\' > "$HOME/reconflow/bin/dnsrecon"',
-          '#!/usr/bin/env sh',
-          'export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"',
-          'exec uv run --project "$HOME/reconflow/tools/dnsrecon" dnsrecon "$@"',
-          'EOF',
-          'chmod 755 "$HOME/reconflow/bin/dnsrecon"',
-        ].join('\n'),
-        verifyScript: `${buildPathPrefix()} echo "[phase:verifying] Checking dnsrecon --version..."; "$HOME/reconflow/bin/dnsrecon" --version 2>&1`,
-        expectedBinaryPath: '$HOME/reconflow/bin/dnsrecon',
+        primaryScript: buildPythonUvToolScript('dnsrecon', 'https://github.com/darkoperator/dnsrecon.git'),
+        verifyScript: `${buildPathPrefix({ mode })} echo "[phase:verifying] Checking dnsrecon --version..."; dnsrecon --version 2>&1`,
+        expectedBinaryPath: std.pythonLauncherPath('dnsrecon'),
+        scope,
       };
 
     case 'theHarvester':
       return {
-        primaryScript: [
-          pathSetup,
-          'if ! command -v uv >/dev/null 2>&1; then',
-          '  echo "[phase:downloading] Installing Astral uv..."',
-          '  TMPUV=$(mktemp -d "${TMPDIR:-/tmp}/rf-uv-XXXXXX")',
-          '  curl -LsSf "https://astral.sh/uv/install.sh" -o "$TMPUV/uv-install.sh"',
-          '  sh "$TMPUV/uv-install.sh"',
-          '  rm -rf "$TMPUV"',
-          'fi',
-          buildPathPrefix({ includeGobin: true }),
-          'echo "[phase:downloading] Cloning/updating theHarvester..."',
-          'if [ -d "$HOME/reconflow/tools/theHarvester/.git" ]; then',
-          '  git -C "$HOME/reconflow/tools/theHarvester" pull --ff-only',
-          'else',
-          '  rm -rf "$HOME/reconflow/tools/theHarvester"',
-          '  git clone --depth 1 https://github.com/laramies/theHarvester.git "$HOME/reconflow/tools/theHarvester"',
-          'fi',
-          'echo "[phase:installing] Syncing theHarvester Python 3.14 environment with uv..."',
-          '(cd "$HOME/reconflow/tools/theHarvester" && uv sync)',
-          'cat <<\'EOF\' > "$HOME/reconflow/bin/theHarvester"',
-          '#!/usr/bin/env sh',
-          'export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"',
-          'exec uv run --project "$HOME/reconflow/tools/theHarvester" theHarvester "$@"',
-          'EOF',
-          'chmod 755 "$HOME/reconflow/bin/theHarvester"',
-        ].join('\n'),
-        verifyScript: `${buildPathPrefix()} echo "[phase:verifying] Checking theHarvester -h..."; "$HOME/reconflow/bin/theHarvester" -h 2>&1 | head -n 15`,
-        expectedBinaryPath: '$HOME/reconflow/bin/theHarvester',
+        primaryScript: buildPythonUvToolScript('theHarvester', 'https://github.com/laramies/theHarvester.git'),
+        verifyScript: `${buildPathPrefix({ mode })} echo "[phase:verifying] Checking theHarvester -h..."; theHarvester -h 2>&1 | head -n 15`,
+        expectedBinaryPath: std.pythonLauncherPath('theHarvester'),
+        scope,
       };
 
     case 'go':
     default:
       return {
-        primaryScript: buildGoInstallScript({ mode: 'user_only', useSudo: false }),
-        verifyScript: `${buildPathPrefix()} go version`,
-        expectedBinaryPath: '$HOME/.local/go/bin/go',
+        primaryScript: buildGoInstallScript({ mode, useSudo }),
+        verifyScript: `${buildPathPrefix({ mode })} go version`,
+        expectedBinaryPath: `${std.goBinDir}/go`,
+        scope,
       };
   }
 }
 
 /**
+ * Generates a safe fixed-recipe uninstall script that removes ONLY the specified allowlisted tool
+ * from its standard or legacy install location.
+ */
+export function buildToolUninstallScript(params: {
+  toolId: Exclude<SelectableToolInfo['id'], 'go'>;
+  installedPath?: string | null;
+  useSudo?: boolean;
+}): string {
+  const { toolId, installedPath, useSudo = false } = params;
+  const sudo = useSudo ? "sudo -S -p '' " : '';
+  const lines = ['set -eu'];
+
+  const isSystem = installedPath?.startsWith('/usr/local/') || installedPath?.startsWith('/opt/');
+  const rmPrefix = isSystem && useSudo ? sudo : '';
+
+  if (toolId === 'dnsrecon' || toolId === 'theHarvester') {
+    if (installedPath?.startsWith('/usr/local/bin/')) {
+      lines.push(`${rmPrefix}rm -f "/usr/local/bin/${toolId}"`);
+      lines.push(`${rmPrefix}rm -rf "/opt/${toolId}"`);
+    } else if (installedPath?.includes('/reconflow/bin/')) {
+      lines.push(`rm -f "$HOME/reconflow/bin/${toolId}"`);
+      lines.push(`rm -rf "$HOME/reconflow/tools/${toolId}"`);
+    } else {
+      lines.push(`rm -f "$HOME/.local/bin/${toolId}"`);
+      lines.push(`rm -rf "$HOME/.local/share/${toolId}"`);
+    }
+  } else {
+    if (installedPath?.startsWith('/usr/local/bin/')) {
+      lines.push(`${rmPrefix}rm -f "/usr/local/bin/${toolId}"`);
+    } else if (installedPath?.includes('/reconflow/bin/')) {
+      lines.push(`rm -f "$HOME/reconflow/bin/${toolId}"`);
+    } else {
+      lines.push(`rm -f "$HOME/go/bin/${toolId}"`);
+    }
+  }
+
+  lines.push(`echo "Removed ${toolId}."`);
+  return lines.join('\n');
+}
+
+/**
  * Generates a single copy-pasteable manual setup shell script for the "Need help?" panel.
+ * Installs every tool in standard manual locations (zero tool binaries under ~/reconflow).
  * Never embeds any passwords or SSH keys.
  */
 export function buildFullManualSetupScript(params: {
@@ -920,14 +1044,15 @@ export function buildFullManualSetupScript(params: {
   const mode = params.mode;
   const pm = params.packageManager ?? 'apt-get';
   const tools = params.selectedTools ?? DEFAULT_SELECTED_TOOL_IDS;
+  const useSudo = mode === 'full';
   const sections: string[] = [
     '#!/usr/bin/env bash',
     'set -euo pipefail',
-    `# ReconFlow Manual Setup Script (${mode === 'full' ? 'Full setup with sudo' : 'User-only setup, no root'})`,
+    `# ReconFlow Manual Setup Script (${mode === 'full' ? 'System-wide install with sudo (/usr/local/bin, /opt)' : 'User-only install (~/go/bin, ~/.local/bin, ~/.local/share)'})`,
     '# Safe to re-run (idempotent). Never contains credentials.',
     '',
-    buildPathPrefix({ includeGobin: true }),
-    'mkdir -p "$HOME/reconflow/runs" "$HOME/reconflow/wordlists" "$HOME/reconflow/configs" "$HOME/reconflow/bin" "$HOME/reconflow/tools" "$HOME/go/bin"',
+    buildPathPrefix({ includeGobin: true, mode }),
+    'mkdir -p "$HOME/reconflow/runs" "$HOME/reconflow/configs"',
     'chmod 700 "$HOME/reconflow/configs"',
     '',
   ];
@@ -943,15 +1068,15 @@ export function buildFullManualSetupScript(params: {
 
   if (tools.includes('go')) {
     sections.push('# 2. Install Go (official go.dev/dl tarball + SHA-256 verification)');
-    sections.push(buildGoInstallScript({ mode, useSudo: mode === 'full' }).replaceAll("sudo -S -p '' ", 'sudo '));
+    sections.push(buildGoInstallScript({ mode, useSudo }).replaceAll("sudo -S -p '' ", 'sudo '));
     sections.push('');
   }
 
   for (const toolId of tools) {
     if (toolId === 'go') continue;
-    const plan = buildToolInstallScript(toolId);
-    sections.push(`# Tool: ${toolId}`);
-    sections.push(plan.primaryScript);
+    const plan = buildToolInstallScript(toolId, { mode, useSudo });
+    sections.push(`# Tool: ${toolId} -> ${plan.expectedBinaryPath}`);
+    sections.push(plan.primaryScript.replaceAll("sudo -S -p '' ", 'sudo '));
     sections.push(plan.verifyScript);
     sections.push('');
   }

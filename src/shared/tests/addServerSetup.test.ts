@@ -437,13 +437,12 @@ test('server.ts streams live agent-job SSE logs, persists install logs on server
   assert.match(serverSource, /app\.put\('\/api\/servers\/:id\/install-logs'/);
   assert.match(serverSource, /app\.delete\('\/api\/servers\/:id\/install-logs'/);
   assert.match(serverSource, /X-Accel-Buffering', 'no'/);
-  assert.match(serverSource, /jobType === 'tool_install' \|\| jobType === 'tool_update'/);
+  assert.match(serverSource, /jobType === 'tool_install' \|\|\s+jobType === 'tool_update'/);
 
   const nginx = fs.readFileSync(path.join(ROOT_DIR, 'deploy/docker/nginx-reconflow.conf.example'), 'utf8');
   assert.match(nginx, /agent-job\)\/stream/);
 
   const goInstaller = fs.readFileSync(path.join(ROOT_DIR, 'apps/agent/internal/installer/installer.go'), 'utf8');
   assert.match(goInstaller, /func runStreamingCommand/);
-  assert.match(goInstaller, /UV_TOOL_BIN_DIR=/);
-  assert.match(goInstaller, /GOCACHE=/);
+  assert.match(goInstaller, /GOBIN=/);
 });

@@ -30,16 +30,44 @@ export function cleanToolVersion(raw?: string | null): string | null {
   return firstLine || null;
 }
 
+import { classifyToolInstallScope } from './toolInstallPaths';
+import type { ToolInstallScope } from './types';
+
 export function sanitizeToolsRecord<
-  T extends Record<string, { installed: boolean; version: string | null; path?: string; checkedAt: string }>,
+  T extends Record<
+    string,
+    {
+      installed: boolean;
+      version: string | null;
+      path?: string;
+      scope?: ToolInstallScope;
+      managedByReconFlow?: boolean;
+      installedAt?: string;
+      checkedAt: string;
+    }
+  >,
 >(tools: T): T {
-  const out: Record<string, { installed: boolean; version: string | null; path?: string; checkedAt: string }> = {};
+  const out: Record<
+    string,
+    {
+      installed: boolean;
+      version: string | null;
+      path?: string;
+      scope?: ToolInstallScope;
+      managedByReconFlow?: boolean;
+      installedAt?: string;
+      checkedAt: string;
+    }
+  > = {};
   for (const [key, entry] of Object.entries(tools)) {
     if (!entry) continue;
+    const scope = entry.scope ?? (entry.path ? classifyToolInstallScope(entry.path) : undefined);
     out[key] = {
       ...entry,
+      ...(scope ? { scope } : {}),
       version: entry.version ? (cleanToolVersion(entry.version) ?? entry.version) : null,
     };
   }
   return out as T;
 }
+

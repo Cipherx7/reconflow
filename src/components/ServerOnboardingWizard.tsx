@@ -119,7 +119,7 @@ const TROUBLESHOOTING_ITEMS: { id: string; title: string; detail: string }[] = [
     id: 'no_sudo',
     title: 'No sudo / user not in sudoers',
     detail:
-      'Switch to User-only setup (no root). ReconFlow will install Go into ~/.local/go, Go tools into ~/go/bin, and Python tools via uv into ~/reconflow/bin without administrator access.',
+      'Switch to User-only setup (no root). ReconFlow installs Go into ~/.local/go, Go tools into ~/go/bin, and Python tools into ~/.local/share/<tool> with launchers in ~/.local/bin, and updates ~/.profile and ~/.bashrc. Open a new login shell to run tools manually; ReconFlow sets PATH automatically.',
   },
   {
     id: 'no_internet',

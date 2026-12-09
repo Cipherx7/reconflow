@@ -27,6 +27,8 @@ export const ALLOWLISTED_JOB_TYPES = [
   'system_info',
   'tool_install',
   'tool_update',
+  'tool_uninstall',
+  'tool_repair',
   'tool_run',
   'nuclei_templates_update',
   'cancel',
@@ -90,7 +92,10 @@ export const ToolRunArgsSchema = z.object({
 export const ToolInstallArgsSchema = z.object({
   target: z.enum(ALLOWLISTED_INSTALL_TARGETS),
   upgrade: z.boolean().optional().default(false),
+  reinstall: z.boolean().optional().default(false),
   allowSystemHelper: z.boolean().optional().default(false),
+  confirmUnmanaged: z.boolean().optional().default(false),
+  cleanupLegacy: z.boolean().optional().default(false),
 });
 
 export const CancelJobArgsSchema = z.object({
@@ -262,7 +267,9 @@ export function validateAgentJobArgs(job: AgentJobPayload): { ok: true } | { ok:
       return { ok: true };
 
     case 'tool_install':
-    case 'tool_update': {
+    case 'tool_update':
+    case 'tool_uninstall':
+    case 'tool_repair': {
       const parsed = ToolInstallArgsSchema.safeParse(job.args);
       if (!parsed.success) {
         return { ok: false, reason: `Invalid ${job.type} args: ${parsed.error.issues[0]?.message}` };

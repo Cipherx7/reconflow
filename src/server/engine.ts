@@ -944,6 +944,7 @@ export async function startWorkflowRun(options: StartRunOptions): Promise<RunRec
     failedNodeId: null,
     failedNodeLabel: null,
     failedReason: null,
+    failureReason: null,
     counts: { subdomains: 0, urls: 0, findings: 0, emails: 0 },
     diffCounts: null,
     nodeResults,
@@ -951,6 +952,129 @@ export async function startWorkflowRun(options: StartRunOptions): Promise<RunRec
     diff: null,
     totalDroppedOutOfScope: 0,
   };
+
+  // ---- PREFLIGHT: Verify every bound server is reachable/online before starting nodes ----
+  // Failing early prevents cascading 0.00s "failed" nodes with empty commands when a server is offline.
+  if (transport.mode !== 'mock' || usesAgentServer) {
+    const checkedServerIds = new Set<string>();
+    let preflightFailure: { reason: string; serverName?: string; nodeId: string; nodeLabel: string } | null = null;
+
+    for (const layer of plan.layers) {
+      if (preflightFailure) break;
+      for (const nid of layer) {
+        const node = graph.nodes.find((n) => n.id === nid);
+        if (!node) continue;
+        const plugin = getNodePlugin(node.data.type);
+        if (!plugin?.requiresServer) continue;
+
+        const srv = node.data.serverId ? serverMap.get(node.data.serverId) : null;
+        if (!srv) {
+          preflightFailure = {
+            nodeId: node.id,
+            nodeLabel: node.data.label,
+            reason: `Bound server for node "${node.data.label}" no longer exists. Bind an online server in the Editor.`,
+          };
+          break;
+        }
+
+        if (srv.connectionType === 'agent') {
+          if (srv.agentRevokedAt) {
+            preflightFailure = {
+              nodeId: node.id,
+              nodeLabel: node.data.label,
+              serverName: srv.name,
+              reason: `Server "${srv.name}" has been revoked. Rotate its key or re-enroll the agent in Servers.`,
+            };
+            break;
+          }
+          if (!agentRelayHub.isAgentConnected(srv.id)) {
+            preflightFailure = {
+              nodeId: node.id,
+              nodeLabel: node.data.label,
+              serverName: srv.name,
+              reason: `Server "${srv.name}" is offline. Reconnect the agent or choose another server.`,
+            };
+            break;
+          }
+          if (!checkedServerIds.has(srv.id)) {
+            const wsKey = db.getWorkspaceSigningKey(workspaceId);
+            if (!wsKey) {
+              preflightFailure = {
+                nodeId: node.id,
+                nodeLabel: node.data.label,
+                serverName: srv.name,
+                reason: `Workspace trust key is not initialized. Open Servers and initialize the trust key before running on "${srv.name}".`,
+              };
+              break;
+            }
+          }
+          if (plugin.tool && srv.agentMode === 'recon-only' && srv.tools[plugin.tool.binary]?.installed === false) {
+            preflightFailure = {
+              nodeId: node.id,
+              nodeLabel: node.data.label,
+              serverName: srv.name,
+              reason: `Required tool "${plugin.tool.binary}" is not installed on "${srv.name}" (recon-only mode). Install it on the server or enable allow-installs mode.`,
+            };
+            break;
+          }
+        } else {
+          if (srv.status === 'offline') {
+            preflightFailure = {
+              nodeId: node.id,
+              nodeLabel: node.data.label,
+              serverName: srv.name,
+              reason: `Server "${srv.name}" is offline. Verify SSH connectivity in Servers or choose another server.`,
+            };
+            break;
+          }
+          if (!checkedServerIds.has(srv.id)) {
+            const unlocked = ephemeralServerSecrets?.[srv.id] ?? db.getServerDecryptedSecrets(workspaceId, srv.id);
+            if (!unlocked) {
+              preflightFailure = {
+                nodeId: node.id,
+                nodeLabel: node.data.label,
+                serverName: srv.name,
+                reason: `Credentials for server "${srv.name}" could not be unlocked. Load your workspace recovery key in this browser or update credentials in Servers.`,
+              };
+              break;
+            }
+          }
+        }
+        checkedServerIds.add(srv.id);
+      }
+    }
+
+    if (preflightFailure) {
+      const finishedAt = new Date().toISOString();
+      for (const nr of Object.values(nodeResults)) {
+        if (nr.status === 'queued') {
+          nr.status = 'skipped';
+          nr.durationMs = null;
+        }
+      }
+      run.status = 'failed';
+      run.failureReason = preflightFailure.reason;
+      run.failedReason = preflightFailure.reason;
+      run.failedNodeId = preflightFailure.nodeId;
+      run.failedNodeLabel = preflightFailure.nodeLabel;
+      run.finishedAt = finishedAt;
+      run.durationMs = Math.max(0, Date.parse(finishedAt) - Date.parse(startedAt));
+      run.progress = 0;
+      db.saveRun(run);
+      liveRunCache.set(runId, run);
+      recordWorkspaceActivity({
+        workspaceId,
+        workflowId: graph.id,
+        workflowName: graph.name,
+        runId,
+        type: 'run_failed',
+        message: `${graph.name} failed preflight: ${preflightFailure.reason}`,
+      });
+      emitWorkspaceWorkflowUpdate(workspaceId, graph.id);
+      emitEvent(runId, 'run_status', run);
+      return run;
+    }
+  }
 
   db.saveRun(run);
   liveRunCache.set(runId, run);
@@ -1893,12 +2017,17 @@ export async function startWorkflowRun(options: StartRunOptions): Promise<RunRec
               nr.fixHint = nr.serverName
                 ? `Check server "${nr.serverName}" connectivity, installed tool version, and node configuration.`
                 : `Inspect node "${node.data.label}" settings and upstream input data.`;
+              nr.stderrTail = nr.logs
+                .filter((l) => l.level === 'stderr' || l.level === 'err')
+                .map((l) => l.message)
+                .slice(-20);
               nr.finishedAt = new Date().toISOString();
               nr.durationMs = Date.now() - t0;
               if (nr.status === 'failed' && !run.failedNodeId) {
                 run.failedNodeId = nodeId;
                 run.failedNodeLabel = node.data.label;
                 run.failedReason = nr.error;
+                run.failureReason = nr.error;
               }
               pushLog(nodeId, 'err', `${nr.error} (${nr.fixHint})`);
               emitNode(nodeId, true);
@@ -1927,6 +2056,7 @@ export async function startWorkflowRun(options: StartRunOptions): Promise<RunRec
         run.failedNodeId = failedNode.nodeId;
         run.failedNodeLabel = failedNode.nodeLabel;
         run.failedReason = failedNode.error;
+        run.failureReason = run.failureReason ?? failedNode.error;
       } else {
         run.status = 'done';
         run.progress = 100;

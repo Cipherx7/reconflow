@@ -13,6 +13,7 @@ import {
   scrubSensitiveStrings,
 } from '../shared/onboardingLogic';
 import { posixQuote, renderSafeShellLine } from '../shared/safeCommand';
+import { classifyToolInstallScope, isProjectDiscoveryHttpx } from '../shared/toolInstallPaths';
 import type {
   ConnectionCheckItem,
   ConnectionProbeReport,
@@ -20,6 +21,7 @@ import type {
   PrivilegeLevel,
   SafeCommand,
   ServerRecord,
+  ToolInstallScope,
   ToolSpec,
 } from '../shared/types';
 import type { StoredServerSecrets } from './db';
@@ -83,6 +85,7 @@ export interface ToolCheckResult {
   installed: boolean;
   version: string | null;
   path?: string;
+  scope?: ToolInstallScope;
 }
 
 export interface ScriptExecOptions {
@@ -421,7 +424,13 @@ export class MockTransport implements ExecutionTransport {
       ];
       for (const bin of ['subfinder', 'amass', 'gau', 'nuclei', 'httpx', 'dnsrecon', 'theHarvester']) {
         const t = server.tools[bin];
-        lines.push(`TOOL:${bin}=${t?.installed ? `${t.version ?? 'installed'}|${t.path ?? `/home/${server.username}/go/bin/${bin}`}` : 'missing'}`);
+        const defaultPath =
+          server.hasSudo || server.username === 'root'
+            ? `/usr/local/bin/${bin}`
+            : bin === 'dnsrecon' || bin === 'theHarvester'
+              ? `/home/${server.username}/.local/bin/${bin}`
+              : `/home/${server.username}/go/bin/${bin}`;
+        lines.push(`TOOL:${bin}=${t?.installed ? `${t.version ?? 'installed'}|${t.path ?? defaultPath}` : 'missing'}`);
       }
       const stdout = lines.join('\n');
       return { exitCode: 0, stdout, stderr: '', durationMs: Date.now() - started };
@@ -468,7 +477,19 @@ export class MockTransport implements ExecutionTransport {
     await sleep(this.stepDelayMs);
     const info = server.tools[tool.binary];
     if (info?.installed && info.version) {
-      return { installed: true, version: info.version, path: info.path ?? `/home/reconflow/go/bin/${tool.binary}` };
+      const defaultPath =
+        server.hasSudo || server.username === 'root'
+          ? `/usr/local/bin/${tool.binary}`
+          : tool.binary === 'dnsrecon' || tool.binary === 'theHarvester'
+            ? `/home/${server.username}/.local/bin/${tool.binary}`
+            : `/home/${server.username}/go/bin/${tool.binary}`;
+      const resolvedPath = info.path ?? defaultPath;
+      return {
+        installed: true,
+        version: info.version,
+        path: resolvedPath,
+        scope: info.scope ?? classifyToolInstallScope(resolvedPath),
+      };
     }
     return { installed: false, version: null };
   }
@@ -1454,12 +1475,14 @@ export class SshTransport implements ExecutionTransport {
       const envPrefix = buildPathPrefix();
       const binQuoted = posixQuote(tool.binary);
       const argsQuoted = tool.versionArgs.map(posixQuote).join(' ');
-      const preferredCheck = tool.preferredAbsPath
-        ? `if [ -x "${tool.preferredAbsPath}" ]; then BIN="${tool.preferredAbsPath}"; else BIN=$(command -v ${binQuoted} 2>/dev/null || true); fi;`
-        : `BIN=$(command -v ${binQuoted} 2>/dev/null || true);`;
+      // Standard system & user PATH directories come first via buildPathPrefix(); legacy ~/reconflow/bin is fallback only.
+      const lookupCmd =
+        tool.binary === 'httpx'
+          ? `BIN=""; for C in /usr/local/bin/httpx "$HOME/go/bin/httpx" "$HOME/.local/bin/httpx" $(command -v httpx 2>/dev/null || true); do [ -x "$C" ] || continue; O=$(NO_COLOR=1 "$C" -version </dev/null 2>&1; NO_COLOR=1 "$C" -h </dev/null 2>&1 | head -n 12); if printf '%s' "$O" | grep -qiE 'projectdiscovery|-status-code'; then BIN="$C"; break; fi; done;`
+          : `BIN=$(command -v ${binQuoted} 2>/dev/null || true);`;
       const res = await this.execSimple(
         client,
-        `${envPrefix} ${preferredCheck} [ -n "$BIN" ] && echo "PATH:$BIN" && (NO_COLOR=1 "$BIN" -v </dev/null 2>&1 | head -n 6; NO_COLOR=1 "$BIN" ${argsQuoted} </dev/null 2>&1 | head -n 12)`,
+        `${envPrefix} ${lookupCmd} [ -n "$BIN" ] && echo "PATH:$BIN" && (NO_COLOR=1 "$BIN" -v </dev/null 2>&1 | head -n 6; NO_COLOR=1 "$BIN" ${argsQuoted} </dev/null 2>&1 | head -n 12)`,
         20000,
       );
       if (res.code !== 0 || !res.stdout.includes('PATH:')) {
@@ -1468,6 +1491,9 @@ export class SshTransport implements ExecutionTransport {
       const lines = res.stdout.split('\n');
       const binPath = lines[0]?.replace('PATH:', '').trim();
       const rest = lines.slice(1).join(' ');
+      if (tool.binary === 'httpx' && !isProjectDiscoveryHttpx(rest)) {
+        return { installed: false, version: null, path: binPath };
+      }
       if (tool.verifyContains && !rest.toLowerCase().includes(tool.verifyContains.toLowerCase())) {
         return { installed: false, version: null, path: binPath };
       }
@@ -1476,6 +1502,7 @@ export class SshTransport implements ExecutionTransport {
         installed: true,
         version: match?.[1] ? `v${match[1]}` : 'installed',
         path: binPath,
+        scope: classifyToolInstallScope(binPath),
       };
     } finally {
       client.end();

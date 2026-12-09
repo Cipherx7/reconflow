@@ -19,6 +19,7 @@ import { CORE_TOOL_BINARIES, TOOL_SPECS } from './src/shared/nodes';
 import { buildTemplates } from './src/shared/templates';
 import { validateScheduleExpression } from './src/shared/cron';
 import { buildAgentInstallCommands, isGitHubPlaceholderReleaseUrl } from './src/shared/serverReachability';
+import { RunsQueryInputSchema } from './src/shared/runsQuery';
 import type { ServerInstallLogEntry } from './src/shared/types';
 import { runJsInNodeSandbox } from './src/server/jsSandboxNode';
 import {
@@ -59,12 +60,14 @@ import {
   getConnectionReport,
   getOnboardingSession,
   getPreflightReport,
+  repairServerTools,
   runConnectionProbe,
   runPreflightCheck,
   runServerOnboarding,
   skipFailedOnboardingStep,
   submitOnboardingSudoPassword,
   subscribeOnboarding,
+  uninstallServerTool,
 } from './src/server/onboarding';
 import type { SelectableToolInfo } from './src/shared/onboardingLogic';
 import { createTransport } from './src/server/transport';
@@ -1419,7 +1422,18 @@ async function bootstrap() {
     }
     if (jobType === 'system_info' && result.data) {
       const rawTools = result.data.tools as
-        | Record<string, { installed: boolean; version: string | null; path?: string; checkedAt: string }>
+        | Record<
+            string,
+            {
+              installed: boolean;
+              version: string | null;
+              path?: string;
+              scope?: 'system' | 'user' | 'legacy';
+              managedByReconFlow?: boolean;
+              installedAt?: string;
+              checkedAt: string;
+            }
+          >
         | undefined;
       const tools = rawTools ? sanitizeToolsRecord(rawTools) : undefined;
       db.updateServerRuntime(workspaceId, serverId, {
@@ -1431,10 +1445,25 @@ async function bootstrap() {
         ...(tools ? { tools } : {}),
       });
     }
-    if ((jobType === 'tool_install' || jobType === 'tool_update') && result.exitCode === 0 && result.data?.tools) {
+    if (
+      (jobType === 'tool_install' ||
+        jobType === 'tool_update' ||
+        jobType === 'tool_uninstall' ||
+        jobType === 'tool_repair') &&
+      result.exitCode === 0 &&
+      result.data?.tools
+    ) {
       const rawTools = result.data.tools as Record<
         string,
-        { installed: boolean; version: string | null; path?: string; checkedAt: string }
+        {
+          installed: boolean;
+          version: string | null;
+          path?: string;
+          scope?: 'system' | 'user' | 'legacy';
+          managedByReconFlow?: boolean;
+          installedAt?: string;
+          checkedAt: string;
+        }
       >;
       db.updateServerRuntime(workspaceId, serverId, { tools: sanitizeToolsRecord(rawTools) });
     }
@@ -2074,6 +2103,8 @@ async function bootstrap() {
     const parsed = z
       .object({
         binary: z.string().min(1),
+        reinstall: z.boolean().optional(),
+        sudoPassword: z.string().max(256).optional(),
         ephemeralSecrets: EphemeralSecretSchema.optional(),
       })
       .safeParse(req.body);
@@ -2097,12 +2128,76 @@ async function bootstrap() {
         tool: TOOL_SPECS[parsed.data.binary]!,
         transport: createTransport(settings.transportMode),
         forceUpdate: true,
+        reinstall: parsed.data.reinstall,
+        sudoPassword: parsed.data.sudoPassword,
         onLog: (_lvl, msg) => logs.push(msg),
       });
       const updated = db.getServer(req.user!.workspaceId, server.id);
       res.json({ server: updated, tool: info, logs });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Tool update failed', logs });
+    }
+  });
+
+  app.post('/api/servers/:id/uninstall-tool', async (req: AuthenticatedRequest, res) => {
+    const parsed = z
+      .object({
+        binary: z.string().min(1),
+        confirmUnmanaged: z.boolean().optional(),
+        sudoPassword: z.string().max(256).optional(),
+        ephemeralSecrets: EphemeralSecretSchema.optional(),
+      })
+      .safeParse(req.body);
+    if (!parsed.success || !TOOL_SPECS[parsed.data.binary]) {
+      res.status(400).json({ error: `Unknown tool binary. Supported: ${CORE_TOOL_BINARIES.join(', ')}` });
+      return;
+    }
+    try {
+      const settings = db.getSettings(req.user!.workspaceId);
+      const out = await uninstallServerTool({
+        workspaceId: req.user!.workspaceId,
+        userId: req.user!.id,
+        userEmail: req.user!.email,
+        serverId: String(req.params.id),
+        binary: parsed.data.binary as SelectableToolInfo['id'],
+        transport: createTransport(settings.transportMode),
+        confirmUnmanaged: parsed.data.confirmUnmanaged ?? false,
+        sudoPassword: parsed.data.sudoPassword,
+        ephemeralSecrets: parsed.data.ephemeralSecrets,
+      });
+      res.json(out);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Tool uninstall failed' });
+    }
+  });
+
+  app.post('/api/servers/:id/repair-tools', async (req: AuthenticatedRequest, res) => {
+    const parsed = z
+      .object({
+        cleanupLegacy: z.boolean().optional(),
+        sudoPassword: z.string().max(256).optional(),
+        ephemeralSecrets: EphemeralSecretSchema.optional(),
+      })
+      .safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid repair request payload' });
+      return;
+    }
+    try {
+      const settings = db.getSettings(req.user!.workspaceId);
+      const out = await repairServerTools({
+        workspaceId: req.user!.workspaceId,
+        userId: req.user!.id,
+        userEmail: req.user!.email,
+        serverId: String(req.params.id),
+        transport: createTransport(settings.transportMode),
+        cleanupLegacy: parsed.data.cleanupLegacy ?? false,
+        sudoPassword: parsed.data.sudoPassword,
+        ephemeralSecrets: parsed.data.ephemeralSecrets,
+      });
+      res.json(out);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Repair install failed' });
     }
   });
 
@@ -2158,8 +2253,13 @@ async function bootstrap() {
   });
 
   app.get('/api/runs', (req: AuthenticatedRequest, res) => {
-    const workflowId = typeof req.query.workflowId === 'string' ? req.query.workflowId : undefined;
-    res.json({ runs: db.listRuns(req.user!.workspaceId, 60, workflowId) });
+    const parsed = RunsQueryInputSchema.safeParse(req.query);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid runs filter query' });
+      return;
+    }
+    const result = db.queryRuns(req.user!.workspaceId, parsed.data);
+    res.json(result);
   });
 
   app.get('/api/runs/:id', (req: AuthenticatedRequest, res) => {
@@ -2174,6 +2274,7 @@ async function bootstrap() {
   app.post('/api/runs', async (req: AuthenticatedRequest, res) => {
     const bodySchema = z.object({
       graph: WorkflowGraphSchema,
+      pinnedVersionId: z.string().nullable().optional(),
       mode: z.enum(['all', 'from_node', 'single_node']).optional().default('all'),
       targetNodeId: z.string().optional(),
       pinnedInput: z.array(ReconItemPayloadSchema).optional(),
@@ -2196,6 +2297,7 @@ async function bootstrap() {
         userId: req.user!.id,
         userEmail: req.user!.email,
         graph: parsed.data.graph,
+        pinnedVersionId: parsed.data.pinnedVersionId ?? undefined,
         mode: parsed.data.mode,
         targetNodeId: parsed.data.targetNodeId,
         pinnedInput: parsed.data.pinnedInput,
@@ -2205,6 +2307,62 @@ async function bootstrap() {
       res.status(202).json({ run });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to start workflow run' });
+    }
+  });
+
+  /**
+   * Re-runs a historical run using the exact same workflow version (default for reproducibility).
+   * Returns a clear error if the run is still active, or if its workflow or bound server was removed.
+   */
+  app.post('/api/runs/:id/rerun', async (req: AuthenticatedRequest, res) => {
+    const workspaceId = req.user!.workspaceId;
+    const sourceRun = db.getRun(workspaceId, String(req.params.id));
+    if (!sourceRun) {
+      res.status(404).json({ error: 'Original run was not found.' });
+      return;
+    }
+    if (sourceRun.status === 'running' || sourceRun.status === 'queued') {
+      res.status(409).json({ error: 'Cannot re-run while this execution is still in progress.' });
+      return;
+    }
+    const wf = db.getWorkflow(workspaceId, sourceRun.workflowId);
+    if (!wf) {
+      res.status(404).json({
+        error: `Workflow "${sourceRun.workflowName}" has been deleted and can no longer be re-run.`,
+      });
+      return;
+    }
+
+    const ephParsed = EphemeralSecretMapSchema.safeParse(req.body?.ephemeralServerSecrets);
+    const targetGraph = sourceRun.graphSnapshot ?? wf;
+
+    // Verify any bound servers still exist so the user gets an explicit message
+    const existingServerIds = new Set(db.listServers(workspaceId).map((s) => s.id));
+    for (const node of targetGraph.nodes) {
+      if (node.data.serverId && !existingServerIds.has(node.data.serverId)) {
+        res.status(400).json({
+          error: `A server bound to node "${node.data.label}" was removed. Rebind that node in "${wf.name}" before re-running.`,
+        });
+        return;
+      }
+    }
+
+    try {
+      const hasPinnedVersion = Boolean(
+        sourceRun.versionId && db.getWorkflowVersion(workspaceId, wf.id, sourceRun.versionId),
+      );
+      const run = await startWorkflowRun({
+        workspaceId,
+        userId: req.user!.id,
+        userEmail: req.user!.email,
+        graph: hasPinnedVersion ? wf : { ...targetGraph, id: wf.id, name: wf.name, scope: wf.scope, settings: wf.settings },
+        pinnedVersionId: hasPinnedVersion ? sourceRun.versionId : undefined,
+        trigger: 'manual',
+        ephemeralServerSecrets: ephParsed.success ? ephParsed.data : undefined,
+      });
+      res.status(202).json({ run });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to re-run workflow' });
     }
   });
 

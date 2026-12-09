@@ -33,8 +33,13 @@ import {
   evaluateToolDependencies,
   type AgentDependencySnapshot,
 } from '../shared/toolDependencies';
+import {
+  classifyToolInstallScope,
+  evaluateToolUninstallSafety,
+  planRepairInstall,
+} from '../shared/toolInstallPaths';
 import { cleanToolVersion } from '../shared/toolVersion';
-import type { ServerRecord } from '../shared/types';
+import type { ServerRecord, ToolInstallScope } from '../shared/types';
 import { useReconStore } from '../store/useReconStore';
 import { AddServerWizard } from './AddServerWizard';
 import { LiveInstallTerminal, type LiveTerminalEntry } from './LiveInstallTerminal';
@@ -327,6 +332,8 @@ export function ServersView() {
   const deleteServer = useReconStore((s) => s.deleteServer);
   const checkServerTools = useReconStore((s) => s.checkServerTools);
   const updateServerTool = useReconStore((s) => s.updateServerTool);
+  const uninstallServerTool = useReconStore((s) => s.uninstallServerTool);
+  const repairServerTools = useReconStore((s) => s.repairServerTools);
   const runSignedAgentJob = useReconStore((s) => s.runSignedAgentJob);
   const saveServerInstallLogs = useReconStore((s) => s.saveServerInstallLogs);
   const clearServerInstallLogs = useReconStore((s) => s.clearServerInstallLogs);
@@ -345,11 +352,24 @@ export function ServersView() {
   const [editingServer, setEditingServer] = useState<ServerRecord | null>(null);
   const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
   const [busyTool, setBusyTool] = useState<string | null>(null);
+  const [repairingLegacy, setRepairingLegacy] = useState(false);
   const [toolStartedAtMs, setToolStartedAtMs] = useState<number | null>(null);
   const [toolTerminalByServer, setToolTerminalByServer] = useState<Record<string, LiveTerminalEntry[]>>({});
   const [checkingTools, setCheckingTools] = useState(false);
   const [updatingAgent, setUpdatingAgent] = useState(false);
   const [uninstallModalCmd, setUninstallModalCmd] = useState<string | null>(null);
+  const [pendingUninstallTool, setPendingUninstallTool] = useState<{
+    serverId: string;
+    binary: string;
+    path?: string;
+    scope?: ToolInstallScope;
+    managedByReconFlow?: boolean;
+    warning?: string;
+  } | null>(null);
+  const [pendingCleanupAfterRepair, setPendingCleanupAfterRepair] = useState<{
+    serverId: string;
+    repaired: string[];
+  } | null>(null);
   const [workflowsDropdownOpen, setWorkflowsDropdownOpen] = useState(false);
   const [toolsDropdownOpen, setToolsDropdownOpen] = useState(false);
 
@@ -941,123 +961,279 @@ export function ServersView() {
         {toolsDropdownOpen && (
           <div
             data-testid="server-tools-dropdown-body"
-            className="px-3.5 pb-3.5 pt-3 border-t border-[var(--rf-line)]/70"
+            className="px-3.5 pb-3.5 pt-3 border-t border-[var(--rf-line)]/70 space-y-3"
           >
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+            {(() => {
+              const targetScope =
+                selectedServer.hasSudo || selectedServer.username === 'root' || selectedServer.agentMode === 'allow-installs'
+                  ? 'system'
+                  : 'user';
+              const repairPlan = planRepairInstall(selectedServer.tools, targetScope);
+              if (!repairPlan.hasLegacyTools) return null;
+              const canRepair = !isAgent || selectedServer.agentMode === 'allow-installs';
+              return (
+                <div
+                  data-testid="repair-legacy-tools-banner"
+                  className="rounded-md border border-[var(--rf-warn)]/45 bg-[var(--rf-warn)]/[0.08] p-3 flex flex-wrap items-center justify-between gap-3"
+                >
+                  <div className="min-w-0 space-y-0.5 text-[12px]">
+                    <div className="font-medium text-[var(--rf-fg)]">
+                      {repairPlan.legacyTools.length} tool(s) are installed in legacy ReconFlow folders
+                    </div>
+                    <div className="font-mono text-[11px] text-[var(--rf-mut)]">
+                      {repairPlan.legacyTools.map((t) => `${t.tool} (${t.legacyPath})`).join(', ')} — Repair install moves them to standard system/user PATH locations.
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="repair-install-btn"
+                    disabled={repairingLegacy || !canRepair}
+                    onClick={async () => {
+                      const srvId = selectedServer.id;
+                      setRepairingLegacy(true);
+                      setBusyTool('repair');
+                      setToolStartedAtMs(Date.now());
+                      try {
+                        if (isAgent) {
+                          appendServerTerminal(srvId, 'repair', 'system', 'Starting Repair install (reinstalling legacy tools into standard locations)...');
+                          const res = await runSignedAgentJob(srvId, {
+                            type: 'tool_repair',
+                            cleanupLegacy: false,
+                            timeoutSec: 540,
+                            onLog: (evt) => appendServerTerminal(srvId, 'repair', evt.stream, evt.line, evt.ts),
+                          });
+                          if (res.ok) {
+                            const repaired = Array.isArray(res.result?.data?.repaired)
+                              ? (res.result?.data?.repaired as string[])
+                              : repairPlan.legacyTools.map((t) => t.tool);
+                            appendServerTerminal(srvId, 'repair', 'ok', `Verified standard installs for: ${repaired.join(', ')}.`, new Date().toISOString(), true);
+                            setPendingCleanupAfterRepair({ serverId: srvId, repaired });
+                          } else {
+                            setToast({ kind: 'err', message: res.error || 'Repair install failed' });
+                          }
+                        } else {
+                          const out = await repairServerTools(srvId, { cleanupLegacy: false });
+                          if (out.repaired.length > 0) {
+                            setPendingCleanupAfterRepair({ serverId: srvId, repaired: out.repaired });
+                          }
+                        }
+                      } catch (err) {
+                        setToast({ kind: 'err', message: err instanceof Error ? err.message : 'Repair install failed' });
+                      } finally {
+                        setRepairingLegacy(false);
+                        setBusyTool(null);
+                        setToolStartedAtMs(null);
+                      }
+                    }}
+                    className="px-3 py-1.5 rounded-md bg-[var(--rf-warn)] text-black text-[12px] font-medium hover:brightness-105 disabled:opacity-40 whitespace-nowrap"
+                  >
+                    {repairingLegacy ? 'Repairing...' : 'Repair install'}
+                  </button>
+                </div>
+              );
+            })()}
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
               {CORE_TOOL_BINARIES.map((bin) => {
                 const info = selectedServer.tools[bin];
                 const installed = Boolean(info?.installed);
                 const canAgentInstall = !isAgent || selectedServer.agentMode === 'allow-installs';
+                const scope: ToolInstallScope | undefined = installed
+                  ? info?.scope ?? (info?.path ? classifyToolInstallScope(info.path) : undefined)
+                  : undefined;
+                const scopeCls =
+                  scope === 'system'
+                    ? 'border-[var(--rf-ok)]/40 bg-[var(--rf-ok)]/10 text-[var(--rf-ok)]'
+                    : scope === 'user'
+                      ? 'border-[var(--rf-accent)]/40 bg-[var(--rf-accent)]/10 text-[var(--rf-accent)]'
+                      : 'border-[var(--rf-warn)]/45 bg-[var(--rf-warn)]/10 text-[var(--rf-warn)]';
+
+                const runToolInstallOrUpdate = async (action: 'install' | 'update' | 'reinstall') => {
+                  const srvId = selectedServer.id;
+                  setBusyTool(bin);
+                  setToolStartedAtMs(Date.now());
+                  try {
+                    if (isAgent) {
+                      const allowTool = bin as AllowlistedTool;
+                      appendServerTerminal(srvId, bin, 'system', `Running pre-install dependency check for ${bin}...`);
+                      try {
+                        const probeRes = await runSignedAgentJob(srvId, {
+                          type: 'system_info',
+                          timeoutSec: 30,
+                        });
+                        const deps = (probeRes.result?.data?.dependencies ?? null) as AgentDependencySnapshot | null;
+                        const depReport = evaluateToolDependencies(allowTool, deps);
+                        for (const line of depReport.summaryLines) {
+                          const streamKind: LiveTerminalEntry['stream'] = line.includes('[FAIL]')
+                            ? 'err'
+                            : line.includes('[WARN]')
+                              ? 'stderr'
+                              : line.includes('passed')
+                                ? 'ok'
+                                : 'system';
+                          appendServerTerminal(srvId, bin, streamKind, line);
+                        }
+                        if (!depReport.ready) {
+                          const errText = depReport.blockers.join(' ');
+                          appendServerTerminal(srvId, bin, 'err', `ERROR: ${errText}`);
+                          setToast({ kind: 'err', message: errText });
+                          return;
+                        }
+                      } catch (probeErr) {
+                        appendServerTerminal(
+                          srvId,
+                          bin,
+                          'stderr',
+                          `Dependency pre-check warning: ${probeErr instanceof Error ? probeErr.message : 'probe failed'} — continuing to agent-side check...`,
+                        );
+                      }
+
+                      const jobType = action === 'install' ? 'tool_install' : 'tool_update';
+                      appendServerTerminal(srvId, bin, 'system', `Signing & dispatching ${action} (${jobType}) for ${bin}...`);
+                      const res = await runSignedAgentJob(srvId, {
+                        type: jobType,
+                        tool: allowTool,
+                        reinstall: action === 'reinstall',
+                        timeoutSec: 540,
+                        onStart: (evt) => {
+                          appendServerTerminal(
+                            srvId,
+                            bin,
+                            evt.agentOnline ? 'system' : 'stderr',
+                            evt.agentOnline
+                              ? `Job ${evt.jobId} dispatched to agent...`
+                              : `Job ${evt.jobId} queued — agent appears offline, waiting for reconnect...`,
+                            evt.ts,
+                          );
+                        },
+                        onAck: (evt) => {
+                          appendServerTerminal(srvId, bin, 'system', `Agent acknowledged job ${evt.jobId} — streaming output...`, evt.ts);
+                        },
+                        onLog: (evt) => {
+                          appendServerTerminal(srvId, bin, evt.stream, evt.line, evt.ts);
+                        },
+                      });
+                      if (res.ok) {
+                        const secs = res.latencyMs ? `${(res.latencyMs / 1000).toFixed(1)}s` : 'done';
+                        appendServerTerminal(srvId, bin, 'ok', `${action} ${bin} completed cleanly (${secs}).`, new Date().toISOString(), true);
+                        setToast({ kind: 'ok', message: `${bin} ${action} completed via signed agent job.` });
+                      } else {
+                        const errText = res.error || `Failed to ${action} ${bin}`;
+                        appendServerTerminal(srvId, bin, 'err', `ERROR: ${errText}`, new Date().toISOString(), true);
+                        setToast({ kind: 'err', message: errText });
+                      }
+                    } else {
+                      await updateServerTool(srvId, bin, { reinstall: action === 'reinstall' });
+                    }
+                  } catch (err) {
+                    const errText = err instanceof Error ? err.message : `Failed to ${action} ${bin}`;
+                    if (isAgent) appendServerTerminal(srvId, bin, 'err', `ERROR: ${errText}`, new Date().toISOString(), true);
+                    setToast({ kind: 'err', message: errText });
+                  } finally {
+                    setBusyTool(null);
+                    setToolStartedAtMs(null);
+                  }
+                };
+
                 return (
                   <div
                     key={bin}
-                    className="rounded-md border border-[var(--rf-line)] bg-[var(--rf-panel)] px-3 py-2 flex items-center justify-between gap-2"
+                    data-testid={`server-tool-card-${bin}`}
+                    className="rounded-md border border-[var(--rf-line)] bg-[var(--rf-panel)] p-3 flex flex-col justify-between gap-2.5"
                   >
-                    <div className="min-w-0">
-                      <div className="font-mono text-[12.5px] font-medium text-[var(--rf-fg)] flex items-center gap-1.5">
-                        {installed ? (
-                          <CheckCircle2 className="w-3.5 h-3.5 text-[var(--rf-ok)] shrink-0" aria-hidden="true" />
-                        ) : (
-                          <Wrench className="w-3.5 h-3.5 text-[var(--rf-mut)] shrink-0" aria-hidden="true" />
-                        )}
-                        <span>{bin}</span>
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="font-mono text-[12.5px] font-medium text-[var(--rf-fg)] flex items-center gap-1.5 min-w-0">
+                          {installed ? (
+                            <CheckCircle2 className="w-3.5 h-3.5 text-[var(--rf-ok)] shrink-0" aria-hidden="true" />
+                          ) : (
+                            <Wrench className="w-3.5 h-3.5 text-[var(--rf-mut)] shrink-0" aria-hidden="true" />
+                          )}
+                          <span className="truncate">{bin}</span>
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          {scope && (
+                            <span
+                              data-testid={`tool-scope-${bin}`}
+                              className={`px-1.5 py-0.5 rounded border font-mono text-[10px] ${scopeCls}`}
+                            >
+                              {scope}
+                            </span>
+                          )}
+                          {installed && (
+                            <span className="px-1.5 py-0.5 rounded border border-[var(--rf-line)] bg-[var(--rf-bg)] font-mono text-[9.5px] text-[var(--rf-mut)]">
+                              {info?.managedByReconFlow ? 'managed' : 'pre-existing'}
+                            </span>
+                          )}
+                        </div>
                       </div>
-                      <div className={`font-mono text-[11px] mt-0.5 ${installed ? 'text-[var(--rf-ok)]' : 'text-[var(--rf-mut)]'}`}>
+                      <div className={`font-mono text-[11px] ${installed ? 'text-[var(--rf-ok)]' : 'text-[var(--rf-mut)]'}`}>
                         {installed ? cleanToolVersion(info?.version) ?? 'installed' : 'not installed'}
                       </div>
+                      {installed && info?.path && (
+                        <div
+                          data-testid={`tool-path-${bin}`}
+                          className="font-mono text-[10.5px] text-[var(--rf-mut)] truncate"
+                          title={info.path}
+                        >
+                          {info.path}
+                        </div>
+                      )}
                     </div>
-                    <button
-                      type="button"
-                      disabled={busyTool === bin || !canAgentInstall}
-                      title={!canAgentInstall ? 'Agent is in recon-only mode' : undefined}
-                      onClick={async () => {
-                        const srvId = selectedServer.id;
-                        setBusyTool(bin);
-                        setToolStartedAtMs(Date.now());
-                        try {
-                          if (isAgent) {
-                            const allowTool = bin as AllowlistedTool;
-                            appendServerTerminal(srvId, bin, 'system', `Running pre-install dependency check for ${bin}...`);
-                            try {
-                              const probeRes = await runSignedAgentJob(srvId, {
-                                type: 'system_info',
-                                timeoutSec: 30,
-                              });
-                              const deps = (probeRes.result?.data?.dependencies ?? null) as AgentDependencySnapshot | null;
-                              const depReport = evaluateToolDependencies(allowTool, deps);
-                              for (const line of depReport.summaryLines) {
-                                const streamKind: LiveTerminalEntry['stream'] = line.includes('[FAIL]')
-                                  ? 'err'
-                                  : line.includes('[WARN]')
-                                    ? 'stderr'
-                                    : line.includes('passed')
-                                      ? 'ok'
-                                      : 'system';
-                                appendServerTerminal(srvId, bin, streamKind, line);
-                              }
-                              if (!depReport.ready) {
-                                const errText = depReport.blockers.join(' ');
-                                appendServerTerminal(srvId, bin, 'err', `ERROR: ${errText}`);
-                                setToast({ kind: 'err', message: errText });
-                                return;
-                              }
-                            } catch (probeErr) {
-                              appendServerTerminal(
-                                srvId,
-                                bin,
-                                'stderr',
-                                `Dependency pre-check warning: ${probeErr instanceof Error ? probeErr.message : 'probe failed'} — continuing to agent-side check...`,
-                              );
-                            }
 
-                            appendServerTerminal(srvId, bin, 'system', `Signing & dispatching ${installed ? 'tool_update' : 'tool_install'} for ${bin}...`);
-                            const res = await runSignedAgentJob(srvId, {
-                              type: installed ? 'tool_update' : 'tool_install',
-                              tool: allowTool,
-                              timeoutSec: 540,
-                              onStart: (evt) => {
-                                appendServerTerminal(
-                                  srvId,
-                                  bin,
-                                  evt.agentOnline ? 'system' : 'stderr',
-                                  evt.agentOnline
-                                    ? `Job ${evt.jobId} dispatched to agent...`
-                                    : `Job ${evt.jobId} queued — agent appears offline, waiting for reconnect...`,
-                                  evt.ts,
-                                );
-                              },
-                              onAck: (evt) => {
-                                appendServerTerminal(srvId, bin, 'system', `Agent acknowledged job ${evt.jobId} — streaming output...`, evt.ts);
-                              },
-                              onLog: (evt) => {
-                                appendServerTerminal(srvId, bin, evt.stream, evt.line, evt.ts);
-                              },
-                            });
-                            if (res.ok) {
-                              const secs = res.latencyMs ? `${(res.latencyMs / 1000).toFixed(1)}s` : 'done';
-                              appendServerTerminal(srvId, bin, 'ok', `Installed / updated ${bin} cleanly (${secs}).`, new Date().toISOString(), true);
-                              setToast({ kind: 'ok', message: `Installed / updated ${bin} via signed agent job.` });
-                            } else {
-                              const errText = res.error || `Failed to install ${bin}`;
-                              appendServerTerminal(srvId, bin, 'err', `ERROR: ${errText}`, new Date().toISOString(), true);
-                              setToast({ kind: 'err', message: errText });
-                            }
-                          } else {
-                            await updateServerTool(srvId, bin);
-                          }
-                        } catch (err) {
-                          const errText = err instanceof Error ? err.message : `Failed to install ${bin}`;
-                          if (isAgent) appendServerTerminal(srvId, bin, 'err', `ERROR: ${errText}`, new Date().toISOString(), true);
-                          setToast({ kind: 'err', message: errText });
-                        } finally {
-                          setBusyTool(null);
-                          setToolStartedAtMs(null);
-                        }
-                      }}
-                      className="px-2 py-1 rounded border border-[var(--rf-line)] text-[11px] text-[var(--rf-mut)] hover:text-[var(--rf-fg)] hover:border-[var(--rf-accent)] shrink-0 disabled:opacity-40"
-                    >
-                      {busyTool === bin ? '...' : installed ? 'Update' : 'Install'}
-                    </button>
+                    <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-[var(--rf-line)]/50">
+                      {!installed ? (
+                        <button
+                          type="button"
+                          disabled={busyTool === bin || !canAgentInstall}
+                          title={!canAgentInstall ? 'Agent is in recon-only mode' : undefined}
+                          onClick={() => void runToolInstallOrUpdate('install')}
+                          className="px-2 py-1 rounded border border-[var(--rf-line)] text-[11px] text-[var(--rf-fg)] hover:border-[var(--rf-accent)] disabled:opacity-40"
+                        >
+                          {busyTool === bin ? 'Installing...' : 'Install'}
+                        </button>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            disabled={busyTool === bin || !canAgentInstall}
+                            title={!canAgentInstall ? 'Agent is in recon-only mode' : 'Update to latest release'}
+                            onClick={() => void runToolInstallOrUpdate('update')}
+                            className="px-2 py-1 rounded border border-[var(--rf-line)] text-[11px] text-[var(--rf-mut)] hover:text-[var(--rf-fg)] hover:border-[var(--rf-accent)] disabled:opacity-40"
+                          >
+                            {busyTool === bin ? '...' : 'Update'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busyTool === bin || !canAgentInstall}
+                            title={!canAgentInstall ? 'Agent is in recon-only mode' : 'Clean reinstall into standard location'}
+                            onClick={() => void runToolInstallOrUpdate('reinstall')}
+                            className="px-2 py-1 rounded border border-[var(--rf-line)] text-[11px] text-[var(--rf-mut)] hover:text-[var(--rf-fg)] hover:border-[var(--rf-accent)] disabled:opacity-40"
+                          >
+                            Reinstall
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busyTool === bin || !canAgentInstall}
+                            title={!canAgentInstall ? 'Agent is in recon-only mode' : 'Remove tool from this server'}
+                            onClick={() => {
+                              const safety = evaluateToolUninstallSafety(bin, info);
+                              setPendingUninstallTool({
+                                serverId: selectedServer.id,
+                                binary: bin,
+                                path: info?.path,
+                                scope,
+                                managedByReconFlow: info?.managedByReconFlow,
+                                warning: safety.warningMessage,
+                              });
+                            }}
+                            className="px-2 py-1 rounded border border-[var(--rf-line)] text-[11px] text-[var(--rf-mut)] hover:text-[var(--rf-bad)] hover:border-[var(--rf-bad)]/60 disabled:opacity-40"
+                          >
+                            Uninstall
+                          </button>
+                        </>
+                      )}
+                    </div>
                   </div>
                 );
               })}
@@ -1319,6 +1495,153 @@ export function ServersView() {
             setEditingServer(null);
           }}
         />
+      )}
+
+      {pendingUninstallTool && (
+        <div
+          className="fixed inset-0 z-[65] bg-black/65 flex items-center justify-center p-4"
+          onClick={() => setPendingUninstallTool(null)}
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Uninstall ${pendingUninstallTool.binary}`}
+          data-testid="uninstall-tool-modal"
+        >
+          <div
+            className="w-full max-w-md rounded-lg border border-[var(--rf-line)] bg-[var(--rf-panel)] p-5 space-y-3 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 className="text-[14px] font-semibold text-[var(--rf-fg)]">
+              Uninstall <code className="font-mono">{pendingUninstallTool.binary}</code>?
+            </h3>
+            {pendingUninstallTool.path && (
+              <div className="rounded border border-[var(--rf-line)] bg-[var(--rf-bg)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--rf-mut)] break-all">
+                {pendingUninstallTool.path} ({pendingUninstallTool.scope ?? 'unknown'})
+              </div>
+            )}
+            {pendingUninstallTool.warning ? (
+              <div className="rounded border border-[var(--rf-warn)]/45 bg-[var(--rf-warn)]/10 p-2.5 text-[12px] text-[var(--rf-warn)]">
+                {pendingUninstallTool.warning}
+              </div>
+            ) : (
+              <p className="text-[12px] text-[var(--rf-mut)]">
+                This tool was installed by ReconFlow and will be removed cleanly from the server.
+              </p>
+            )}
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setPendingUninstallTool(null)}
+                className="px-3 py-1.5 rounded-md border border-[var(--rf-line)] text-[12px] text-[var(--rf-mut)] hover:text-[var(--rf-fg)]"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                data-testid="confirm-uninstall-tool-btn"
+                onClick={async () => {
+                  const target = pendingUninstallTool;
+                  setPendingUninstallTool(null);
+                  setBusyTool(target.binary);
+                  setToolStartedAtMs(Date.now());
+                  try {
+                    if (isAgent) {
+                      appendServerTerminal(target.serverId, target.binary, 'system', `Uninstalling ${target.binary}...`);
+                      const res = await runSignedAgentJob(target.serverId, {
+                        type: 'tool_uninstall',
+                        tool: target.binary as AllowlistedTool,
+                        confirmUnmanaged: !target.managedByReconFlow,
+                        timeoutSec: 90,
+                        onLog: (evt) => appendServerTerminal(target.serverId, target.binary, evt.stream, evt.line, evt.ts),
+                      });
+                      if (res.ok) {
+                        appendServerTerminal(target.serverId, target.binary, 'ok', `Uninstalled ${target.binary}.`, new Date().toISOString(), true);
+                        setToast({ kind: 'ok', message: `Uninstalled ${target.binary}.` });
+                      } else {
+                        setToast({ kind: 'err', message: res.error || `Failed to uninstall ${target.binary}` });
+                      }
+                    } else {
+                      await uninstallServerTool(target.serverId, target.binary, {
+                        confirmUnmanaged: !target.managedByReconFlow,
+                      });
+                    }
+                  } catch (err) {
+                    setToast({ kind: 'err', message: err instanceof Error ? err.message : `Failed to uninstall ${target.binary}` });
+                  } finally {
+                    setBusyTool(null);
+                    setToolStartedAtMs(null);
+                  }
+                }}
+                className="px-3.5 py-1.5 rounded-md bg-[var(--rf-bad)] text-white text-[12px] font-medium hover:brightness-105"
+              >
+                Confirm uninstall
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {pendingCleanupAfterRepair && (
+        <div
+          className="fixed inset-0 z-[65] bg-black/65 flex items-center justify-center p-4"
+          onClick={() => setPendingCleanupAfterRepair(null)}
+          role="dialog"
+          aria-modal="true"
+          aria-label="Clean up legacy tool copies"
+          data-testid="cleanup-legacy-modal"
+        >
+          <div
+            className="w-full max-w-md rounded-lg border border-[var(--rf-line)] bg-[var(--rf-panel)] p-5 space-y-3 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 className="text-[14px] font-semibold text-[var(--rf-fg)]">Standard installs verified</h3>
+            <p className="text-[12px] text-[var(--rf-mut)]">
+              <code className="font-mono text-[var(--rf-fg)]">{pendingCleanupAfterRepair.repaired.join(', ')}</code>{' '}
+              are now installed and verified in standard system/user locations. Would you like to remove the old copies from legacy ReconFlow directories?
+            </p>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setPendingCleanupAfterRepair(null)}
+                className="px-3 py-1.5 rounded-md border border-[var(--rf-line)] text-[12px] text-[var(--rf-mut)] hover:text-[var(--rf-fg)]"
+              >
+                Keep legacy copies
+              </button>
+              <button
+                type="button"
+                data-testid="confirm-cleanup-legacy-btn"
+                onClick={async () => {
+                  const target = pendingCleanupAfterRepair;
+                  setPendingCleanupAfterRepair(null);
+                  setRepairingLegacy(true);
+                  try {
+                    if (isAgent) {
+                      const res = await runSignedAgentJob(target.serverId, {
+                        type: 'tool_repair',
+                        cleanupLegacy: true,
+                        timeoutSec: 180,
+                        onLog: (evt) => appendServerTerminal(target.serverId, 'repair', evt.stream, evt.line, evt.ts),
+                      });
+                      if (res.ok) {
+                        setToast({ kind: 'ok', message: 'Legacy tool copies cleaned up.' });
+                      } else {
+                        setToast({ kind: 'err', message: res.error || 'Cleanup failed' });
+                      }
+                    } else {
+                      await repairServerTools(target.serverId, { cleanupLegacy: true });
+                    }
+                  } catch (err) {
+                    setToast({ kind: 'err', message: err instanceof Error ? err.message : 'Cleanup failed' });
+                  } finally {
+                    setRepairingLegacy(false);
+                  }
+                }}
+                className="px-3.5 py-1.5 rounded-md bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] text-[12px] font-medium hover:brightness-105"
+              >
+                Remove legacy copies
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {uninstallModalCmd && (

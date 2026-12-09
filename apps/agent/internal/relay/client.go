@@ -254,7 +254,7 @@ func (c *Client) handleSignedJob(ctx context.Context, signed *protocol.SignedJob
 		})
 	case "system_info":
 		facts := installer.DetectSystemFacts()
-		facts["tools"] = installer.DetectTools(c.execMgr)
+		facts["tools"] = installer.DetectTools(c.execMgr, c.cfg.StateDir)
 		facts["dependencies"] = installer.DetectDependencies(c.cfg.StateDir)
 		c.sendReliable("result", jobID, map[string]any{
 			"jobId":      jobID,
@@ -263,7 +263,8 @@ func (c *Client) handleSignedJob(ctx context.Context, signed *protocol.SignedJob
 			"data":       facts,
 		})
 	case "tool_install", "tool_update":
-		err := installer.InstallTool(ctx, c.cfg, p.Tool, func(stream, line string) {
+		forceReinstall := p.Type == "tool_update" || p.Reinstall
+		err := installer.InstallTool(ctx, c.cfg, p.Tool, forceReinstall, func(stream, line string) {
 			c.sendReliable("log", jobID, map[string]any{"jobId": jobID, "stream": stream, "line": line})
 		})
 		if err != nil {
@@ -279,7 +280,48 @@ func (c *Client) handleSignedJob(ctx context.Context, signed *protocol.SignedJob
 			"jobId":      jobID,
 			"exitCode":   0,
 			"durationMs": time.Since(started).Milliseconds(),
-			"data":       map[string]any{"tools": installer.DetectTools(c.execMgr)},
+			"data":       map[string]any{"tools": installer.DetectTools(c.execMgr, c.cfg.StateDir)},
+		})
+	case "tool_uninstall":
+		err := installer.UninstallTool(ctx, c.cfg, p.Tool, p.ConfirmUnmanaged, func(stream, line string) {
+			c.sendReliable("log", jobID, map[string]any{"jobId": jobID, "stream": stream, "line": line})
+		})
+		if err != nil {
+			c.sendReliable("result", jobID, map[string]any{
+				"jobId":      jobID,
+				"exitCode":   1,
+				"durationMs": time.Since(started).Milliseconds(),
+				"error":      err.Error(),
+			})
+			return
+		}
+		c.sendReliable("result", jobID, map[string]any{
+			"jobId":      jobID,
+			"exitCode":   0,
+			"durationMs": time.Since(started).Milliseconds(),
+			"data":       map[string]any{"tools": installer.DetectTools(c.execMgr, c.cfg.StateDir)},
+		})
+	case "tool_repair":
+		repaired, err := installer.RepairLegacyTools(ctx, c.cfg, p.CleanupLegacy, func(stream, line string) {
+			c.sendReliable("log", jobID, map[string]any{"jobId": jobID, "stream": stream, "line": line})
+		})
+		if err != nil {
+			c.sendReliable("result", jobID, map[string]any{
+				"jobId":      jobID,
+				"exitCode":   1,
+				"durationMs": time.Since(started).Milliseconds(),
+				"error":      err.Error(),
+			})
+			return
+		}
+		c.sendReliable("result", jobID, map[string]any{
+			"jobId":      jobID,
+			"exitCode":   0,
+			"durationMs": time.Since(started).Milliseconds(),
+			"data": map[string]any{
+				"repaired": repaired,
+				"tools":    installer.DetectTools(c.execMgr, c.cfg.StateDir),
+			},
 		})
 	case "nuclei_templates_update":
 		err := installer.UpdateNucleiTemplates(ctx, c.cfg, func(stream, line string) {

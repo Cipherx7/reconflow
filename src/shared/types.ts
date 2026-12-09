@@ -262,12 +262,17 @@ export interface WorkflowVersionRecord {
 
 export type ServerStatus = 'online' | 'offline' | 'onboarding' | 'needs_attention';
 
+export type ToolInstallScope = 'system' | 'user' | 'legacy';
+
 export interface ToolVersionInfo {
   installed: boolean;
   version: string | null;
   pinnedVersion?: string | null;
   checkedAt: string;
   path?: string;
+  scope?: ToolInstallScope;
+  managedByReconFlow?: boolean;
+  installedAt?: string;
 }
 
 export type PrivilegeLevel = 'root' | 'passwordless_sudo' | 'password_sudo' | 'no_sudo' | 'unknown';
@@ -524,7 +529,7 @@ export interface SudoPromptState {
 }
 
 export interface OnboardingManifest {
-  schemaVersion: 2;
+  schemaVersion: 2 | 3;
   serverName: string;
   host: string;
   username: string;
@@ -539,6 +544,8 @@ export interface OnboardingManifest {
       installed: boolean;
       version: string | null;
       path: string | null;
+      scope?: ToolInstallScope;
+      managedByReconFlow?: boolean;
       installedAt: string;
       method: string;
     }
@@ -627,6 +634,7 @@ export interface NodeRunResult {
   malformedLines?: number;
   error: string | null;
   fixHint: string | null;
+  stderrTail?: string[];
   items: ReconItem[];
   logs: LogEntry[];
 }
@@ -671,12 +679,27 @@ export interface RunRecord {
   failedNodeId?: string | null;
   failedNodeLabel?: string | null;
   failedReason?: string | null;
+  failureReason?: string | null;
   counts?: RunCounts;
   diffCounts?: DiffCounts | null;
   nodeResults: Record<string, NodeRunResult>;
   mergedItems: ReconItem[];
   diff: DiffSummary | null;
   totalDroppedOutOfScope: number;
+}
+
+export interface RunsListFacets {
+  workflows: Array<{ id: string; name: string }>;
+  nodeTypes: Array<{ type: string; label: string }>;
+}
+
+export interface RunsListResponse {
+  runs: RunRecord[];
+  total: number;
+  limit: number;
+  offset: number;
+  hasMore: boolean;
+  facets: RunsListFacets;
 }
 
 export interface WorkflowSummary {

@@ -57,17 +57,22 @@ type Executor struct {
 
 func New(stateDir string) *Executor {
 	home, _ := os.UserHomeDir()
+	// Standard system & user locations come first so normal manual installs always win.
+	// Legacy <stateDir>/bin stays at the end as a temporary fallback until Repair install runs.
 	dirs := []string{
-		filepath.Join(stateDir, "bin"),
 		"/usr/local/bin",
 		"/usr/local/go/bin",
-		"/usr/bin",
 	}
 	if home != "" {
-		dirs = append([]string{
+		dirs = append(dirs,
 			filepath.Join(home, "go", "bin"),
 			filepath.Join(home, ".local", "bin"),
-		}, dirs...)
+			filepath.Join(home, ".local", "go", "bin"),
+		)
+	}
+	dirs = append(dirs, "/usr/bin", "/bin")
+	if stateDir != "" {
+		dirs = append(dirs, filepath.Join(stateDir, "bin"))
 	}
 	return &Executor{
 		stateDir: stateDir,
@@ -305,11 +310,9 @@ func (e *Executor) CancelJob(jobID string) bool {
 
 func (e *Executor) buildSafeEnv() []string {
 	pathVal := strings.Join(e.binDirs, ":")
-	home := filepath.Join(e.stateDir, "home")
-	if e.stateDir == "" {
-		home, _ = os.UserHomeDir()
-	} else {
-		_ = os.MkdirAll(home, 0o755)
+	home, _ := os.UserHomeDir()
+	if home == "" {
+		home = e.stateDir
 	}
 	env := []string{
 		"PATH=" + pathVal,

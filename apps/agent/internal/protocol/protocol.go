@@ -48,11 +48,14 @@ type JobPayload struct {
 	WorkflowID     string            `json:"workflowId,omitempty"`
 	RunID          string            `json:"runId,omitempty"`
 	NodeID         string            `json:"nodeId,omitempty"`
-	CancelJobID    string            `json:"cancelJobId,omitempty"`
-	TargetVersion  string            `json:"targetVersion,omitempty"`
-	Nonce          string            `json:"nonce"`
-	IssuedAt       string            `json:"issuedAt"`
-	ExpiresAt      string            `json:"expiresAt"`
+	CancelJobID      string            `json:"cancelJobId,omitempty"`
+	TargetVersion    string            `json:"targetVersion,omitempty"`
+	Reinstall        bool              `json:"reinstall,omitempty"`
+	ConfirmUnmanaged bool              `json:"confirmUnmanaged,omitempty"`
+	CleanupLegacy    bool              `json:"cleanupLegacy,omitempty"`
+	Nonce            string            `json:"nonce"`
+	IssuedAt         string            `json:"issuedAt"`
+	ExpiresAt        string            `json:"expiresAt"`
 }
 
 type ScheduleGrantPayload struct {
@@ -161,13 +164,16 @@ func (s *SignedJob) UnmarshalJSON(data []byte) error {
 			p.Args = list
 		} else if strings.HasPrefix(trimmedArgs, "{") {
 			var obj struct {
-				Args           []string `json:"args"`
-				StdinLines     []string `json:"stdinLines"`
-				TimeoutSec     int      `json:"timeoutSec"`
-				MaxOutputBytes int64    `json:"maxOutputBytes"`
-				Target         string   `json:"target"`
-				TargetJobID    string   `json:"targetJobId"`
-				Version        string   `json:"version"`
+				Args             []string `json:"args"`
+				StdinLines       []string `json:"stdinLines"`
+				TimeoutSec       int      `json:"timeoutSec"`
+				MaxOutputBytes   int64    `json:"maxOutputBytes"`
+				Target           string   `json:"target"`
+				TargetJobID      string   `json:"targetJobId"`
+				Version          string   `json:"version"`
+				Reinstall        bool     `json:"reinstall"`
+				ConfirmUnmanaged bool     `json:"confirmUnmanaged"`
+				CleanupLegacy    bool     `json:"cleanupLegacy"`
 			}
 			if err := json.Unmarshal(raw.Args, &obj); err != nil {
 				return err
@@ -192,6 +198,15 @@ func (s *SignedJob) UnmarshalJSON(data []byte) error {
 			}
 			if obj.Version != "" && p.TargetVersion == "" {
 				p.TargetVersion = obj.Version
+			}
+			if obj.Reinstall {
+				p.Reinstall = true
+			}
+			if obj.ConfirmUnmanaged {
+				p.ConfirmUnmanaged = true
+			}
+			if obj.CleanupLegacy {
+				p.CleanupLegacy = true
 			}
 		}
 	}

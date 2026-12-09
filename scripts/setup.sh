@@ -917,6 +917,33 @@ if [ "$COMPOSE_AVAILABLE" = "true" ] && [ "$DAEMON_RUNNING" = "true" ]; then
 
     info_msg "Launching containers (${START_CMD})..."
     if [ "$DB_CHOICE" = "1" ]; then
+      # Start bundled PostgreSQL first so we can verify/sync the DB user password if an existing
+      # `reconflow-pgdata` Docker volume was initialized earlier with a different POSTGRES_PASSWORD.
+      docker compose --env-file "$OUT_FILE" up -d postgres
+
+      info_msg "Waiting for bundled PostgreSQL to accept connections..."
+      PG_ATTEMPTS=0
+      PG_READY="false"
+      while [ "$PG_ATTEMPTS" -lt 20 ]; do
+        if docker compose --env-file "$OUT_FILE" exec -T postgres pg_isready -U reconflow -d reconflow >/dev/null 2>&1; then
+          PG_READY="true"
+          break
+        fi
+        PG_ATTEMPTS=$((PG_ATTEMPTS + 1))
+        sleep 2
+      done
+
+      if [ "$PG_READY" = "true" ]; then
+        # Sync the PostgreSQL role password via local Unix socket (trust auth inside container)
+        # using a safe psql variable so existing volumes never fail with SQLSTATE 28P01.
+        if docker compose --env-file "$OUT_FILE" exec -T -e "SYNC_PG_PASS=${POSTGRES_PASSWORD}" postgres \
+          sh -c 'psql -v ON_ERROR_STOP=1 -U "${POSTGRES_USER:-reconflow}" -d "${POSTGRES_DB:-reconflow}" -v pw="$SYNC_PG_PASS" -c "ALTER USER \"${POSTGRES_USER:-reconflow}\" WITH PASSWORD :'\''pw'\'';" >/dev/null'; then
+          ok_msg "Verified PostgreSQL role password matches ${OUT_FILE}."
+        else
+          warn_msg "Could not auto-sync PostgreSQL role password (continuing startup)."
+        fi
+      fi
+
       docker compose --env-file "$OUT_FILE" up -d --build
     elif [ -n "$COMPOSE_PROFILES" ]; then
       docker compose --env-file "$OUT_FILE" up -d --build --no-deps reconflow "$COMPOSE_PROFILES"

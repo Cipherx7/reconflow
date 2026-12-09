@@ -358,6 +358,9 @@ interface ReconStoreState {
       stdinLines?: string[];
       timeoutSec?: number;
       targetVersion?: string;
+      reinstall?: boolean;
+      confirmUnmanaged?: boolean;
+      cleanupLegacy?: boolean;
       onStart?: (evt: { jobId: string; agentOnline: boolean; ts: string }) => void;
       onAck?: (evt: { jobId: string; seq: number; ts: string }) => void;
       onLog?: (evt: { jobId: string; stream: 'stdout' | 'stderr'; line: string; ts: string }) => void;
@@ -415,6 +418,8 @@ interface ReconStoreState {
   restoreWorkflowVersion: (workflowId: string, versionId: string) => Promise<void>;
   duplicateWorkflowFromVersion: (workflowId: string, versionId: string) => Promise<WorkflowGraph | null>;
   runWorkflowById: (workflowId: string, opts?: { skipNextScheduledRun?: boolean }) => Promise<void>;
+  rerunHistoricalRun: (run: RunRecord) => Promise<RunRecord | null>;
+  fetchFilteredRuns: (queryString: string) => Promise<import('../shared/types').RunsListResponse>;
   pauseRunById: (runId: string) => Promise<void>;
   resumeRunById: (runId: string) => Promise<void>;
   stopRunById: (runId: string, opts?: { force?: boolean }) => Promise<void>;
@@ -514,7 +519,9 @@ interface ReconStoreState {
   fetchManualSetupScript: (serverId: string, mode?: OnboardingMode) => Promise<string>;
   startOnboarding: (serverId: string, fromStepIndex?: number) => Promise<void>;
   checkServerTools: (serverId: string) => Promise<void>;
-  updateServerTool: (serverId: string, binary: string) => Promise<void>;
+  updateServerTool: (serverId: string, binary: string, opts?: { reinstall?: boolean }) => Promise<void>;
+  uninstallServerTool: (serverId: string, binary: string, opts?: { confirmUnmanaged?: boolean }) => Promise<void>;
+  repairServerTools: (serverId: string, opts?: { cleanupLegacy?: boolean }) => Promise<{ repaired: string[]; cleanedLegacy: boolean }>;
   fetchToolHelp: (serverId: string, binary: string) => Promise<{ binary: string; exitCode: number; output: string }>;
 
   // Settings (autosaved)
@@ -2527,6 +2534,55 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
       }
     },
 
+    rerunHistoricalRun: async (sourceRun) => {
+      if (sourceRun.status === 'running' || sourceRun.status === 'queued') {
+        showToast('info', 'This run is still in progress. Wait for it to finish before re-running.');
+        return null;
+      }
+      if (!get().backendAvailable) {
+        showToast('err', 'Backend is unavailable — cannot start a re-run right now.');
+        return null;
+      }
+      try {
+        const wf = get().workflows.find((w) => w.id === sourceRun.workflowId);
+        const snap = sourceRun.graphSnapshot ?? wf;
+        const allServerIds = snap
+          ? snap.nodes.map((n) => n.data.serverId).filter((id): id is string => Boolean(id))
+          : [];
+        const sshServerIds = allServerIds.filter((id) => {
+          const srv = get().servers.find((s) => s.id === id);
+          return !srv || srv.connectionType !== 'agent';
+        });
+        const ephemeralServerSecrets = sshServerIds.length > 0 ? await decryptEphemeralSecretsForServers(sshServerIds) : {};
+        const res = await apiFetch<{ run: RunRecord }>(
+          `/api/runs/${encodeURIComponent(sourceRun.id)}/rerun`,
+          {
+            method: 'POST',
+            body: JSON.stringify({ ephemeralServerSecrets }),
+          },
+          getAuth(),
+        );
+        set({
+          runs: [res.run, ...get().runs.filter((r) => r.id !== res.run.id)],
+        });
+        if (get().workflow?.id === res.run.workflowId) {
+          set({ activeRun: res.run });
+          attachRunStream(res.run.id);
+        }
+        const verSuffix = res.run.versionNumber ? ` (v${res.run.versionNumber})` : '';
+        showToast('ok', `Re-ran "${res.run.workflowName}"${verSuffix}`);
+        return res.run;
+      } catch (err) {
+        showToast('err', err instanceof Error ? err.message : 'Unable to re-run workflow');
+        return null;
+      }
+    },
+
+    fetchFilteredRuns: async (queryString) => {
+      const qs = queryString ? `?${queryString}` : '';
+      return apiFetch<import('../shared/types').RunsListResponse>(`/api/runs${qs}`, {}, getAuth());
+    },
+
     pauseRunById: async (runId) => {
       if (!get().backendAvailable) return;
       await apiFetch(`/api/runs/${encodeURIComponent(runId)}/pause`, { method: 'POST' }, getAuth());
@@ -3397,7 +3453,7 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
       showToast('ok', `Verified tool versions on ${res.server.name}`);
     },
 
-    updateServerTool: async (serverId, binary) => {
+    updateServerTool: async (serverId, binary, opts) => {
       if (!get().backendAvailable) {
         showToast(
           'info',
@@ -3408,11 +3464,67 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
       const ephMap = await decryptEphemeralSecretsForServers([serverId]);
       const res = await apiFetch<{ server: ServerRecord }>(
         `/api/servers/${encodeURIComponent(serverId)}/update-tool`,
-        { method: 'POST', body: JSON.stringify({ binary, ephemeralSecrets: ephMap[serverId] }) },
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            binary,
+            reinstall: Boolean(opts?.reinstall),
+            ephemeralSecrets: ephMap[serverId],
+          }),
+        },
         getAuth(),
       );
       set({ servers: get().servers.map((s) => (s.id === serverId ? res.server : s)) });
-      showToast('ok', `Installed / updated ${binary} on ${res.server.name}`);
+      showToast('ok', `${opts?.reinstall ? 'Reinstalled' : 'Installed / updated'} ${binary} on ${res.server.name}`);
+    },
+
+    uninstallServerTool: async (serverId, binary, opts) => {
+      if (!get().backendAvailable) {
+        showToast('info', 'Remote tool management requires a ReconFlow Node backend.');
+        return;
+      }
+      const ephMap = await decryptEphemeralSecretsForServers([serverId]);
+      const res = await apiFetch<{ server: ServerRecord }>(
+        `/api/servers/${encodeURIComponent(serverId)}/uninstall-tool`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            binary,
+            confirmUnmanaged: Boolean(opts?.confirmUnmanaged),
+            ephemeralSecrets: ephMap[serverId],
+          }),
+        },
+        getAuth(),
+      );
+      set({ servers: get().servers.map((s) => (s.id === serverId ? res.server : s)) });
+      showToast('ok', `Uninstalled ${binary} from ${res.server.name}`);
+    },
+
+    repairServerTools: async (serverId, opts) => {
+      if (!get().backendAvailable) {
+        showToast('info', 'Remote tool repair requires a ReconFlow Node backend.');
+        return { repaired: [], cleanedLegacy: false };
+      }
+      const ephMap = await decryptEphemeralSecretsForServers([serverId]);
+      const res = await apiFetch<{ server: ServerRecord; repaired: string[]; cleanedLegacy: boolean }>(
+        `/api/servers/${encodeURIComponent(serverId)}/repair-tools`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            cleanupLegacy: Boolean(opts?.cleanupLegacy),
+            ephemeralSecrets: ephMap[serverId],
+          }),
+        },
+        getAuth(),
+      );
+      set({ servers: get().servers.map((s) => (s.id === serverId ? res.server : s)) });
+      showToast(
+        'ok',
+        res.repaired.length > 0
+          ? `Repaired ${res.repaired.length} tool(s) into standard locations on ${res.server.name}.`
+          : `No legacy tool installations required repair on ${res.server.name}.`,
+      );
+      return { repaired: res.repaired, cleanedLegacy: res.cleanedLegacy };
     },
 
     fetchToolHelp: async (serverId, binary) => {
@@ -3598,24 +3710,39 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
       const now = Date.now();
       const jobArgs: Record<string, unknown> =
         spec.type === 'tool_install' || spec.type === 'tool_update'
-          ? { target: spec.tool ?? 'subfinder', upgrade: spec.type === 'tool_update' }
-          : spec.type === 'agent_update'
+          ? {
+              target: spec.tool ?? 'subfinder',
+              upgrade: spec.type === 'tool_update',
+              ...(spec.reinstall ? { reinstall: true } : {}),
+            }
+          : spec.type === 'tool_uninstall'
             ? {
-                version: spec.targetVersion ?? get().runtimeConfig?.latestAgentVersion ?? '0.1.0',
-                checksumsUrl: `${(get().runtimeConfig?.agentReleaseBaseUrl || (typeof window !== 'undefined' ? `${window.location.origin}/downloads/agent` : '')).replace(/\/+$/, '')}/agent-v${spec.targetVersion ?? get().runtimeConfig?.latestAgentVersion ?? '0.1.0'}/SHA256SUMS`,
+                target: spec.tool ?? 'subfinder',
+                confirmUnmanaged: Boolean(spec.confirmUnmanaged),
               }
-            : spec.type === 'tool_run'
+            : spec.type === 'tool_repair'
               ? {
-                  targets: [],
-                  args: spec.args ?? [],
-                  ...(spec.stdinLines ? { stdinLines: spec.stdinLines } : {}),
-                  timeoutSec: spec.timeoutSec ?? 180,
-                  maxOutputBytes: 25 * 1024 * 1024,
+                  cleanupLegacy: Boolean(spec.cleanupLegacy),
                 }
-              : {};
+              : spec.type === 'agent_update'
+                ? {
+                    version: spec.targetVersion ?? get().runtimeConfig?.latestAgentVersion ?? '0.1.0',
+                    checksumsUrl: `${(get().runtimeConfig?.agentReleaseBaseUrl || (typeof window !== 'undefined' ? `${window.location.origin}/downloads/agent` : '')).replace(/\/+$/, '')}/agent-v${spec.targetVersion ?? get().runtimeConfig?.latestAgentVersion ?? '0.1.0'}/SHA256SUMS`,
+                  }
+                : spec.type === 'tool_run'
+                  ? {
+                      targets: [],
+                      args: spec.args ?? [],
+                      ...(spec.stdinLines ? { stdinLines: spec.stdinLines } : {}),
+                      timeoutSec: spec.timeoutSec ?? 180,
+                      maxOutputBytes: 25 * 1024 * 1024,
+                    }
+                  : {};
       const isLongInstall =
         spec.type === 'tool_install' ||
         spec.type === 'tool_update' ||
+        spec.type === 'tool_uninstall' ||
+        spec.type === 'tool_repair' ||
         spec.type === 'nuclei_templates_update';
       const ttlMs = isLongInstall ? 9 * 60 * 1000 : 5 * 60 * 1000;
       const jobPayload = {

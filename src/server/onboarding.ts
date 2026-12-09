@@ -6,6 +6,7 @@ import {
   buildPathPrefix,
   buildPrereqInstallCommands,
   buildToolInstallScript,
+  buildToolUninstallScript,
   DEFAULT_SELECTED_TOOL_IDS,
   evaluateStepOutcome,
   MIN_DISK_FREE_MB,
@@ -14,6 +15,11 @@ import {
   SELECTABLE_TOOLS,
   type SelectableToolInfo,
 } from '../shared/onboardingLogic';
+import {
+  classifyToolInstallScope,
+  evaluateToolUninstallSafety,
+  planRepairInstall,
+} from '../shared/toolInstallPaths';
 import type {
   ConnectionProbeReport,
   OnboardingManifest,
@@ -241,26 +247,29 @@ export async function runPreflightCheck(params: {
     'done',
     'if [ -x /usr/local/go/bin/go ]; then echo "CMD:go=$(/usr/local/go/bin/go version 2>&1)"; elif [ -x "$HOME/.local/go/bin/go" ]; then echo "CMD:go=$("$HOME/.local/go/bin/go" version 2>&1)"; elif command -v go >/dev/null 2>&1; then echo "CMD:go=$(go version 2>&1)"; else echo "CMD:go=missing"; fi',
     'for b in subfinder amass gau nuclei; do',
-    '  P=""; [ -x "$HOME/go/bin/$b" ] && P="$HOME/go/bin/$b" || P=$(command -v "$b" 2>/dev/null || true)',
+    '  P=$(command -v "$b" 2>/dev/null || true)',
     '  if [ -n "$P" ]; then',
     '    FLAG="-version"; [ "$b" = "gau" ] && FLAG="--version"',
-    '    V=$("$P" "$FLAG" 2>&1 | head -n 3 | tr "\\n" " ")',
+    '    V=$(NO_COLOR=1 "$P" "$FLAG" </dev/null 2>&1 | head -n 3 | tr "\\n" " ")',
     '    echo "TOOL:${b}=${V}|${P}"',
     '  else',
     '    echo "TOOL:${b}=missing"',
     '  fi',
     'done',
-    'if [ -x "$HOME/go/bin/httpx" ]; then',
-    '  HV=$("$HOME/go/bin/httpx" -version 2>&1 | head -n 4 | tr "\\n" " ")',
-    '  if echo "$HV" | grep -qi "projectdiscovery"; then echo "TOOL:httpx=${HV}|$HOME/go/bin/httpx"; else echo "TOOL:httpx=missing"; fi',
-    'else',
-    '  echo "TOOL:httpx=missing"',
-    'fi',
+    'HTTPX_P=""; HTTPX_V=""',
+    'for C in /usr/local/bin/httpx "$HOME/go/bin/httpx" "$HOME/.local/bin/httpx" $(command -v httpx 2>/dev/null || true); do',
+    '  [ -x "$C" ] || continue',
+    '  HV=$(NO_COLOR=1 "$C" -version </dev/null 2>&1; NO_COLOR=1 "$C" -h </dev/null 2>&1 | head -n 12)',
+    '  if printf "%s" "$HV" | grep -qiE "projectdiscovery|-status-code"; then',
+    '    HTTPX_P="$C"; HTTPX_V=$(printf "%s" "$HV" | head -n 4 | tr "\\n" " "); break',
+    '  fi',
+    'done',
+    'if [ -n "$HTTPX_P" ]; then echo "TOOL:httpx=${HTTPX_V}|${HTTPX_P}"; else echo "TOOL:httpx=missing"; fi',
     'for b in dnsrecon theHarvester; do',
-    '  P=""; [ -x "$HOME/reconflow/bin/$b" ] && P="$HOME/reconflow/bin/$b" || P=$(command -v "$b" 2>/dev/null || true)',
+    '  P=$(command -v "$b" 2>/dev/null || true)',
     '  if [ -n "$P" ]; then',
     '    FLAG="--version"; [ "$b" = "theHarvester" ] && FLAG="-h"',
-    '    V=$("$P" "$FLAG" 2>&1 | head -n 4 | tr "\\n" " ")',
+    '    V=$(NO_COLOR=1 "$P" "$FLAG" </dev/null 2>&1 | head -n 4 | tr "\\n" " ")',
     '    echo "TOOL:${b}=${V}|${P}"',
     '  else',
     '    echo "TOOL:${b}=missing"',
@@ -369,11 +378,16 @@ export async function runPreflightCheck(params: {
     const selected = selectedTools.includes(toolMeta.id);
     const forceUpgrade = upgradeTools.includes(toolMeta.id);
 
+    const existing = server.tools[toolMeta.binary];
+    const resolvedPath = found?.path ?? undefined;
     updatedTools[toolMeta.binary] = {
       installed,
       version: ver,
       checkedAt: new Date().toISOString(),
-      path: found?.path ?? undefined,
+      path: resolvedPath,
+      scope: resolvedPath ? classifyToolInstallScope(resolvedPath) : undefined,
+      managedByReconFlow: existing?.managedByReconFlow ?? false,
+      installedAt: existing?.installedAt,
     };
 
     items.push({
@@ -422,18 +436,28 @@ export async function ensureToolInstalled(params: {
   transport: ExecutionTransport;
   onLog: (level: 'install' | 'cmd' | 'stdout' | 'stderr' | 'ok' | 'err', msg: string) => void;
   forceUpdate?: boolean;
+  reinstall?: boolean;
+  mode?: OnboardingMode;
+  sudoPassword?: string;
   signal?: AbortSignal;
 }): Promise<ToolVersionInfo> {
-  const { workspaceId, server, secrets, tool, transport, onLog, forceUpdate, signal } = params;
+  const { workspaceId, server, secrets, tool, transport, onLog, forceUpdate, reinstall, sudoPassword, signal } = params;
+  const effectiveMode: OnboardingMode =
+    params.mode ?? (server.hasSudo || server.username === 'root' ? 'full' : 'user_only');
+  const useSudo = effectiveMode === 'full' && server.username !== 'root';
 
-  if (!forceUpdate) {
+  if (!forceUpdate && !reinstall) {
     const check = await transport.checkTool(server, secrets, tool);
     if (check.installed && check.version) {
+      const existing = server.tools[tool.binary];
       const info: ToolVersionInfo = {
         installed: true,
         version: check.version,
         checkedAt: new Date().toISOString(),
         path: check.path,
+        scope: check.scope ?? classifyToolInstallScope(check.path),
+        managedByReconFlow: existing?.managedByReconFlow ?? false,
+        installedAt: existing?.installedAt,
       };
       const freshServer = db.getServer(workspaceId, server.id) ?? server;
       db.updateServerRuntime(workspaceId, server.id, {
@@ -445,18 +469,27 @@ export async function ensureToolInstalled(params: {
   }
 
   const toolId = tool.binary as SelectableToolInfo['id'];
-  const plan = buildToolInstallScript(toolId);
-  onLog('install', `Installing ${tool.binary} on ${server.name}...`);
+  const plan = buildToolInstallScript(toolId, { mode: effectiveMode, useSudo });
+  const nowIso = new Date().toISOString();
+  onLog(
+    'install',
+    `${reinstall ? 'Reinstalling' : forceUpdate ? 'Updating' : 'Installing'} ${tool.binary} into standard ${plan.scope} location (${plan.expectedBinaryPath}) on ${server.name}...`,
+  );
 
   const attempts: Array<{ label: string; script: string }> = [
     { label: 'official install recipe', script: plan.primaryScript },
     ...(plan.fallbackScript ? [{ label: 'GitHub release archive fallback', script: plan.fallbackScript }] : []),
   ];
 
+  const sudoStdin = useSudo && sudoPassword ? `${sudoPassword}\n${sudoPassword}\n${sudoPassword}\n` : undefined;
+  const redactSecrets = sudoPassword ? [sudoPassword] : [];
+
   let lastError = 'All install methods failed.';
   for (const attempt of attempts) {
     onLog('cmd', `$ [${attempt.label}] ${tool.binary}`);
     const res = await transport.execScript(server, secrets, attempt.script, {
+      stdinData: sudoStdin,
+      redactSecrets,
       timeoutMs: 600_000,
       onStdout: (line) => onLog('stdout', line),
       onStderr: (line) => onLog('stderr', line),
@@ -465,6 +498,7 @@ export async function ensureToolInstalled(params: {
     if (res.exitCode === 0) {
       const verify = await transport.execScript(server, secrets, plan.verifyScript, {
         timeoutMs: 30_000,
+        redactSecrets,
         onStdout: (line) => onLog('stdout', line),
         onStderr: (line) => onLog('stderr', line),
         signal,
@@ -474,19 +508,23 @@ export async function ensureToolInstalled(params: {
           transport.mode === 'mock'
             ? MOCK_TOOL_VERSIONS[tool.binary] ?? 'v2.0.0'
             : extractVersion(`${verify.stdout}\n${verify.stderr}`, tool.versionRegex) ?? 'installed';
+        const resolvedPath = plan.expectedBinaryPath.replace('$HOME', `/home/${server.username}`);
         const info: ToolVersionInfo = {
           installed: true,
           version,
-          checkedAt: new Date().toISOString(),
-          path: plan.expectedBinaryPath.replace('$HOME', `/home/${server.username}`),
+          checkedAt: nowIso,
+          installedAt: nowIso,
+          path: resolvedPath,
+          scope: classifyToolInstallScope(resolvedPath),
+          managedByReconFlow: true,
         };
         const freshServer = db.getServer(workspaceId, server.id) ?? server;
         db.updateServerRuntime(workspaceId, server.id, {
           tools: { ...freshServer.tools, [tool.binary]: info },
           status: 'online',
-          lastSeenAt: new Date().toISOString(),
+          lastSeenAt: nowIso,
         });
-        onLog('ok', `${tool.binary} ${info.version} verified and cached on ${server.name}.`);
+        onLog('ok', `${tool.binary} ${info.version} verified at ${resolvedPath} (${info.scope}) on ${server.name}.`);
         return info;
       }
       lastError = `Verification failed (exit ${verify.exitCode}): ${verify.stderr || verify.stdout}`;
@@ -518,11 +556,11 @@ function buildInstallSteps(params: {
     id: 'prereqs',
     stage: 'E',
     index: idx++,
-    title: mode === 'full' ? 'Install system prerequisites' : 'Prepare user-local workspace directories',
+    title: mode === 'full' ? 'Install system prerequisites' : 'Prepare standard user directories',
     why:
       mode === 'full'
-        ? 'Installs curl, git, unzip, jq, build-essential, and CA certificates required to fetch and compile tools.'
-        : 'Creates ~/reconflow and ~/go/bin in your home directory without requiring root privileges.',
+        ? 'Installs curl, git, unzip, jq, build-essential, and CA certificates, plus ReconFlow metadata directories (tools install into /usr/local/bin and /opt).'
+        : 'Creates standard user directories (~/go/bin, ~/.local/bin, ~/.local/share) and ReconFlow metadata folders without requiring root privileges.',
     status: 'pending',
     durationMs: null,
     summary: 'Waiting',
@@ -530,7 +568,7 @@ function buildInstallSteps(params: {
     manualCommand:
       mode === 'full'
         ? prereqCmds.displayCommand.replaceAll("sudo -S -p '' ", 'sudo ')
-        : 'mkdir -p "$HOME/reconflow/runs" "$HOME/reconflow/wordlists" "$HOME/reconflow/configs" "$HOME/reconflow/bin" "$HOME/reconflow/tools" "$HOME/go/bin" && chmod 700 "$HOME/reconflow/configs"',
+        : 'mkdir -p "$HOME/reconflow/runs" "$HOME/reconflow/wordlists" "$HOME/reconflow/configs" "$HOME/go/bin" "$HOME/.local/bin" "$HOME/.local/share" && chmod 700 "$HOME/reconflow/configs"',
     canSkip: false,
   });
 
@@ -544,7 +582,10 @@ function buildInstallSteps(params: {
       stage: 'F',
       index: idx++,
       title: 'Install Go toolchain (official go.dev tarball)',
-      why: 'Downloads the latest stable Go release, verifies its SHA-256 checksum, extracts cleanly, and configures PATH.',
+      why:
+        mode === 'full'
+          ? 'Downloads the latest stable Go release into /usr/local/go, verifies SHA-256, and registers /etc/profile.d/go.sh.'
+          : 'Downloads the latest stable Go release into ~/.local/go, verifies SHA-256, and adds ~/.local/go/bin, ~/go/bin, and ~/.local/bin to ~/.profile and ~/.bashrc.',
       toolId: 'go',
       dependsOn: ['prereqs'],
       status: 'pending',
@@ -561,14 +602,14 @@ function buildInstallSteps(params: {
     if (toolId === 'go') continue;
     const meta = SELECTABLE_TOOLS.find((t) => t.id === toolId);
     if (!meta) continue;
-    const plan = buildToolInstallScript(toolId);
+    const plan = buildToolInstallScript(toolId, { mode, useSudo });
     const deps = meta.category === 'go_tool' ? ['prereqs', 'go'] : ['prereqs'];
     steps.push({
       id: `tool_${toolId}`,
       stage: 'G',
       index: idx++,
-      title: `Install ${meta.label}`,
-      why: meta.purpose,
+      title: `Install ${meta.label} (${plan.scope})`,
+      why: `${meta.purpose} Installed to ${plan.expectedBinaryPath}.`,
       toolId,
       dependsOn: deps,
       status: 'pending',
@@ -576,7 +617,7 @@ function buildInstallSteps(params: {
       durationMs: null,
       summary: 'Waiting',
       logs: [],
-      manualCommand: `${plan.primaryScript}\n${plan.verifyScript}`,
+      manualCommand: `${plan.primaryScript.replaceAll("sudo -S -p '' ", 'sudo ')}\n${plan.verifyScript}`,
       canSkip: true,
     });
   }
@@ -1050,13 +1091,20 @@ async function executeOnboardingPipeline(
       let verifyFailureReason: string | undefined;
 
       try {
-        // ---- Stage E: Prerequisites & workspace directories ----
+        // ---- Stage E: Prerequisites & metadata directories (no tool binaries under ~/reconflow) ----
         if (step.id === 'prereqs') {
-          const dirScript = [
-            'set -eu',
-            'mkdir -p "$HOME/reconflow/runs" "$HOME/reconflow/wordlists" "$HOME/reconflow/configs" "$HOME/reconflow/bin" "$HOME/reconflow/tools" "$HOME/go/bin"',
-            'chmod 700 "$HOME/reconflow/configs"',
-          ].join('\n');
+          const dirScript =
+            mode === 'full'
+              ? [
+                  'set -eu',
+                  'mkdir -p "$HOME/reconflow/runs" "$HOME/reconflow/wordlists" "$HOME/reconflow/configs"',
+                  'chmod 700 "$HOME/reconflow/configs"',
+                ].join('\n')
+              : [
+                  'set -eu',
+                  'mkdir -p "$HOME/reconflow/runs" "$HOME/reconflow/wordlists" "$HOME/reconflow/configs" "$HOME/go/bin" "$HOME/.local/bin" "$HOME/.local/share"',
+                  'chmod 700 "$HOME/reconflow/configs"',
+                ].join('\n');
 
           if (mode === 'full') {
             const prereq = buildPrereqInstallCommands({ packageManager, useSudo });
@@ -1088,14 +1136,14 @@ async function executeOnboardingPipeline(
               const verifyRes = await transport.execScript(
                 server,
                 secrets,
-                'command -v curl >/dev/null && command -v git >/dev/null && command -v unzip >/dev/null && command -v jq >/dev/null && test -d "$HOME/reconflow/bin"',
+                'command -v curl >/dev/null && command -v git >/dev/null && command -v unzip >/dev/null && command -v jq >/dev/null && test -d "$HOME/reconflow/runs"',
                 { timeoutMs: 20_000, redactSecrets: secretsToScrub },
               );
               verifyPassed = verifyRes.exitCode === 0;
               if (!verifyPassed) {
                 verifyFailureReason = 'One or more base packages (curl, git, unzip, jq) are still missing on PATH after install.';
               } else {
-                step.summary = 'Base packages & ~/reconflow workspace verified';
+                step.summary = 'Base packages & ReconFlow metadata directory verified';
               }
             }
           } else {
@@ -1109,8 +1157,8 @@ async function executeOnboardingPipeline(
             verifyPassed = exitCode === 0;
             step.summary =
               preflight.missingSystemPackages.length > 0
-                ? `Workspace ready (missing admin packages: ${preflight.missingSystemPackages.join(', ')})`
-                : 'User-local workspace directories ready';
+                ? `Standard user directories ready (missing admin packages: ${preflight.missingSystemPackages.join(', ')})`
+                : 'Standard user directories (~/go/bin, ~/.local/bin, ~/.local/share) ready';
           }
         }
         // ---- Stage F: Install Go ----
@@ -1173,28 +1221,39 @@ async function executeOnboardingPipeline(
             step.exitCode = 0;
             step.verified = true;
             step.durationMs = Date.now() - t0;
-            step.summary = `Already installed (${pfItem.currentVersion ?? 'installed'}) — skipped`;
+            const existingPath = pfItem.path ?? undefined;
+            const existingScope = classifyToolInstallScope(existingPath);
+            step.summary = `Already installed (${pfItem.currentVersion ?? 'installed'}) at ${existingPath ?? 'PATH'} [${existingScope}] — reused`;
             installedMethods[meta.binary] = 'existing';
             verifiedTools[meta.binary] = {
               installed: true,
               version: pfItem.currentVersion ?? 'installed',
               checkedAt: new Date().toISOString(),
-              path: pfItem.path ?? undefined,
+              path: existingPath,
+              scope: existingScope,
+              managedByReconFlow: server.tools[meta.binary]?.managedByReconFlow ?? false,
+              installedAt: server.tools[meta.binary]?.installedAt,
             };
-            pushLog(`${meta.binary} ${pfItem.currentVersion ?? ''} is already installed; keeping existing binary (idempotent).`);
+            pushLog(`${meta.binary} ${pfItem.currentVersion ?? ''} is already installed at ${existingPath ?? 'PATH'}; reusing without duplicating.`);
             emitSession(session);
             continue;
           }
 
-          const plan = buildToolInstallScript(toolId);
+          const plan = buildToolInstallScript(toolId, { mode, useSudo });
           step.phase = meta.category === 'go_tool' ? 'compiling' : 'downloading';
           step.summary = meta.compileWarning
-            ? `Compiling ${meta.binary} (can take 1–4 min)...`
-            : `Installing ${meta.binary} via uv...`;
+            ? `Compiling ${meta.binary} into ${plan.expectedBinaryPath} (can take 1–4 min)...`
+            : `Installing ${meta.binary} via uv into ${plan.expectedBinaryPath}...`;
           emitSession(session);
+
+          const sudoStdin =
+            useSudo && sudoPassword
+              ? `${sudoPassword}\n${sudoPassword}\n${sudoPassword}\n${sudoPassword}\n`
+              : undefined;
 
           let methodUsed = meta.category === 'go_tool' ? 'go_install' : 'uv_sync';
           let res = await transport.execScript(server, secrets, plan.primaryScript, {
+            stdinData: sudoStdin,
             timeoutMs: 600_000,
             redactSecrets: secretsToScrub,
             onStdout: (l) => pushLog(l, false),
@@ -1209,6 +1268,7 @@ async function executeOnboardingPipeline(
             emitSession(session);
             methodUsed = 'github_release';
             res = await transport.execScript(server, secrets, plan.fallbackScript, {
+              stdinData: sudoStdin,
               timeoutMs: 300_000,
               redactSecrets: secretsToScrub,
               onStdout: (l) => pushLog(l, false),
@@ -1219,7 +1279,7 @@ async function executeOnboardingPipeline(
 
           if (exitCode === 0) {
             step.phase = 'verifying';
-            step.summary = `Verifying ${meta.binary}...`;
+            step.summary = `Verifying ${meta.binary} in a fresh session...`;
             emitSession(session);
             const verRes = await transport.execScript(server, secrets, plan.verifyScript, {
               timeoutMs: 30_000,
@@ -1235,19 +1295,24 @@ async function executeOnboardingPipeline(
 
             if (verRes.exitCode === 0 && parsedVer) {
               verifyPassed = true;
+              const nowIso = new Date().toISOString();
+              const resolvedPath = plan.expectedBinaryPath.replace('$HOME', `/home/${server.username}`);
               installedMethods[meta.binary] = methodUsed;
               verifiedTools[meta.binary] = {
                 installed: true,
                 version: parsedVer,
-                checkedAt: new Date().toISOString(),
-                path: plan.expectedBinaryPath.replace('$HOME', `/home/${server.username}`),
+                checkedAt: nowIso,
+                installedAt: nowIso,
+                path: resolvedPath,
+                scope: classifyToolInstallScope(resolvedPath),
+                managedByReconFlow: true,
               };
-              step.summary = `${meta.binary} ${parsedVer} verified (${methodUsed.replace('_', ' ')})`;
+              step.summary = `${meta.binary} ${parsedVer} verified at ${resolvedPath} (${plan.scope})`;
             } else {
               verifyPassed = false;
               verifyFailureReason =
                 toolId === 'httpx'
-                  ? 'Verification failed: ~/go/bin/httpx did not confirm ProjectDiscovery httpx.'
+                  ? `Verification failed: ${plan.expectedBinaryPath} did not confirm ProjectDiscovery httpx.`
                   : `Verification command for ${meta.binary} exited with code ${verRes.exitCode}.`;
             }
           }
@@ -1269,6 +1334,8 @@ async function executeOnboardingPipeline(
                 installed: false,
                 version: null,
                 path: null,
+                scope: 'legacy',
+                managedByReconFlow: false,
                 installedAt: nowIso,
                 method: toolStep.status,
               };
@@ -1280,30 +1347,49 @@ async function executeOnboardingPipeline(
                     installed: Boolean(verifiedTools[bin]?.installed),
                     version: verifiedTools[bin]?.version ?? null,
                     path: verifiedTools[bin]?.path,
+                    scope: verifiedTools[bin]?.scope,
                   }
                 : await transport.checkTool(server, secrets, spec);
+
+            const method = installedMethods[bin] ?? (checked.installed ? 'verified' : 'not_installed');
+            const managedByReconFlow =
+              method === 'go_install' || method === 'uv_sync' || method === 'github_release'
+                ? true
+                : Boolean(verifiedTools[bin]?.managedByReconFlow);
+            const scope = checked.scope ?? classifyToolInstallScope(checked.path);
 
             const info: ToolVersionInfo = {
               installed: checked.installed,
               version: checked.version,
               checkedAt: nowIso,
+              installedAt: verifiedTools[bin]?.installedAt ?? (checked.installed ? nowIso : undefined),
               path: checked.path,
+              scope: checked.installed ? scope : undefined,
+              managedByReconFlow,
             };
             verifiedTools[bin] = info;
             manifestTools[bin] = {
               installed: checked.installed,
               version: checked.version,
               path: checked.path ?? null,
-              installedAt: nowIso,
-              method: installedMethods[bin] ?? (checked.installed ? 'verified' : 'not_installed'),
+              scope,
+              managedByReconFlow,
+              installedAt: info.installedAt ?? nowIso,
+              method,
             };
             pushLog(
-              `${bin.padEnd(14)} ${checked.installed ? `${checked.version ?? 'installed'} (${checked.path ?? 'PATH'})` : 'not installed'}`,
+              `${bin.padEnd(14)} ${checked.installed ? `${checked.version ?? 'installed'} (${checked.path ?? 'PATH'} · ${scope})` : 'not installed'}`,
+            );
+          }
+
+          if (mode === 'user_only') {
+            pushLog(
+              'Note (User-only mode): ~/.local/go/bin, ~/go/bin, and ~/.local/bin were added to ~/.profile and ~/.bashrc. Open a new login shell to run tools manually by bare name; ReconFlow sets PATH automatically.',
             );
           }
 
           const manifest: OnboardingManifest = {
-            schemaVersion: 2,
+            schemaVersion: 3,
             serverName: server.name,
             host: server.host,
             username: server.username,
@@ -1431,12 +1517,16 @@ export async function checkAllServerTools(params: {
   for (const bin of CORE_TOOL_BINARIES) {
     const spec = TOOL_SPECS[bin];
     if (!spec) continue;
+    const prev = server.tools[bin];
     const res = await params.transport.checkTool(server, secrets, spec);
     updatedTools[bin] = {
       installed: res.installed,
       version: res.version,
       checkedAt: new Date().toISOString(),
       path: res.path,
+      scope: res.installed ? (res.scope ?? classifyToolInstallScope(res.path)) : undefined,
+      managedByReconFlow: prev?.managedByReconFlow ?? false,
+      installedAt: prev?.installedAt,
     };
   }
   const updated = db.updateServerRuntime(params.workspaceId, params.serverId, {
@@ -1445,3 +1535,158 @@ export async function checkAllServerTools(params: {
   });
   return updated!;
 }
+
+/**
+ * Manifest-gated tool uninstaller for SSH servers.
+ * Refuses to delete unmanaged/pre-existing tools unless the user explicitly passed confirmUnmanaged=true.
+ */
+export async function uninstallServerTool(params: {
+  workspaceId: string;
+  userId: string;
+  userEmail: string;
+  serverId: string;
+  binary: SelectableToolInfo['id'];
+  transport: ExecutionTransport;
+  confirmUnmanaged?: boolean;
+  sudoPassword?: string;
+  ephemeralSecrets?: StoredServerSecrets;
+}): Promise<{ server: ServerRecord; logs: string[] }> {
+  const { workspaceId, userId, userEmail, serverId, binary, transport, confirmUnmanaged = false, sudoPassword, ephemeralSecrets } = params;
+  if (binary === 'go') {
+    throw new Error('Uninstalling the Go toolchain is not supported from the tool list.');
+  }
+  const server = db.getServer(workspaceId, serverId);
+  const secrets = ephemeralSecrets ?? db.getServerDecryptedSecrets(workspaceId, serverId);
+  if (!server || !secrets) {
+    throw new Error('Server credentials unavailable.');
+  }
+  const existing = server.tools[binary];
+  const safety = evaluateToolUninstallSafety(binary, existing);
+  if (safety.requiresUnmanagedConfirmation && !confirmUnmanaged) {
+    throw new Error(safety.warningMessage || `${binary} was not installed by ReconFlow; explicit confirmation is required before removing it.`);
+  }
+
+  const scope = existing?.scope ?? classifyToolInstallScope(existing?.path);
+  const useSudo = scope === 'system' && server.username !== 'root';
+  const script = buildToolUninstallScript({
+    toolId: binary as Exclude<SelectableToolInfo['id'], 'go'>,
+    installedPath: existing?.path ?? null,
+    useSudo,
+  });
+  const logs: string[] = [];
+
+  const res = await transport.execScript(server, secrets, script, {
+    stdinData: useSudo && sudoPassword ? `${sudoPassword}\n` : undefined,
+    redactSecrets: sudoPassword ? [sudoPassword] : [],
+    timeoutMs: 60_000,
+    onStdout: (l) => logs.push(l),
+    onStderr: (l) => logs.push(`[stderr] ${l}`),
+  });
+  if (res.exitCode !== 0) {
+    throw new Error(`Failed to uninstall ${binary} on ${server.name}: ${res.stderr || res.stdout || `exit ${res.exitCode}`}`);
+  }
+
+  const nowIso = new Date().toISOString();
+  const updatedTools: Record<string, ToolVersionInfo> = {
+    ...server.tools,
+    [binary]: {
+      installed: false,
+      version: null,
+      checkedAt: nowIso,
+      managedByReconFlow: false,
+    },
+  };
+  const updated = db.updateServerRuntime(workspaceId, serverId, {
+    tools: updatedTools,
+    lastSeenAt: nowIso,
+  });
+
+  db.appendAuditLog({
+    workspaceId,
+    userId,
+    userEmail,
+    runId: null,
+    nodeId: null,
+    serverId: server.id,
+    serverName: server.name,
+    action: 'server.tool.uninstall',
+    commandRedacted: `uninstall ${binary} (scope=${scope}, confirmUnmanaged=${confirmUnmanaged})`,
+  });
+
+  return { server: updated ?? server, logs };
+}
+
+/**
+ * Repair Install (A5): moves any tools currently living in legacy ReconFlow directories
+ * (~/reconflow/bin, ~/reconflow/tools) into standard system/user locations, verifies them,
+ * and optionally cleans up legacy copies when cleanupLegacy=true.
+ */
+export async function repairServerTools(params: {
+  workspaceId: string;
+  userId: string;
+  userEmail: string;
+  serverId: string;
+  transport: ExecutionTransport;
+  cleanupLegacy?: boolean;
+  sudoPassword?: string;
+  ephemeralSecrets?: StoredServerSecrets;
+}): Promise<{ server: ServerRecord; repaired: string[]; cleanedLegacy: boolean; logs: string[] }> {
+  const { workspaceId, userId, userEmail, serverId, transport, cleanupLegacy = false, sudoPassword, ephemeralSecrets } = params;
+  const server = db.getServer(workspaceId, serverId);
+  const secrets = ephemeralSecrets ?? db.getServerDecryptedSecrets(workspaceId, serverId);
+  if (!server || !secrets) {
+    throw new Error('Server credentials unavailable.');
+  }
+  const targetMode: OnboardingMode = server.hasSudo || server.username === 'root' ? 'full' : 'user_only';
+  const targetScope = targetMode === 'full' ? 'system' : 'user';
+  const plan = planRepairInstall(server.tools, targetScope);
+  const logs: string[] = [];
+  const repaired: string[] = [];
+
+  for (const item of plan.legacyTools) {
+    const spec = TOOL_SPECS[item.tool];
+    if (!spec) continue;
+    await ensureToolInstalled({
+      workspaceId,
+      server,
+      secrets,
+      tool: spec,
+      transport,
+      reinstall: true,
+      mode: targetMode,
+      sudoPassword,
+      onLog: (lvl, msg) => logs.push(`[${item.tool}:${lvl}] ${msg}`),
+    });
+    repaired.push(item.tool);
+  }
+
+  let cleanedLegacy = false;
+  if (cleanupLegacy && repaired.length > 0) {
+    const rmCmds = repaired.map(
+      (bin) =>
+        `rm -f "$HOME/reconflow/bin/${bin}"; [ -d "$HOME/reconflow/tools/${bin}" ] && rm -rf "$HOME/reconflow/tools/${bin}" || true`,
+    );
+    const cleanupRes = await transport.execScript(server, secrets, `set -eu\n${rmCmds.join('\n')}`, {
+      timeoutMs: 30_000,
+      onStdout: (l) => logs.push(l),
+      onStderr: (l) => logs.push(`[stderr] ${l}`),
+    });
+    cleanedLegacy = cleanupRes.exitCode === 0;
+  }
+
+  const refreshed = db.getServer(workspaceId, serverId) ?? server;
+  db.appendAuditLog({
+    workspaceId,
+    userId,
+    userEmail,
+    runId: null,
+    nodeId: null,
+    serverId: server.id,
+    serverName: server.name,
+    action: 'server.tool.repair',
+    commandRedacted: `repair legacy tools=[${repaired.join(',')}] targetMode=${targetMode} cleanupLegacy=${cleanedLegacy}`,
+  });
+
+  return { server: refreshed, repaired, cleanedLegacy, logs };
+}
+

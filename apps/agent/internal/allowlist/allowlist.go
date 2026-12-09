@@ -18,6 +18,8 @@ var AllowedJobTypes = map[string]bool{
 	"system_info":             true,
 	"tool_install":            true,
 	"tool_update":             true,
+	"tool_uninstall":          true,
+	"tool_repair":             true,
 	"tool_run":                true,
 	"nuclei_templates_update": true,
 	"cancel":                  true,
@@ -62,11 +64,11 @@ func ValidateJob(p *protocol.JobPayload, agentMode string) error {
 		return fmt.Errorf("job type %q is not allowlisted", p.Type)
 	}
 
-	if (p.Type == "tool_install" || p.Type == "tool_update" || p.Type == "nuclei_templates_update") && agentMode == "recon-only" {
+	if (p.Type == "tool_install" || p.Type == "tool_update" || p.Type == "tool_uninstall" || p.Type == "tool_repair" || p.Type == "nuclei_templates_update") && agentMode == "recon-only" {
 		return fmt.Errorf("agent is in recon-only mode; %s jobs are disabled", p.Type)
 	}
 
-	if p.Type == "tool_run" || p.Type == "tool_install" || p.Type == "tool_update" {
+	if p.Type == "tool_run" || p.Type == "tool_install" || p.Type == "tool_update" || p.Type == "tool_uninstall" {
 		if !AllowedTools[p.Tool] {
 			return fmt.Errorf("tool %q is not allowlisted", p.Tool)
 		}

@@ -305,11 +305,11 @@ func cmdDoctor(args []string) error {
 	fmt.Printf("[ OK ] Pinned workspace signing key: %s\n", cfg.WorkspaceKeyFingerprint)
 
 	execMgr := executor.New(cfg.StateDir)
-	tools := installer.DetectTools(execMgr)
+	tools := installer.DetectTools(execMgr, cfg.StateDir)
 	fmt.Println("Installed recon tools:")
 	for name, st := range tools {
 		if st.Installed {
-			fmt.Printf("  [ OK ] %-14s %s (%s)\n", name, st.Version, st.Path)
+			fmt.Printf("  [ OK ] %-14s %s (%s · %s)\n", name, st.Version, st.Path, st.Scope)
 		} else {
 			fmt.Printf("  [MISS] %-14s not installed\n", name)
 		}

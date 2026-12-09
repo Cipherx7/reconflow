@@ -144,9 +144,8 @@ export function formatPgStartupErrorHint(err: unknown): string | null {
       '[ReconFlow] PostgreSQL authentication failed (SQLSTATE 28P01).',
       '  Likely cause: the persistent Docker volume `reconflow-pgdata` was initialized earlier with a different POSTGRES_PASSWORD than what is currently in `.env`.',
       '  PostgreSQL ignores POSTGRES_PASSWORD changes after the data directory already exists.',
-      '  Fix option 1 (keep existing data — update PostgreSQL password to match `.env`):',
-      '    docker compose exec postgres psql -U "${POSTGRES_USER:-reconflow}" -d "${POSTGRES_DB:-reconflow}" -c "ALTER USER ${POSTGRES_USER:-reconflow} WITH PASSWORD \'<POSTGRES_PASSWORD from .env>\';"',
-      '    docker compose restart reconflow',
+      '  Fix option 1 (keep existing data — sync PostgreSQL password to match `.env`):',
+      "    set -a && . ./.env && set +a && docker compose exec -T -e \"SYNC_PG_PASS=${POSTGRES_PASSWORD}\" postgres sh -c 'psql -v ON_ERROR_STOP=1 -U \"${POSTGRES_USER:-reconflow}\" -d \"${POSTGRES_DB:-reconflow}\" -v pw=\"$SYNC_PG_PASS\" -c \"ALTER USER \\\"${POSTGRES_USER:-reconflow}\\\" WITH PASSWORD :'\\''pw'\\'';\"' && docker compose restart reconflow",
       '  Fix option 2 (fresh install only — wipe the volume and re-initialize from `.env`):',
       '    docker compose down -v && docker compose up -d',
     ].join('\n');

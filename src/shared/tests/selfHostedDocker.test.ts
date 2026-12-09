@@ -414,6 +414,12 @@ test('formatPgStartupErrorHint returns actionable Docker recovery guidance for S
 
   assert.equal(formatPgStartupErrorHint({ code: 'ECONNREFUSED', message: 'connect ECONNREFUSED' }), null);
   assert.equal(formatPgStartupErrorHint(null), null);
+
+  const setupScript = fs.readFileSync(path.join(ROOT_DIR, 'scripts/setup.sh'), 'utf8');
+  assert.ok(
+    setupScript.includes('SYNC_PG_PASS=') && setupScript.includes('ALTER USER'),
+    'scripts/setup.sh must automatically sync the bundled PostgreSQL role password before launching reconflow',
+  );
 });
 
 test('scripts/setup.sh option 5 (0.0.0.0) rejects an occupied TCP port and only continues on an available port', async () => {

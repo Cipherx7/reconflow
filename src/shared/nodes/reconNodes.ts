@@ -446,15 +446,15 @@ export const dnsreconNode: ReconNodePlugin<DnsreconCfg> = {
     binary: 'dnsrecon',
     versionArgs: ['--version'],
     versionRegex: '([0-9]+\\.[0-9]+\\.[0-9]+)',
-    preferredAbsPath: '$HOME/reconflow/bin/dnsrecon',
+    preferredAbsPath: '/usr/local/bin/dnsrecon',
     recipes: [
       {
         id: 'uv',
         method: 'uv',
-        label: 'uv sync (official darkoperator/dnsrecon)',
+        label: 'uv sync (official darkoperator/dnsrecon -> /opt/dnsrecon)',
         command: buildSafeCommand({
           binary: 'uv',
-          args: ['run', '--project', '~/reconflow/tools/dnsrecon', 'dnsrecon', '--version'],
+          args: ['run', '--project', '/opt/dnsrecon', 'dnsrecon', '--version'],
           timeoutSec: 300,
         }),
       },
@@ -674,15 +674,15 @@ export const theHarvesterNode: ReconNodePlugin<TheHarvesterCfg> = {
     binary: 'theHarvester',
     versionArgs: ['-h'],
     versionRegex: '([0-9]+\\.[0-9]+\\.[0-9]+)',
-    preferredAbsPath: '$HOME/reconflow/bin/theHarvester',
+    preferredAbsPath: '/usr/local/bin/theHarvester',
     recipes: [
       {
         id: 'uv',
         method: 'uv',
-        label: 'uv sync (official laramies/theHarvester)',
+        label: 'uv sync (official laramies/theHarvester -> /opt/theHarvester)',
         command: buildSafeCommand({
           binary: 'uv',
-          args: ['run', '--project', '~/reconflow/tools/theHarvester', 'theHarvester', '-h'],
+          args: ['run', '--project', '/opt/theHarvester', 'theHarvester', '-h'],
           timeoutSec: 360,
         }),
       },

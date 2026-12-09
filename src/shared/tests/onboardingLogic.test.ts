@@ -201,16 +201,18 @@ test('Tool specs and recipes contain zero reconflow-fetch-release, zero pipx, an
   assert.ok(amassPlan.primaryScript.includes('github.com/owasp-amass/amass/v5/cmd/amass@main'));
   assert.ok(amassPlan.primaryScript.includes('CGO_ENABLED=0'));
 
-  const dnsreconPlan = buildToolInstallScript('dnsrecon');
+  const dnsreconPlan = buildToolInstallScript('dnsrecon', { mode: 'full', useSudo: true });
   assert.ok(dnsreconPlan.primaryScript.includes('uv'));
-  assert.ok(dnsreconPlan.primaryScript.includes('$HOME/reconflow/bin/dnsrecon'));
+  assert.ok(dnsreconPlan.primaryScript.includes('/opt/dnsrecon'));
+  assert.ok(dnsreconPlan.primaryScript.includes('/usr/local/bin/dnsrecon'));
 
-  const harvesterPlan = buildToolInstallScript('theHarvester');
+  const harvesterPlan = buildToolInstallScript('theHarvester', { mode: 'user_only', useSudo: false });
   assert.ok(harvesterPlan.primaryScript.includes('uv'));
-  assert.ok(harvesterPlan.primaryScript.includes('$HOME/reconflow/bin/theHarvester'));
+  assert.ok(harvesterPlan.primaryScript.includes('$HOME/.local/share/theHarvester'));
+  assert.ok(harvesterPlan.primaryScript.includes('$HOME/.local/bin/theHarvester'));
 
-  const httpxPlan = buildToolInstallScript('httpx');
-  assert.ok(httpxPlan.verifyScript.includes('$HOME/go/bin/httpx'));
+  const httpxPlan = buildToolInstallScript('httpx', { mode: 'full', useSudo: true });
+  assert.ok(httpxPlan.verifyScript.includes('/usr/local/bin/httpx'));
   assert.ok(httpxPlan.verifyScript.includes('projectdiscovery'));
 
   const prereq = buildPrereqInstallCommands({ packageManager: 'apt', useSudo: true });
