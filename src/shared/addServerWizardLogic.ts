@@ -1,15 +1,19 @@
 /**
- * Pure state machine & gating logic for the AddServerWizard.
+ * Pure state machine & gating logic for the AddServerWizard (6 steps).
  *
  * Guarantees that:
  *  - Navigating forward never falsely marks uncompleted steps as "completed".
+ *  - Clicking back on an already-completed step keeps its "completed" status
+ *    instead of reverting it to "In progress".
  *  - Skipped optional steps (Preflight check, Connection test) render as "skipped",
  *    never as green completed checkmarks.
  *  - Users cannot jump past required prerequisites (Step 1 server creation,
- *    Step 3 permissions confirmation, Step 5 live agent authentication).
+ *    Step 3 permissions confirmation, Step 4 live agent authentication).
  */
 
-export type WizardStep = 1 | 2 | 3 | 4 | 5 | 6 | 7;
+export type WizardStep = 1 | 2 | 3 | 4 | 5 | 6;
+
+export const TOTAL_WIZARD_STEPS = 6 as const;
 
 export type WizardStepStatus = 'completed' | 'skipped' | 'current' | 'awaiting' | 'pending' | 'locked';
 
@@ -38,11 +42,49 @@ export const WIZARD_STEPS: StepMeta[] = [
   { num: 1, shortTitle: 'Identity', title: 'Name & system' },
   { num: 2, shortTitle: 'Preflight', title: 'Check server', optional: true },
   { num: 3, shortTitle: 'Permissions', title: 'Permissions' },
-  { num: 4, shortTitle: 'Install', title: 'Install agent' },
-  { num: 5, shortTitle: 'Connect', title: 'Connect' },
-  { num: 6, shortTitle: 'Verify', title: 'Test connection', optional: true },
-  { num: 7, shortTitle: 'Tools', title: 'Install tools', optional: true },
+  { num: 4, shortTitle: 'Install & connect', title: 'Install & connect' },
+  { num: 5, shortTitle: 'Verify', title: 'Test connection', optional: true },
+  { num: 6, shortTitle: 'Tools', title: 'Install tools', optional: true },
 ];
+
+/**
+ * Normalizes a persisted step number into the current 6-step wizard numbering.
+ * Legacy v1 drafts used 7 steps (4=Install, 5=Connect, 6=Test, 7=Tools).
+ */
+export function normalizeWizardStep(rawStep: number, schemaVersion?: number): WizardStep {
+  const n = Math.floor(Number.isFinite(rawStep) ? rawStep : 1);
+  if (schemaVersion !== 2) {
+    if (n <= 1) return 1;
+    if (n === 2) return 2;
+    if (n === 3) return 3;
+    if (n === 4 || n === 5) return 4;
+    if (n === 6) return 5;
+    return 6;
+  }
+  if (n <= 1) return 1;
+  if (n >= 6) return 6;
+  return n as WizardStep;
+}
+
+/**
+ * Returns whether a specific step's actual work is completed.
+ */
+export function isWizardStepCompleted(stepNum: WizardStep, state: WizardProgressSnapshot): boolean {
+  switch (stepNum) {
+    case 1:
+      return state.serverCreated;
+    case 2:
+      return state.preflightReceived;
+    case 3:
+      return state.permissionsConfirmed;
+    case 4:
+      return state.agentAuthenticated;
+    case 5:
+      return state.connectionTestPassed;
+    case 6:
+      return state.anyToolInstalled;
+  }
+}
 
 /**
  * Returns whether the user is allowed to open/navigate to `targetStep`.
@@ -56,12 +98,9 @@ export function canNavigateToStep(targetStep: WizardStep, state: WizardProgressS
     return state.serverCreated && state.permissionsConfirmed;
   }
   if (targetStep === 5) {
-    return state.serverCreated && state.permissionsConfirmed;
-  }
-  if (targetStep === 6) {
     return state.serverCreated && state.permissionsConfirmed && state.agentAuthenticated;
   }
-  if (targetStep === 7) {
+  if (targetStep === 6) {
     return (
       state.serverCreated &&
       state.permissionsConfirmed &&
@@ -74,49 +113,31 @@ export function canNavigateToStep(targetStep: WizardStep, state: WizardProgressS
 
 /**
  * Returns the truthful visual status for a given step in the progress rail.
- * Never infers completion from `currentStep > stepNum`.
+ * Never infers completion from `currentStep > stepNum`, and never downgrades
+ * an already-completed step back to `current` ("In progress") when selected.
  */
 export function getWizardStepStatus(stepNum: WizardStep, state: WizardProgressSnapshot): WizardStepStatus {
   if (!canNavigateToStep(stepNum, state)) {
     return 'locked';
   }
 
-  const isCompleted = (() => {
-    switch (stepNum) {
-      case 1:
-        return state.serverCreated;
-      case 2:
-        return state.preflightReceived;
-      case 3:
-        return state.permissionsConfirmed;
-      case 4:
-        return state.agentEnrolledOrConnected;
-      case 5:
-        return state.agentAuthenticated;
-      case 6:
-        return state.connectionTestPassed;
-      case 7:
-        return state.anyToolInstalled;
-    }
-  })();
+  if (isWizardStepCompleted(stepNum, state)) {
+    return 'completed';
+  }
 
   if (stepNum === state.currentStep) {
     return 'current';
-  }
-
-  if (isCompleted) {
-    return 'completed';
   }
 
   if (stepNum === 2 && state.preflightSkipped && state.currentStep > 2) {
     return 'skipped';
   }
 
-  if (stepNum === 6 && state.connectionTestSkipped && state.currentStep > 6) {
+  if (stepNum === 5 && state.connectionTestSkipped && state.currentStep > 5) {
     return 'skipped';
   }
 
-  if (stepNum === 4 && state.currentStep > 4 && !state.agentEnrolledOrConnected) {
+  if (stepNum === 4 && state.currentStep > 4 && !state.agentAuthenticated) {
     return 'awaiting';
   }
 
@@ -134,16 +155,17 @@ export function getLockedStepReason(stepNum: WizardStep, state: WizardProgressSn
   if (!state.permissionsConfirmed && stepNum >= 4) {
     return 'Confirm agent permissions in Step 3 first.';
   }
-  if (!state.agentAuthenticated && stepNum >= 6) {
-    return 'Install and connect the agent in Steps 4–5 before testing or installing tools.';
+  if (!state.agentAuthenticated && stepNum >= 5) {
+    return 'Install and connect the agent in Step 4 before testing or installing tools.';
   }
-  if (stepNum === 7 && !state.connectionTestPassed && !state.connectionTestSkipped) {
-    return 'Run (or explicitly skip) the connection test in Step 6 first.';
+  if (stepNum === 6 && !state.connectionTestPassed && !state.connectionTestSkipped) {
+    return 'Run (or explicitly skip) the connection test in Step 5 first.';
   }
   return 'Complete previous required steps first.';
 }
 
 export interface ServerSetupDraft {
+  schemaVersion?: 2;
   serverId: string;
   serverName: string;
   step: WizardStep;
@@ -203,22 +225,22 @@ export function getResumableServerSetup(
 
   // Explicit unfinished draft saved when wizard was closed mid-setup
   if (draft && !draft.completed) {
-    let resumeStep: WizardStep = draft.step;
+    let resumeStep: WizardStep = normalizeWizardStep(draft.step, draft.schemaVersion);
 
-    if (resumeStep <= 5 && agentAuthenticated) {
-      resumeStep = draft.connectionTestPassed || server.onboarded ? 7 : 6;
-    } else if (resumeStep >= 6 && !agentAuthenticated) {
-      resumeStep = draft.permissionsConfirmed ? 5 : 4;
+    if (resumeStep <= 4 && agentAuthenticated) {
+      resumeStep = draft.connectionTestPassed || server.onboarded ? 6 : 5;
+    } else if (resumeStep >= 5 && !agentAuthenticated) {
+      resumeStep = 4;
     }
 
     const reason =
-      resumeStep === 7
+      resumeStep === 6
         ? 'Resume tool installation'
-        : resumeStep === 6
+        : resumeStep === 5
           ? 'Agent connected — verify connection & install tools'
-          : resumeStep === 4 || resumeStep === 5
+          : resumeStep === 4
             ? 'Waiting for agent installation & connection'
-            : `Paused at Step ${resumeStep} of 7`;
+            : `Paused at Step ${resumeStep} of ${TOTAL_WIZARD_STEPS}`;
 
     return {
       serverId: server.id,
@@ -251,8 +273,8 @@ export function getResumableServerSetup(
     return {
       serverId: server.id,
       serverName: server.name,
-      step: 6,
-      stepTitle: stepTitleFor(6),
+      step: 5,
+      stepTitle: stepTitleFor(5),
       reason: 'Agent connected — run connection test & install tools',
       fromDraft: false,
     };
@@ -262,8 +284,8 @@ export function getResumableServerSetup(
     return {
       serverId: server.id,
       serverName: server.name,
-      step: 7,
-      stepTitle: stepTitleFor(7),
+      step: 6,
+      stepTitle: stepTitleFor(6),
       reason: 'No recon tools installed yet',
       fromDraft: false,
     };

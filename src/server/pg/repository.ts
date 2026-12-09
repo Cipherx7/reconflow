@@ -232,6 +232,7 @@ export function createPostgresProvider(options: PostgresProviderOptions): ReconF
     agentOnline: Boolean(row.agent_online),
     lastSeenAt: toIsoOrNull(row.last_seen_at),
     createdAt: toIso(row.created_at),
+    installLogs: parseJsonColumn<NonNullable<ServerRecord['installLogs']>>(row.install_logs, []),
   });
 
   const workspaces: WorkspaceStore = {

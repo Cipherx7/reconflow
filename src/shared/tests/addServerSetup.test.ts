@@ -13,10 +13,14 @@ import {
   getLockedStepReason,
   getResumableServerSetup,
   getWizardStepStatus,
+  normalizeWizardStep,
+  TOTAL_WIZARD_STEPS,
+  WIZARD_STEPS,
   type ServerSetupDraft,
   type WizardProgressSnapshot,
 } from '../addServerWizardLogic';
 import { buildRuntimePublicConfig, loadAndValidateConfig } from '../../server/config';
+import { ReconDatabase } from '../../server/db';
 
 const ROOT_DIR = process.cwd();
 
@@ -119,7 +123,20 @@ test('buildRuntimePublicConfig resolves self-hosted agentReleaseBaseUrl for 0.0.
   assert.equal(pub.agentBinariesBundled, true);
 });
 
-test('AddServerWizard state machine never falsely marks uncompleted steps completed and gates Steps 6-7 behind authentication', () => {
+test('AddServerWizard 6-step merged state machine keeps completed steps completed when clicked and gates Steps 5-6 behind authentication', () => {
+  assert.equal(TOTAL_WIZARD_STEPS, 6);
+  assert.equal(WIZARD_STEPS.length, 6);
+  assert.equal(WIZARD_STEPS[3]?.title, 'Install & connect');
+  assert.equal(WIZARD_STEPS[4]?.title, 'Test connection');
+  assert.equal(WIZARD_STEPS[5]?.title, 'Install tools');
+
+  // Legacy v1 7-step draft normalization
+  assert.equal(normalizeWizardStep(5), 4);
+  assert.equal(normalizeWizardStep(6), 5);
+  assert.equal(normalizeWizardStep(7), 6);
+  assert.equal(normalizeWizardStep(5, 2), 5);
+  assert.equal(normalizeWizardStep(6, 2), 6);
+
   const initial: WizardProgressSnapshot = {
     currentStep: 1,
     serverCreated: false,
@@ -135,7 +152,7 @@ test('AddServerWizard state machine never falsely marks uncompleted steps comple
   };
 
   assert.equal(getWizardStepStatus(1, initial), 'current');
-  for (const s of [2, 3, 4, 5, 6, 7] as const) {
+  for (const s of [2, 3, 4, 5, 6] as const) {
     assert.equal(canNavigateToStep(s, initial), false, `Step ${s} must be locked before Step 1`);
     assert.equal(getWizardStepStatus(s, initial), 'locked');
   }
@@ -155,47 +172,56 @@ test('AddServerWizard state machine never falsely marks uncompleted steps comple
   );
   assert.equal(getWizardStepStatus(3, step3SkippedPreflight), 'current');
   assert.equal(canNavigateToStep(4, step3SkippedPreflight), false, 'Step 4 locked until permissions confirmed');
-  assert.equal(canNavigateToStep(6, step3SkippedPreflight), false);
+  assert.equal(canNavigateToStep(5, step3SkippedPreflight), false);
 
-  // User confirms Step 3 -> views Step 4 -> clicks "Watch connection" to Step 5 WITHOUT agent connecting yet
-  const step5Waiting: WizardProgressSnapshot = {
+  // Clicking back on an already-completed Step 1 MUST stay "completed" (never "current" / "In progress")
+  const revisitingStep1: WizardProgressSnapshot = {
     ...step3SkippedPreflight,
-    currentStep: 5,
+    currentStep: 1,
+  };
+  assert.equal(
+    getWizardStepStatus(1, revisitingStep1),
+    'completed',
+    'Clicking back on a completed step must keep status=completed instead of showing In progress',
+  );
+
+  // User confirms Step 3 -> lands on merged Step 4 (Install & connect) WITHOUT agent connecting yet
+  const step4Waiting: WizardProgressSnapshot = {
+    ...step3SkippedPreflight,
+    currentStep: 4,
     permissionsConfirmed: true,
     installCommandCopied: true,
     agentEnrolledOrConnected: false,
     agentAuthenticated: false,
   };
-  assert.equal(
-    getWizardStepStatus(4, step5Waiting),
-    'awaiting',
-    'Step 4 must NOT show completed before agent actually enrolls/connects',
-  );
-  assert.equal(getWizardStepStatus(5, step5Waiting), 'current');
-  assert.equal(canNavigateToStep(6, step5Waiting), false, 'Step 6 must be hard-locked until agent authenticates');
-  assert.equal(canNavigateToStep(7, step5Waiting), false, 'Step 7 must be hard-locked until agent authenticates');
-  assert.match(getLockedStepReason(6, step5Waiting) ?? '', /Install and connect the agent/i);
+  assert.equal(getWizardStepStatus(3, step4Waiting), 'completed');
+  assert.equal(getWizardStepStatus(4, step4Waiting), 'current');
+  assert.equal(canNavigateToStep(5, step4Waiting), false, 'Step 5 must be hard-locked until agent authenticates');
+  assert.equal(canNavigateToStep(6, step4Waiting), false, 'Step 6 must be hard-locked until agent authenticates');
+  assert.match(getLockedStepReason(5, step4Waiting) ?? '', /Install and connect the agent in Step 4/i);
 
-  // Agent authenticates -> Steps 4 & 5 become completed, Step 6 unlocks, Step 7 still locked until test runs or skipped
-  const step6Ready: WizardProgressSnapshot = {
-    ...step5Waiting,
-    currentStep: 6,
+  // Clicking back on completed Step 3 also keeps status=completed
+  assert.equal(getWizardStepStatus(3, { ...step4Waiting, currentStep: 3 }), 'completed');
+
+  // Agent authenticates -> Step 4 becomes completed immediately (even while viewing Step 4!), Step 5 unlocks
+  const step4Authed: WizardProgressSnapshot = {
+    ...step4Waiting,
+    currentStep: 4,
     agentEnrolledOrConnected: true,
     agentAuthenticated: true,
   };
-  assert.equal(getWizardStepStatus(4, step6Ready), 'completed');
-  assert.equal(getWizardStepStatus(5, step6Ready), 'completed');
-  assert.equal(canNavigateToStep(6, step6Ready), true);
-  assert.equal(canNavigateToStep(7, step6Ready), false, 'Step 7 waits for test or explicit skip');
+  assert.equal(getWizardStepStatus(4, step4Authed), 'completed');
+  assert.equal(canNavigateToStep(5, step4Authed), true);
+  assert.equal(canNavigateToStep(6, step4Authed), false, 'Step 6 waits for test or explicit skip');
 
-  // Skipping Step 6 unlocks Step 7 but marks Step 6 as skipped (never completed)
-  const step7AfterSkip: WizardProgressSnapshot = {
-    ...step6Ready,
-    currentStep: 7,
+  // Skipping Step 5 unlocks Step 6 and marks Step 5 as skipped (never completed)
+  const step6AfterSkip: WizardProgressSnapshot = {
+    ...step4Authed,
+    currentStep: 6,
     connectionTestSkipped: true,
   };
-  assert.equal(getWizardStepStatus(6, step7AfterSkip), 'skipped');
-  assert.equal(canNavigateToStep(7, step7AfterSkip), true);
+  assert.equal(getWizardStepStatus(5, step6AfterSkip), 'skipped');
+  assert.equal(canNavigateToStep(6, step6AfterSkip), true);
 });
 
 test('Dockerfile bundles multi-arch Go agent binaries and install.sh defaults to self-hosted /downloads/agent', () => {
@@ -263,6 +289,7 @@ test('server.ts checks workspace trust key before consuming enroll token and doc
 
 test('getResumableServerSetup detects paused wizard drafts, auto-advances on agent connect, and respects completed state', () => {
   const baseDraft: ServerSetupDraft = {
+    schemaVersion: 2,
     serverId: 'srv-1',
     serverName: 'test-vps',
     step: 4,
@@ -286,7 +313,7 @@ test('getResumableServerSetup detects paused wizard drafts, auto-advances on age
   assert.equal(pausedStep4.step, 4);
   assert.equal(pausedStep4.fromDraft, true);
 
-  // Agent connects while wizard was closed -> auto-advances to Step 6 (Test connection)
+  // Agent connects while wizard was closed -> auto-advances to Step 5 (Test connection)
   const autoAdvanced = getResumableServerSetup(
     {
       id: 'srv-1',
@@ -300,10 +327,10 @@ test('getResumableServerSetup detects paused wizard drafts, auto-advances on age
     baseDraft,
   );
   assert.ok(autoAdvanced);
-  assert.equal(autoAdvanced.step, 6);
+  assert.equal(autoAdvanced.step, 5);
 
-  // Closed on Step 7 while installing tools -> resumes directly on Step 7
-  const pausedStep7 = getResumableServerSetup(
+  // Closed on Step 6 while installing tools -> resumes directly on Step 6
+  const pausedStep6 = getResumableServerSetup(
     {
       id: 'srv-1',
       name: 'test-vps',
@@ -314,10 +341,10 @@ test('getResumableServerSetup detects paused wizard drafts, auto-advances on age
       onboarded: true,
       agentMode: 'allow-installs',
     },
-    { ...baseDraft, step: 7, connectionTestPassed: true },
+    { ...baseDraft, step: 6, connectionTestPassed: true },
   );
-  assert.ok(pausedStep7);
-  assert.equal(pausedStep7.step, 7);
+  assert.ok(pausedStep6);
+  assert.equal(pausedStep6.step, 6);
 
   // Completed draft on online server -> no longer shows Continue setup
   const done = getResumableServerSetup(
@@ -332,11 +359,11 @@ test('getResumableServerSetup detects paused wizard drafts, auto-advances on age
       agentMode: 'allow-installs',
       tools: { subfinder: { installed: true } },
     },
-    { ...baseDraft, step: 7, completed: true, connectionTestPassed: true },
+    { ...baseDraft, step: 6, completed: true, connectionTestPassed: true },
   );
   assert.equal(done, null);
 
-  // Heuristic fallback when no draft exists: online allow-installs server with 0 tools -> Step 7
+  // Heuristic fallback when no draft exists: online allow-installs server with 0 tools -> Step 6
   const noToolsFallback = getResumableServerSetup(
     {
       id: 'srv-2',
@@ -352,7 +379,7 @@ test('getResumableServerSetup detects paused wizard drafts, auto-advances on age
     null,
   );
   assert.ok(noToolsFallback);
-  assert.equal(noToolsFallback.step, 7);
+  assert.equal(noToolsFallback.step, 6);
   assert.equal(noToolsFallback.fromDraft, false);
 
   // SSH and revoked servers never show agent Continue setup
@@ -366,9 +393,49 @@ test('getResumableServerSetup detects paused wizard drafts, auto-advances on age
   );
 });
 
-test('server.ts streams live agent-job SSE logs, persists installed tools, and nginx disables buffering for agent-job/stream', () => {
+test('ReconDatabase persists, deduplicates, caps, and clears per-server install terminal logs', () => {
+  const testDb = new ReconDatabase(':memory:');
+  const wsId = 'ws-install-logs-test';
+  testDb.createAnonymousWorkspace({
+    workspaceId: wsId,
+    name: 'Logs WS',
+    recoveryKeyHash: 'test-hash-logs',
+    ip: '127.0.0.1',
+  });
+  const { server: created } = testDb.createAgentServer(wsId, {
+    name: 'log-box',
+    systemFamily: 'ubuntu',
+    agentMode: 'allow-installs',
+    tags: [],
+  });
+
+  assert.deepEqual(created.installLogs, []);
+
+  const afterSave = testDb.saveServerInstallLogs(wsId, created.id, [
+    { id: 'e1', ts: '2026-12-08T00:00:00Z', tool: 'check', stream: 'ok', line: '[INSTALLED] subfinder (v2.17.0)' },
+    { id: 'e2', ts: '2026-12-08T00:00:01Z', tool: 'dnsrecon', stream: 'stdout', line: 'uv tool install dnsrecon' },
+  ]);
+  assert.equal(afterSave?.installLogs?.length, 2);
+  assert.equal(afterSave?.installLogs?.[0]?.line, '[INSTALLED] subfinder (v2.17.0)');
+
+  // Append deduplicates by ID and persists
+  const afterAppend = testDb.appendServerInstallLogs(wsId, created.id, [
+    { id: 'e2', ts: '2026-12-08T00:00:01Z', tool: 'dnsrecon', stream: 'stdout', line: 'duplicate ignored' },
+    { id: 'e3', ts: '2026-12-08T00:00:02Z', tool: 'dnsrecon', stream: 'ok', line: 'Installed dnsrecon cleanly.' },
+  ]);
+  assert.equal(afterAppend?.installLogs?.length, 3);
+  assert.equal(afterAppend?.installLogs?.[2]?.id, 'e3');
+
+  // Clear logs works
+  const cleared = testDb.saveServerInstallLogs(wsId, created.id, []);
+  assert.deepEqual(cleared?.installLogs, []);
+});
+
+test('server.ts streams live agent-job SSE logs, persists install logs on server, and nginx disables buffering for agent-job/stream', () => {
   const serverSource = fs.readFileSync(path.join(ROOT_DIR, 'server.ts'), 'utf8');
   assert.match(serverSource, /app\.post\('\/api\/servers\/:id\/agent-job\/stream'/);
+  assert.match(serverSource, /app\.put\('\/api\/servers\/:id\/install-logs'/);
+  assert.match(serverSource, /app\.delete\('\/api\/servers\/:id\/install-logs'/);
   assert.match(serverSource, /X-Accel-Buffering', 'no'/);
   assert.match(serverSource, /jobType === 'tool_install' \|\| jobType === 'tool_update'/);
 

@@ -4,7 +4,7 @@
  * "Continue setup" and resume right where they left off.
  */
 
-import type { ServerSetupDraft } from '../shared/addServerWizardLogic';
+import { normalizeWizardStep, type ServerSetupDraft } from '../shared/addServerWizardLogic';
 import type { AgentEnrollResponse } from '../store/useReconStore';
 
 const DRAFT_STORAGE_PREFIX = 'reconflow.serverSetupDrafts.v1.';
@@ -23,7 +23,17 @@ export function loadServerSetupDrafts(
     if (!raw) return {};
     const parsed = JSON.parse(raw) as unknown;
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
-    return parsed as Record<string, ServerSetupDraft>;
+    const rawMap = parsed as Record<string, ServerSetupDraft>;
+    const normalized: Record<string, ServerSetupDraft> = {};
+    for (const [id, item] of Object.entries(rawMap)) {
+      if (!item || typeof item !== 'object') continue;
+      normalized[id] = {
+        ...item,
+        schemaVersion: 2,
+        step: normalizeWizardStep(Number(item.step), item.schemaVersion),
+      };
+    }
+    return normalized;
   } catch {
     return {};
   }
@@ -38,6 +48,8 @@ export function saveServerSetupDraft(
     const all = loadServerSetupDrafts(workspaceId);
     all[draft.serverId] = {
       ...draft,
+      schemaVersion: 2,
+      step: normalizeWizardStep(Number(draft.step), draft.schemaVersion ?? 2),
       updatedAt: new Date().toISOString(),
     };
     window.localStorage.setItem(draftKey(workspaceId), JSON.stringify(all));
@@ -57,15 +69,17 @@ export function markServerSetupCompleted(
     if (existing) {
       all[serverId] = {
         ...existing,
-        step: 7,
+        schemaVersion: 2,
+        step: 6,
         completed: true,
         updatedAt: new Date().toISOString(),
       };
     } else {
       all[serverId] = {
+        schemaVersion: 2,
         serverId,
         serverName: '',
-        step: 7,
+        step: 6,
         completed: true,
         agentMode: 'recon-only',
         preflightSkipped: false,

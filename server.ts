@@ -19,6 +19,7 @@ import { CORE_TOOL_BINARIES, TOOL_SPECS } from './src/shared/nodes';
 import { buildTemplates } from './src/shared/templates';
 import { validateScheduleExpression } from './src/shared/cron';
 import { buildAgentInstallCommands, isGitHubPlaceholderReleaseUrl } from './src/shared/serverReachability';
+import type { ServerInstallLogEntry } from './src/shared/types';
 import { runJsInNodeSandbox } from './src/server/jsSandboxNode';
 import {
   csrfProtection,
@@ -1545,6 +1546,33 @@ async function bootstrap() {
       });
       const latencyMs = Math.max(1, Date.now() - started);
       applyAgentJobServerState(req.user!.workspaceId, serverId, signedJob.payload.type, result, latencyMs);
+      const isInstallJob =
+        signedJob.payload.type === 'tool_install' ||
+        signedJob.payload.type === 'tool_update' ||
+        signedJob.payload.type === 'nuclei_templates_update';
+      if (isInstallJob && closed) {
+        const toolName = signedJob.payload.tool ?? signedJob.payload.type;
+        const jobId = signedJob.payload.jobId;
+        const nowIso = new Date().toISOString();
+        const persistedEntries: ServerInstallLogEntry[] = logs.map((l, idx) => ({
+          id: `${jobId}-srv-${idx}`,
+          ts: nowIso,
+          tool: toolName,
+          stream: l.stream,
+          line: l.line,
+        }));
+        persistedEntries.push({
+          id: `${jobId}-srv-done`,
+          ts: nowIso,
+          tool: toolName,
+          stream: result.exitCode === 0 ? 'ok' : 'err',
+          line:
+            result.exitCode === 0
+              ? `Finished ${toolName} (${(latencyMs / 1000).toFixed(1)}s).`
+              : `ERROR: ${result.error || `Job exited with code ${result.exitCode}`}`,
+        });
+        db.appendServerInstallLogs(req.user!.workspaceId, serverId, persistedEntries);
+      }
       writeSse({
         event: 'done',
         ok: result.exitCode === 0,
@@ -1555,17 +1583,83 @@ async function bootstrap() {
         server: db.getServer(req.user!.workspaceId, serverId),
       });
     } catch (err) {
+      const errMsg = err instanceof Error ? err.message : 'Agent job failed';
+      const isInstallJob =
+        signedJob.payload.type === 'tool_install' ||
+        signedJob.payload.type === 'tool_update' ||
+        signedJob.payload.type === 'nuclei_templates_update';
+      if (isInstallJob && closed) {
+        const toolName = signedJob.payload.tool ?? signedJob.payload.type;
+        const jobId = signedJob.payload.jobId;
+        const nowIso = new Date().toISOString();
+        const persistedEntries: ServerInstallLogEntry[] = logs.map((l, idx) => ({
+          id: `${jobId}-srv-${idx}`,
+          ts: nowIso,
+          tool: toolName,
+          stream: l.stream,
+          line: l.line,
+        }));
+        persistedEntries.push({
+          id: `${jobId}-srv-err`,
+          ts: nowIso,
+          tool: toolName,
+          stream: 'err',
+          line: `ERROR: ${errMsg}`,
+        });
+        db.appendServerInstallLogs(req.user!.workspaceId, serverId, persistedEntries);
+      }
       writeSse({
         event: 'done',
         ok: false,
         latencyMs: Math.max(1, Date.now() - started),
-        error: err instanceof Error ? err.message : 'Agent job failed',
+        error: errMsg,
         logs,
       });
     } finally {
       clearInterval(keepAlive);
       if (!res.writableEnded) res.end();
     }
+  });
+
+  const ServerInstallLogEntrySchema = z.object({
+    id: z.string().min(1).max(128),
+    ts: z.string().min(1).max(64),
+    tool: z.string().min(1).max(64),
+    stream: z.enum(['stdout', 'stderr', 'system', 'ok', 'err']),
+    line: z.string().max(4000),
+  });
+
+  const SaveServerInstallLogsSchema = z.object({
+    mode: z.enum(['replace', 'append']).optional(),
+    entries: z.array(ServerInstallLogEntrySchema).max(600),
+  });
+
+  app.put('/api/servers/:id/install-logs', (req: AuthenticatedRequest, res) => {
+    const serverId = String(req.params.id);
+    const parsed = SaveServerInstallLogsSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid install logs payload' });
+      return;
+    }
+    const updated =
+      parsed.data.mode === 'append'
+        ? db.appendServerInstallLogs(req.user!.workspaceId, serverId, parsed.data.entries)
+        : db.saveServerInstallLogs(req.user!.workspaceId, serverId, parsed.data.entries);
+    if (!updated) {
+      res.status(404).json({ error: 'Server not found' });
+      return;
+    }
+    res.json({ ok: true, server: updated });
+  });
+
+  app.delete('/api/servers/:id/install-logs', (req: AuthenticatedRequest, res) => {
+    const serverId = String(req.params.id);
+    const updated = db.saveServerInstallLogs(req.user!.workspaceId, serverId, []);
+    if (!updated) {
+      res.status(404).json({ error: 'Server not found' });
+      return;
+    }
+    res.json({ ok: true, server: updated });
   });
 
   app.post('/api/servers/:id/revoke', (req: AuthenticatedRequest, res) => {

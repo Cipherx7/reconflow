@@ -24,6 +24,7 @@ import type {
   RateLimitDefaults,
   RunCounts,
   RunRecord,
+  ServerInstallLogEntry,
   ServerRecord,
   ServerStatus,
   StorageDiagnostics,
@@ -547,6 +548,7 @@ export class ReconDatabase {
     this.ensureColumn('servers', 'enroll_token_expires_at', 'TEXT');
     this.ensureColumn('servers', 'enroll_token_used_at', 'TEXT');
     this.ensureColumn('servers', 'preflight_report_json', 'TEXT');
+    this.ensureColumn('servers', 'install_logs_json', "TEXT NOT NULL DEFAULT '[]'");
 
     this.ensureColumn('workflows', 'target_label', "TEXT NOT NULL DEFAULT ''");
     this.ensureColumn('workflows', 'settings_json', 'TEXT');
@@ -854,6 +856,17 @@ export class ReconDatabase {
         preflightReport = null;
       }
     }
+    let installLogs: ServerInstallLogEntry[] = [];
+    if (typeof row.install_logs_json === 'string' && row.install_logs_json) {
+      try {
+        const parsed = JSON.parse(row.install_logs_json) as unknown;
+        if (Array.isArray(parsed)) {
+          installLogs = parsed as ServerInstallLogEntry[];
+        }
+      } catch {
+        installLogs = [];
+      }
+    }
     return {
       id: String(row.id),
       workspaceId: String(row.workspace_id),
@@ -894,6 +907,7 @@ export class ReconDatabase {
       enrollTokenExpiresAt: row.enroll_token_expires_at ? String(row.enroll_token_expires_at) : null,
       enrollTokenUsedAt: row.enroll_token_used_at ? String(row.enroll_token_used_at) : null,
       preflightReport,
+      installLogs,
     };
   }
 
@@ -1473,6 +1487,44 @@ export class ReconDatabase {
         workspaceId,
         serverId,
       );
+    return this.getServer(workspaceId, serverId);
+  }
+
+  saveServerInstallLogs(
+    workspaceId: string,
+    serverId: string,
+    entries: ServerInstallLogEntry[],
+  ): ServerRecord | null {
+    const current = this.getServer(workspaceId, serverId);
+    if (!current) return null;
+    const capped = entries.slice(-600);
+    this.db
+      .prepare('UPDATE servers SET install_logs_json = ? WHERE workspace_id = ? AND id = ?')
+      .run(JSON.stringify(capped), workspaceId, serverId);
+    return this.getServer(workspaceId, serverId);
+  }
+
+  appendServerInstallLogs(
+    workspaceId: string,
+    serverId: string,
+    entries: ServerInstallLogEntry[],
+  ): ServerRecord | null {
+    const current = this.getServer(workspaceId, serverId);
+    if (!current) return null;
+    if (entries.length === 0) return current;
+    const existing = current.installLogs ?? [];
+    const seen = new Set(existing.map((e) => e.id));
+    const merged = [...existing];
+    for (const item of entries) {
+      if (!seen.has(item.id)) {
+        seen.add(item.id);
+        merged.push(item);
+      }
+    }
+    const capped = merged.slice(-600);
+    this.db
+      .prepare('UPDATE servers SET install_logs_json = ? WHERE workspace_id = ? AND id = ?')
+      .run(JSON.stringify(capped), workspaceId, serverId);
     return this.getServer(workspaceId, serverId);
   }
 

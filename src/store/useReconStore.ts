@@ -61,6 +61,7 @@ import type {
   ScheduleGrantSummary,
   ScopeConfig,
   ServerHealthSummary,
+  ServerInstallLogEntry,
   ServerRecord,
   ServerSystemFamily,
   StorageDiagnostics,
@@ -364,6 +365,8 @@ interface ReconStoreState {
     },
   ) => Promise<AgentJobRunResponse>;
   initializeWorkspaceSigningKey: () => Promise<WorkspaceSigningKeyBundle>;
+  saveServerInstallLogs: (serverId: string, entries: ServerInstallLogEntry[]) => Promise<void>;
+  clearServerInstallLogs: (serverId: string) => Promise<void>;
   revokeAgentServer: (serverId: string) => Promise<void>;
   rotateAgentKey: (serverId: string) => Promise<AgentEnrollResponse>;
   loadScheduleGrants: (workflowId: string) => Promise<ScheduleGrantSummary[]>;
@@ -3773,6 +3776,53 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
         }));
       }
       return res;
+    },
+
+    saveServerInstallLogs: async (serverId, entries) => {
+      const capped = entries.slice(-600);
+      set((state) => ({
+        servers: state.servers.map((s) =>
+          s.id === serverId ? { ...s, installLogs: capped } : s,
+        ),
+      }));
+      if (!get().backendAvailable) return;
+      try {
+        const res = await apiFetch<{ ok: boolean; server: ServerRecord }>(
+          `/api/servers/${encodeURIComponent(serverId)}/install-logs`,
+          { method: 'PUT', body: JSON.stringify({ mode: 'replace', entries: capped }) },
+          getAuth(),
+        );
+        if (res.server) {
+          set((state) => ({
+            servers: state.servers.map((s) => (s.id === serverId ? res.server : s)),
+          }));
+        }
+      } catch {
+        // Best-effort persistence; local state already updated
+      }
+    },
+
+    clearServerInstallLogs: async (serverId) => {
+      set((state) => ({
+        servers: state.servers.map((s) =>
+          s.id === serverId ? { ...s, installLogs: [] } : s,
+        ),
+      }));
+      if (!get().backendAvailable) return;
+      try {
+        const res = await apiFetch<{ ok: boolean; server: ServerRecord }>(
+          `/api/servers/${encodeURIComponent(serverId)}/install-logs`,
+          { method: 'DELETE' },
+          getAuth(),
+        );
+        if (res.server) {
+          set((state) => ({
+            servers: state.servers.map((s) => (s.id === serverId ? res.server : s)),
+          }));
+        }
+      } catch {
+        // Best-effort clear; local state already updated
+      }
     },
 
     revokeAgentServer: async (serverId) => {

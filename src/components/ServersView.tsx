@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   CheckCircle2,
@@ -22,6 +22,7 @@ import {
 } from '../client/serverSetupDraft';
 import {
   getResumableServerSetup,
+  TOTAL_WIZARD_STEPS,
   type ResumableServerSetup,
   type ServerSetupDraft,
   type WizardStep,
@@ -327,6 +328,8 @@ export function ServersView() {
   const checkServerTools = useReconStore((s) => s.checkServerTools);
   const updateServerTool = useReconStore((s) => s.updateServerTool);
   const runSignedAgentJob = useReconStore((s) => s.runSignedAgentJob);
+  const saveServerInstallLogs = useReconStore((s) => s.saveServerInstallLogs);
+  const clearServerInstallLogs = useReconStore((s) => s.clearServerInstallLogs);
   const revokeAgentServer = useReconStore((s) => s.revokeAgentServer);
   const rotateAgentKey = useReconStore((s) => s.rotateAgentKey);
   const openWorkflow = useReconStore((s) => s.openWorkflow);
@@ -375,10 +378,20 @@ export function ServersView() {
     return list.find((r) => r.fromDraft) ?? list[0] ?? null;
   }, [resumableByServerId]);
 
+  const persistTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
+
+  useEffect(() => {
+    return () => {
+      for (const timer of Object.values(persistTimersRef.current)) {
+        clearTimeout(timer);
+      }
+    };
+  }, []);
+
   const openResumeSetup = (srv: ServerRecord, stepOverride?: WizardStep) => {
     const draft = setupDrafts[srv.id] ?? null;
     const resumable = resumableByServerId[srv.id] ?? null;
-    const targetStep = stepOverride ?? resumable?.step ?? (srv.agentOnline ? 7 : 4);
+    const targetStep = stepOverride ?? resumable?.step ?? (srv.agentOnline ? 6 : 4);
     setSelectedServerId(srv.id);
     setWizardInitialServer(srv);
     setWizardInitialEnroll(loadCachedEnrollResponse(srv.id));
@@ -393,6 +406,7 @@ export function ServersView() {
     stream: LiveTerminalEntry['stream'],
     line: string,
     ts = new Date().toISOString(),
+    flushNow = false,
   ) => {
     const entry: LiveTerminalEntry = {
       id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
@@ -401,12 +415,26 @@ export function ServersView() {
       stream,
       line,
     };
+    const srvSaved = servers.find((s) => s.id === srvId)?.installLogs ?? [];
     setToolTerminalByServer((prev) => {
-      const existing = prev[srvId] ?? [];
+      const existing = prev[srvId] ?? srvSaved;
       const next = [...existing, entry];
+      const capped = next.length > 600 ? next.slice(next.length - 600) : next;
+      if (persistTimersRef.current[srvId]) {
+        clearTimeout(persistTimersRef.current[srvId]);
+        delete persistTimersRef.current[srvId];
+      }
+      if (flushNow) {
+        void saveServerInstallLogs(srvId, capped);
+      } else {
+        persistTimersRef.current[srvId] = setTimeout(() => {
+          delete persistTimersRef.current[srvId];
+          void saveServerInstallLogs(srvId, capped);
+        }, 650);
+      }
       return {
         ...prev,
-        [srvId]: next.length > 800 ? next.slice(next.length - 800) : next,
+        [srvId]: capped,
       };
     });
   };
@@ -488,7 +516,9 @@ export function ServersView() {
 
   const isAgent = selectedServer?.connectionType === 'agent';
   const selectedResumable = selectedServer ? resumableByServerId[selectedServer.id] ?? null : null;
-  const selectedTerminalEntries = selectedServer ? toolTerminalByServer[selectedServer.id] ?? [] : [];
+  const selectedTerminalEntries = selectedServer
+    ? toolTerminalByServer[selectedServer.id] ?? selectedServer.installLogs ?? []
+    : [];
   const installedToolCount = selectedServer
     ? CORE_TOOL_BINARIES.filter((bin) => Boolean(selectedServer.tools[bin]?.installed)).length
     : 0;
@@ -536,7 +566,7 @@ export function ServersView() {
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] text-[12.5px] font-medium hover:brightness-105 whitespace-nowrap"
                 >
                   <Play className="w-3.5 h-3.5" aria-hidden="true" />
-                  Continue setup (Step {selectedResumable.step}/7)
+                  Continue setup (Step {selectedResumable.step}/{TOTAL_WIZARD_STEPS})
                 </button>
               ) : (
                 selectedServer.agentMode === 'allow-installs' &&
@@ -544,7 +574,7 @@ export function ServersView() {
                   <button
                     type="button"
                     data-testid="open-tool-installer-btn"
-                    onClick={() => openResumeSetup(selectedServer, 7)}
+                    onClick={() => openResumeSetup(selectedServer, 6)}
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] text-[12.5px] text-[var(--rf-fg)] hover:border-[var(--rf-accent)] whitespace-nowrap"
                   >
                     <Wrench className="w-3.5 h-3.5" aria-hidden="true" />
@@ -1005,11 +1035,11 @@ export function ServersView() {
                             });
                             if (res.ok) {
                               const secs = res.latencyMs ? `${(res.latencyMs / 1000).toFixed(1)}s` : 'done';
-                              appendServerTerminal(srvId, bin, 'ok', `Installed / updated ${bin} cleanly (${secs}).`);
+                              appendServerTerminal(srvId, bin, 'ok', `Installed / updated ${bin} cleanly (${secs}).`, new Date().toISOString(), true);
                               setToast({ kind: 'ok', message: `Installed / updated ${bin} via signed agent job.` });
                             } else {
                               const errText = res.error || `Failed to install ${bin}`;
-                              appendServerTerminal(srvId, bin, 'err', `ERROR: ${errText}`);
+                              appendServerTerminal(srvId, bin, 'err', `ERROR: ${errText}`, new Date().toISOString(), true);
                               setToast({ kind: 'err', message: errText });
                             }
                           } else {
@@ -1017,7 +1047,7 @@ export function ServersView() {
                           }
                         } catch (err) {
                           const errText = err instanceof Error ? err.message : `Failed to install ${bin}`;
-                          if (isAgent) appendServerTerminal(srvId, bin, 'err', `ERROR: ${errText}`);
+                          if (isAgent) appendServerTerminal(srvId, bin, 'err', `ERROR: ${errText}`, new Date().toISOString(), true);
                           setToast({ kind: 'err', message: errText });
                         } finally {
                           setBusyTool(null);
@@ -1032,28 +1062,29 @@ export function ServersView() {
                 );
               })}
             </div>
-
-            {/* Inline Live Tool Install Terminal when installing/updating from Server Detail */}
-            {isAgent && (selectedTerminalEntries.length > 0 || Boolean(busyTool)) && (
-              <div className="mt-3">
-                <LiveInstallTerminal
-                  entries={selectedTerminalEntries}
-                  activeTool={busyTool}
-                  isRunning={Boolean(busyTool)}
-                  startedAtMs={toolStartedAtMs}
-                  onClear={() =>
-                    setToolTerminalByServer((prev) => ({
-                      ...prev,
-                      [selectedServer.id]: [],
-                    }))
-                  }
-                  testId="server-tool-live-terminal"
-                />
-              </div>
-            )}
           </div>
         )}
       </div>
+
+      {/* Saved / Live Tool Install Terminal — always at the bottom of the server card */}
+      {isAgent && (selectedTerminalEntries.length > 0 || Boolean(busyTool)) && (
+        <div className="pt-1">
+          <LiveInstallTerminal
+            entries={selectedTerminalEntries}
+            activeTool={busyTool}
+            isRunning={Boolean(busyTool)}
+            startedAtMs={toolStartedAtMs}
+            onClear={() => {
+              setToolTerminalByServer((prev) => ({
+                ...prev,
+                [selectedServer.id]: [],
+              }));
+              void clearServerInstallLogs(selectedServer.id);
+            }}
+            testId="server-tool-live-terminal"
+          />
+        </div>
+      )}
     </div>
   ) : null;
 
@@ -1111,7 +1142,7 @@ export function ServersView() {
               Setup incomplete for <code className="font-mono">{firstResumable.serverName}</code>
             </span>
             <span className="font-mono text-[11.5px] text-[var(--rf-mut)] truncate hidden sm:inline">
-              · Step {firstResumable.step}/7 ({firstResumable.stepTitle}) — {firstResumable.reason}
+              · Step {firstResumable.step}/{TOTAL_WIZARD_STEPS} ({firstResumable.stepTitle}) — {firstResumable.reason}
             </span>
           </div>
           <button
@@ -1211,7 +1242,7 @@ export function ServersView() {
                   </div>
                   {resumable && (
                     <div className="mt-1 font-mono text-[10.5px] text-[var(--rf-warn)] truncate">
-                      Setup paused · Step {resumable.step}/7
+                      Setup paused · Step {resumable.step}/{TOTAL_WIZARD_STEPS}
                     </div>
                   )}
                 </button>

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -34,6 +34,7 @@ import {
   canNavigateToStep,
   getLockedStepReason,
   getWizardStepStatus,
+  TOTAL_WIZARD_STEPS,
   WIZARD_STEPS,
   type ServerSetupDraft,
   type WizardProgressSnapshot,
@@ -48,6 +49,7 @@ import {
   evaluateToolDependencies,
   type AgentDependencySnapshot,
 } from '../shared/toolDependencies';
+import { cleanToolVersion } from '../shared/toolVersion';
 import type { ServerRecord, ServerSystemFamily } from '../shared/types';
 import { useReconStore, type AgentEnrollResponse } from '../store/useReconStore';
 import { LiveInstallTerminal, type LiveTerminalEntry } from './LiveInstallTerminal';
@@ -166,6 +168,8 @@ export function AddServerWizard({
   const subscribeAgentStatus = useReconStore((s) => s.subscribeAgentStatus);
   const runSignedAgentJob = useReconStore((s) => s.runSignedAgentJob);
   const initializeWorkspaceSigningKey = useReconStore((s) => s.initializeWorkspaceSigningKey);
+  const saveServerInstallLogs = useReconStore((s) => s.saveServerInstallLogs);
+  const clearServerInstallLogs = useReconStore((s) => s.clearServerInstallLogs);
   const workspaceId = useReconStore((s) => s.workspaceId);
   const servers = useReconStore((s) => s.servers);
   const workspaceSigningKey = useReconStore((s) => s.workspaceSigningKey);
@@ -202,7 +206,7 @@ export function AddServerWizard({
     initialDraft?.installCommandCopied ?? Boolean(initialServer?.agentPublicKey || initialServer?.agentOnline),
   );
   const [connectionTestSkipped, setConnectionTestSkipped] = useState<boolean>(
-    initialDraft?.connectionTestSkipped ?? Boolean(initialStep === 7 && !initialServer?.onboarded),
+    initialDraft?.connectionTestSkipped ?? Boolean(initialStep === 6 && !initialServer?.onboarded),
   );
 
   // Custom reachable server URL override for self-hosted private / loopback setups
@@ -222,7 +226,7 @@ export function AddServerWizard({
   );
   const [secondsLeft, setSecondsLeft] = useState<number>(900);
 
-  // Step 6 Test Connection state
+  // Step 5 Test Connection state
   const [testingConn, setTestingConn] = useState(false);
   const [testResult, setTestResult] = useState<{
     ok: boolean;
@@ -246,7 +250,7 @@ export function AddServerWizard({
     return null;
   });
 
-  // Step 7 Tool Install state & live terminal stream
+  // Step 6 Tool Install state & server-persisted live terminal stream
   const [selectedTools, setSelectedTools] = useState<AllowlistedTool[]>(() => {
     const saved = initialDraft?.selectedTools;
     if (saved && saved.length > 0) {
@@ -256,16 +260,67 @@ export function AddServerWizard({
   });
   const [toolStates, setToolStates] = useState<Record<string, ToolInstallState>>({});
   const [installingTools, setInstallingTools] = useState(false);
+  const [checkingInstalledTools, setCheckingInstalledTools] = useState(false);
   const [activeInstallTool, setActiveInstallTool] = useState<string | null>(null);
   const [installStartedAtMs, setInstallStartedAtMs] = useState<number | null>(null);
-  const [terminalEntries, setTerminalEntries] = useState<LiveTerminalEntry[]>([]);
+  const [terminalEntries, setTerminalEntries] = useState<LiveTerminalEntry[]>(
+    () => (initialServer?.installLogs ?? []) as LiveTerminalEntry[],
+  );
+
+  const terminalEntriesRef = useRef<LiveTerminalEntry[]>(terminalEntries);
+  terminalEntriesRef.current = terminalEntries;
+  const persistLogsTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const userClearedLogsRef = useRef(false);
+  const autoCheckedServerRef = useRef<string | null>(null);
+
+  const currentServer = useMemo(
+    () => (serverId ? servers.find((s) => s.id === serverId) ?? enrollData?.server ?? null : null),
+    [serverId, servers, enrollData],
+  );
+
+  // Hydrate terminal logs from server record when available and not locally cleared
+  useEffect(() => {
+    if (userClearedLogsRef.current) return;
+    const savedLogs = currentServer?.installLogs;
+    if (savedLogs && savedLogs.length > 0 && terminalEntriesRef.current.length === 0) {
+      setTerminalEntries(savedLogs);
+    }
+  }, [currentServer?.installLogs]);
+
+  // Clear pending debounced log save timer on unmount
+  useEffect(() => {
+    return () => {
+      if (persistLogsTimerRef.current) {
+        clearTimeout(persistLogsTimerRef.current);
+      }
+    };
+  }, []);
+
+  const schedulePersistTerminalLogs = (nextEntries: LiveTerminalEntry[], immediate = false) => {
+    if (!serverId) return;
+    if (persistLogsTimerRef.current) {
+      clearTimeout(persistLogsTimerRef.current);
+      persistLogsTimerRef.current = null;
+    }
+    const capped = nextEntries.slice(-600);
+    if (immediate) {
+      void saveServerInstallLogs(serverId, capped);
+      return;
+    }
+    persistLogsTimerRef.current = setTimeout(() => {
+      persistLogsTimerRef.current = null;
+      void saveServerInstallLogs(serverId, terminalEntriesRef.current.slice(-600));
+    }, 650);
+  };
 
   const appendTerminalEntry = (
     tool: string,
     stream: LiveTerminalEntry['stream'],
     line: string,
     ts = new Date().toISOString(),
+    flushNow = false,
   ) => {
+    userClearedLogsRef.current = false;
     const entry: LiveTerminalEntry = {
       id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       ts,
@@ -273,16 +328,12 @@ export function AddServerWizard({
       stream,
       line,
     };
-    setTerminalEntries((prev) => {
-      const next = [...prev, entry];
-      return next.length > 1200 ? next.slice(next.length - 1200) : next;
-    });
+    const next = [...terminalEntriesRef.current, entry];
+    const capped = next.length > 600 ? next.slice(next.length - 600) : next;
+    terminalEntriesRef.current = capped;
+    setTerminalEntries(capped);
+    schedulePersistTerminalLogs(capped, flushNow);
   };
-
-  const currentServer = useMemo(
-    () => (serverId ? servers.find((s) => s.id === serverId) ?? enrollData?.server ?? null : null),
-    [serverId, servers, enrollData],
-  );
 
   // Detected origin & active origin (with user override support)
   const detectedOrigin = useMemo(() => {
@@ -464,10 +515,10 @@ export function AddServerWizard({
   }, [serverId, enrollData, busy, agentAuthenticated, step, agentMode, regenerateAgentEnrollToken]);
 
   const handleClosePaused = () => {
-    if (serverId && step < 7) {
+    if (serverId && step < TOTAL_WIZARD_STEPS) {
       setToast({
         kind: 'info',
-        message: `Setup paused at Step ${step} of 7 — click "Continue setup" on the Servers page anytime to resume.`,
+        message: `Setup paused at Step ${step} of ${TOTAL_WIZARD_STEPS} — click "Continue setup" on the Servers page anytime to resume.`,
       });
     } else if (serverId && installingTools) {
       setToast({
@@ -655,6 +706,82 @@ export function AddServerWizard({
     }
   };
 
+  const runToolVersionCheck = async (opts?: { autoSelectMissing?: boolean }) => {
+    if (!serverId || !agentAuthenticated) return;
+    setCheckingInstalledTools(true);
+    setActiveInstallTool('version-check');
+    setInstallStartedAtMs(Date.now());
+    appendTerminalEntry('check', 'system', 'Checking installed recon tools on server using version commands (-v)...');
+    try {
+      const res = await runSignedAgentJob(serverId, {
+        type: 'system_info',
+        timeoutSec: 30,
+      });
+      if (!res.ok) {
+        appendTerminalEntry(
+          'check',
+          'err',
+          `Version check failed: ${res.error || res.result?.error || 'agent did not respond'}`,
+          new Date().toISOString(),
+          true,
+        );
+        return;
+      }
+      const detectedTools = (res.result?.data?.tools ?? res.server?.tools ?? currentServer?.tools ?? {}) as Record<
+        string,
+        { installed?: boolean; version?: string | null; path?: string }
+      >;
+      let installedCount = 0;
+      const missingIds: AllowlistedTool[] = [];
+      for (const tool of INSTALLABLE_TOOLS) {
+        const info = detectedTools[tool.id];
+        if (info?.installed) {
+          installedCount += 1;
+          const ver = cleanToolVersion(info.version) || 'installed';
+          appendTerminalEntry('check', 'ok', `[INSTALLED] ${tool.name} (${ver})${info.path ? ` — ${info.path}` : ''}`);
+        } else {
+          missingIds.push(tool.id);
+          appendTerminalEntry('check', 'system', `[MISSING]   ${tool.name} — not installed`);
+        }
+      }
+      appendTerminalEntry(
+        'check',
+        installedCount > 0 ? 'ok' : 'system',
+        `Tool check complete: ${installedCount}/${INSTALLABLE_TOOLS.length} installed (${missingIds.length} missing).`,
+        new Date().toISOString(),
+        true,
+      );
+      if (opts?.autoSelectMissing) {
+        setSelectedTools((prev) => {
+          const remaining = prev.filter((id) => !detectedTools[id]?.installed);
+          if (remaining.length > 0) return remaining;
+          return missingIds;
+        });
+      }
+    } catch (err) {
+      appendTerminalEntry(
+        'check',
+        'err',
+        `Version check error: ${err instanceof Error ? err.message : 'failed to query agent'}`,
+        new Date().toISOString(),
+        true,
+      );
+    } finally {
+      setCheckingInstalledTools(false);
+      setActiveInstallTool(null);
+      setInstallStartedAtMs(null);
+    }
+  };
+
+  // Automatically check installed tools via version command when entering Step 6 (Install tools)
+  useEffect(() => {
+    if (step !== 6 || !serverId || !agentAuthenticated) return;
+    if (autoCheckedServerRef.current === serverId) return;
+    autoCheckedServerRef.current = serverId;
+    void runToolVersionCheck({ autoSelectMissing: true });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [step, serverId, agentAuthenticated]);
+
   const runSingleToolInstall = async (tool: AllowlistedTool) => {
     if (!serverId) return;
     setActiveInstallTool(tool);
@@ -751,14 +878,14 @@ export function AddServerWizard({
           : (res.logs ?? []).map((l) => l.line);
       if (res.ok) {
         const secs = res.latencyMs ? `${(res.latencyMs / 1000).toFixed(1)}s` : 'done';
-        appendTerminalEntry(tool, 'ok', `Installed ${tool} cleanly (${secs}).`);
+        appendTerminalEntry(tool, 'ok', `Installed ${tool} cleanly (${secs}).`, new Date().toISOString(), true);
         setToolStates((prev) => ({
           ...prev,
           [tool]: { status: 'done', logs: finalLines.length > 0 ? finalLines : [`Installed ${tool} cleanly.`] },
         }));
       } else {
         const errText = res.error || res.result?.error || `Install of ${tool} failed`;
-        appendTerminalEntry(tool, 'err', `ERROR: ${errText}`);
+        appendTerminalEntry(tool, 'err', `ERROR: ${errText}`, new Date().toISOString(), true);
         setToolStates((prev) => ({
           ...prev,
           [tool]: {
@@ -770,7 +897,7 @@ export function AddServerWizard({
       }
     } catch (err) {
       const errText = err instanceof Error ? err.message : `Failed to install ${tool}`;
-      appendTerminalEntry(tool, 'err', `ERROR: ${errText}`);
+      appendTerminalEntry(tool, 'err', `ERROR: ${errText}`, new Date().toISOString(), true);
       setToolStates((prev) => ({
         ...prev,
         [tool]: {
@@ -850,7 +977,7 @@ export function AddServerWizard({
                   {name.trim() ? `Add server — ${name.trim()}` : 'Add recon server'}
                 </h2>
                 <span className="hidden sm:inline text-[12px] text-[var(--rf-mut)] font-mono tabular-nums whitespace-nowrap shrink-0">
-                  · Step {step} of 7
+                  · Step {step} of {TOTAL_WIZARD_STEPS}
                 </span>
               </div>
               <p className="text-[12px] text-[var(--rf-mut)] truncate">
@@ -877,7 +1004,7 @@ export function AddServerWizard({
             {step}. {currentStepMeta.title}
           </span>
           <span className="font-mono text-[11px] text-[var(--rf-mut)] tabular-nums">
-            {step} / 7
+            {step} / {TOTAL_WIZARD_STEPS}
           </span>
         </div>
 
@@ -891,6 +1018,7 @@ export function AddServerWizard({
             <ol className="space-y-1">
               {WIZARD_STEPS.map((item) => {
                 const status = getWizardStepStatus(item.num, progressSnapshot);
+                const isActive = item.num === step;
                 const allowed = canNavigateToStep(item.num, progressSnapshot);
                 const lockedReason = getLockedStepReason(item.num, progressSnapshot);
 
@@ -900,9 +1028,10 @@ export function AddServerWizard({
                       type="button"
                       disabled={!allowed || busy || installingTools}
                       title={lockedReason ?? item.title}
-                      aria-current={status === 'current' ? 'step' : undefined}
+                      aria-current={isActive ? 'step' : undefined}
                       data-testid={`wizard-rail-step-${item.num}`}
                       data-step-status={status}
+                      data-step-active={isActive ? 'true' : 'false'}
                       onClick={() => {
                         if (allowed) {
                           setErrorMsg(null);
@@ -910,7 +1039,7 @@ export function AddServerWizard({
                         }
                       }}
                       className={`w-full text-left px-2.5 py-2 rounded-md border flex items-center gap-2.5 transition-colors focus-visible:outline-2 focus-visible:outline-[var(--rf-accent)] ${
-                        status === 'current'
+                        isActive
                           ? 'border-[var(--rf-accent)]/70 bg-[var(--rf-panel)] text-[var(--rf-fg)]'
                           : status === 'completed'
                             ? 'border-transparent hover:bg-[var(--rf-panel)]/70 text-[var(--rf-fg)]'
@@ -1304,32 +1433,34 @@ docker run -d --name reconflow-agent --restart unless-stopped \\
                       <span className="font-mono text-[11px] text-[var(--rf-mut)]">Fixed root helper</span>
                     </div>
                     <p className="text-[12px] text-[var(--rf-mut)] leading-relaxed">
-                      Installs a narrow, root-owned helper (<code className="font-mono">/usr/local/lib/reconflow/install-helper</code>) so you can install or update allowlisted recon tools from Step 7.
+                      Lets ReconFlow install and update allowlisted recon tools directly into the agent&apos;s isolated state directory from Step 6 (and from the server card).
                     </p>
                   </button>
                 </div>
               </div>
             )}
 
-            {/* STEP 4: Install the agent */}
-            {step === 4 && enrollData && effectiveCommands && (
+            {/* STEP 4 (Merged): Install & connect the agent */}
+            {step === 4 && (
               <div className="space-y-4" data-testid="wizard-step-4">
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div className="space-y-1">
-                    <h3 className="text-[15px] font-semibold text-[var(--rf-fg)]">Install &amp; enroll the agent</h3>
+                    <h3 className="text-[15px] font-semibold text-[var(--rf-fg)]">Install &amp; connect agent</h3>
                     <p className="text-[12.5px] text-[var(--rf-mut)]">
-                      Run this one-line command on your target server. The enrollment token is single-use and expires in 15 minutes.
+                      Run the one-line installer on your target server. Connection status below updates live as soon as the agent authenticates.
                     </p>
                   </div>
                   <div className="flex items-center gap-2 font-mono text-[11.5px] shrink-0">
-                    <span
-                      className={`inline-flex items-center gap-1.5 tabular-nums ${
-                        secondsLeft === 0 ? 'text-[var(--rf-bad)]' : 'text-[var(--rf-mut)]'
-                      }`}
-                    >
-                      <Clock className="w-3.5 h-3.5" aria-hidden="true" />
-                      {secondsLeft === 0 ? 'Token expired' : `Expires in ${countdownLabel}`}
-                    </span>
+                    {enrollData && !agentAuthenticated && (
+                      <span
+                        className={`inline-flex items-center gap-1.5 tabular-nums ${
+                          secondsLeft === 0 ? 'text-[var(--rf-bad)]' : 'text-[var(--rf-mut)]'
+                        }`}
+                      >
+                        <Clock className="w-3.5 h-3.5" aria-hidden="true" />
+                        {secondsLeft === 0 ? 'Token expired' : `Expires in ${countdownLabel}`}
+                      </span>
+                    )}
                     <button
                       type="button"
                       onClick={() => void handleRegenerateToken()}
@@ -1338,332 +1469,318 @@ docker run -d --name reconflow-agent --restart unless-stopped \\
                       className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] text-[var(--rf-fg)] hover:border-[var(--rf-accent)] whitespace-nowrap transition-colors"
                     >
                       <RotateCcw className={`w-3 h-3 ${busy ? 'animate-spin' : ''}`} aria-hidden="true" />
-                      Regenerate
+                      {enrollData ? 'Regenerate' : 'Generate new token'}
                     </button>
                   </div>
                 </div>
 
-                {/* Private / Loopback Reachability Advisory */}
-                <ServerReachabilityPanel
-                  detectedOrigin={detectedOrigin}
-                  activeOrigin={activeOrigin}
-                  onChangeOrigin={setCustomServerUrl}
-                  onCopyText={handleCopy}
-                  copiedId={copiedId}
-                />
-
-                {/* Self-hosted binary download & workspace trust metadata strip */}
-                <div className="rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-x-4 gap-y-2 text-[11.5px]">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <Download className="w-3.5 h-3.5 text-[var(--rf-accent)] shrink-0" aria-hidden="true" />
-                    <span className="text-[var(--rf-mut)]">Binary source:</span>
-                    <code className="font-mono text-[var(--rf-fg)] truncate" data-testid="agent-download-source">
-                      {effectiveCommands.releaseBaseUrl}
-                    </code>
-                    <span className="text-[var(--rf-mut)] hidden sm:inline">
-                      · {effectiveCommands.releaseSource === 'self-hosted' ? 'Served by this ReconFlow instance' : 'Custom mirror'}
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-1.5 min-w-0">
-                    <Shield
-                      className={`w-3.5 h-3.5 shrink-0 ${
-                        activeTrustFingerprint ? 'text-[var(--rf-ok)]' : 'text-[var(--rf-warn)]'
-                      }`}
-                      aria-hidden="true"
+                {enrollData && effectiveCommands ? (
+                  <>
+                    {/* Private / Loopback Reachability Advisory */}
+                    <ServerReachabilityPanel
+                      detectedOrigin={detectedOrigin}
+                      activeOrigin={activeOrigin}
+                      onChangeOrigin={setCustomServerUrl}
+                      onCopyText={handleCopy}
+                      copiedId={copiedId}
                     />
-                    <span className="text-[var(--rf-mut)]">Trust key:</span>
-                    <code
-                      className={`font-mono ${activeTrustFingerprint ? 'text-[var(--rf-fg)]' : 'text-[var(--rf-warn)]'}`}
-                      data-testid="workspace-trust-fp"
-                    >
-                      {formatShortFingerprint(activeTrustFingerprint ?? '')}
-                    </code>
-                  </div>
-                </div>
 
-                {!activeTrustFingerprint && (
-                  <div
-                    role="alert"
-                    data-testid="trust-key-uninitialized-notice"
-                    className="rounded-md border border-[var(--rf-warn)]/50 bg-[var(--rf-warn)]/[0.08] p-3.5 text-[12px] space-y-2.5"
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="font-semibold text-[var(--rf-fg)] flex items-center gap-2">
-                        <AlertTriangle className="w-4 h-4 text-[var(--rf-warn)] shrink-0" aria-hidden="true" />
-                        Workspace trust key is uninitialized — agent enrollment will be rejected
+                    {/* Self-hosted binary download & workspace trust metadata strip */}
+                    <div className="rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-x-4 gap-y-2 text-[11.5px]">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <Download className="w-3.5 h-3.5 text-[var(--rf-accent)] shrink-0" aria-hidden="true" />
+                        <span className="text-[var(--rf-mut)]">Binary source:</span>
+                        <code className="font-mono text-[var(--rf-fg)] truncate" data-testid="agent-download-source">
+                          {effectiveCommands.releaseBaseUrl}
+                        </code>
+                        <span className="text-[var(--rf-mut)] hidden sm:inline">
+                          · {effectiveCommands.releaseSource === 'self-hosted' ? 'Served by this ReconFlow instance' : 'Custom mirror'}
+                        </span>
                       </div>
-                      {subtleCryptoReady && (
-                        <button
-                          type="button"
-                          disabled={initializingKey}
-                          onClick={() => void handleInitializeTrustKey()}
-                          data-testid="init-trust-key-btn"
-                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] text-[11.5px] font-medium hover:brightness-105 disabled:opacity-50"
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <Shield
+                          className={`w-3.5 h-3.5 shrink-0 ${
+                            activeTrustFingerprint ? 'text-[var(--rf-ok)]' : 'text-[var(--rf-warn)]'
+                          }`}
+                          aria-hidden="true"
+                        />
+                        <span className="text-[var(--rf-mut)]">Trust key:</span>
+                        <code
+                          className={`font-mono ${activeTrustFingerprint ? 'text-[var(--rf-fg)]' : 'text-[var(--rf-warn)]'}`}
+                          data-testid="workspace-trust-fp"
                         >
-                          <KeyRound className="w-3.5 h-3.5" aria-hidden="true" />
-                          {initializingKey ? 'Initializing...' : 'Initialize trust key'}
-                        </button>
-                      )}
+                          {formatShortFingerprint(activeTrustFingerprint ?? '')}
+                        </code>
+                      </div>
                     </div>
-                    {subtleCryptoReady ? (
-                      <p className="text-[var(--rf-mut)] leading-relaxed">
-                        Your browser supports WebCrypto, but the workspace ECDSA P-256 signing key has not been uploaded yet. Click{' '}
-                        <strong className="text-[var(--rf-fg)]">Initialize trust key</strong> above before running the enroll command.
-                      </p>
-                    ) : (
-                      <div className="space-y-2 text-[var(--rf-mut)] leading-relaxed">
-                        <p>
-                          ReconFlow automatically generates your workspace&apos;s ECDSA P-256 trust key in the browser on first load using WebCrypto (
-                          <code className="font-mono text-[var(--rf-fg)]">crypto.subtle</code>). Browsers block{' '}
-                          <code className="font-mono text-[var(--rf-fg)]">crypto.subtle</code> on plain{' '}
-                          <code className="font-mono text-[var(--rf-fg)]">http://&lt;ip&gt;</code> origins, so enrolling right now fails with{' '}
-                          <code className="font-mono text-[var(--rf-fg)]">server did not return a workspace signing public key</code>.
-                        </p>
-                        <div className="rounded border border-[var(--rf-line)] bg-[var(--rf-bg)] p-2.5 space-y-1.5 text-[11.5px]">
-                          <div className="font-medium text-[var(--rf-fg)]">
-                            Fix option A (fastest, no domain needed) — open ReconFlow over an SSH tunnel:
+
+                    {!activeTrustFingerprint && (
+                      <div
+                        role="alert"
+                        data-testid="trust-key-uninitialized-notice"
+                        className="rounded-md border border-[var(--rf-warn)]/50 bg-[var(--rf-warn)]/[0.08] p-3.5 text-[12px] space-y-2.5"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="font-semibold text-[var(--rf-fg)] flex items-center gap-2">
+                            <AlertTriangle className="w-4 h-4 text-[var(--rf-warn)] shrink-0" aria-hidden="true" />
+                            Workspace trust key is uninitialized — agent enrollment will be rejected
                           </div>
-                          <div className="flex items-center justify-between gap-2 bg-[var(--rf-code)] px-2.5 py-1.5 rounded border border-white/10">
-                            <code className="font-mono text-[var(--rf-code-fg)] truncate">{sshTunnelHelper.sshCmd}</code>
+                          {subtleCryptoReady && (
                             <button
                               type="button"
-                              onClick={() => void handleCopy('ssh-tunnel-cmd', sshTunnelHelper.sshCmd)}
-                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-[var(--rf-line)] bg-[var(--rf-panel)] text-[11px] text-[var(--rf-fg)] hover:border-[var(--rf-accent)] shrink-0"
+                              disabled={initializingKey}
+                              onClick={() => void handleInitializeTrustKey()}
+                              data-testid="init-trust-key-btn"
+                              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] text-[11.5px] font-medium hover:brightness-105 disabled:opacity-50"
                             >
-                              {copiedId === 'ssh-tunnel-cmd' ? (
-                                <Check className="w-3 h-3 text-[var(--rf-ok)]" />
-                              ) : (
-                                <Copy className="w-3 h-3" />
-                              )}
-                              {copiedId === 'ssh-tunnel-cmd' ? 'Copied' : 'Copy'}
+                              <KeyRound className="w-3.5 h-3.5" aria-hidden="true" />
+                              {initializingKey ? 'Initializing...' : 'Initialize trust key'}
                             </button>
-                          </div>
-                          <p>
-                            Then open <code className="font-mono text-[var(--rf-fg)]">{sshTunnelHelper.localUrl}</code> in your browser (a Secure Context) — the trust key initializes automatically. Keep{' '}
-                            <strong className="text-[var(--rf-fg)]">Reachable ReconFlow URL</strong> set to{' '}
-                            <code className="font-mono text-[var(--rf-fg)]">{activeOrigin}</code> if your agent connects over LAN.
+                          )}
+                        </div>
+                        {subtleCryptoReady ? (
+                          <p className="text-[var(--rf-mut)] leading-relaxed">
+                            Your browser supports WebCrypto, but the workspace ECDSA P-256 signing key has not been uploaded yet. Click{' '}
+                            <strong className="text-[var(--rf-fg)]">Initialize trust key</strong> above before running the enroll command.
                           </p>
-                          <div className="pt-1 font-medium text-[var(--rf-fg)]">
-                            Fix option B (production recommended) — enable HTTPS via{' '}
-                            <code className="font-mono">sh scripts/setup.sh</code> (Option 1 Caddy or Option 2 Nginx UI).
+                        ) : (
+                          <div className="space-y-2 text-[var(--rf-mut)] leading-relaxed">
+                            <p>
+                              ReconFlow automatically generates your workspace&apos;s ECDSA P-256 trust key in the browser on first load using WebCrypto (
+                              <code className="font-mono text-[var(--rf-fg)]">crypto.subtle</code>). Browsers block{' '}
+                              <code className="font-mono text-[var(--rf-fg)]">crypto.subtle</code> on plain{' '}
+                              <code className="font-mono text-[var(--rf-fg)]">http://&lt;ip&gt;</code> origins, so enrolling right now fails with{' '}
+                              <code className="font-mono text-[var(--rf-fg)]">server did not return a workspace signing public key</code>.
+                            </p>
+                            <div className="rounded border border-[var(--rf-line)] bg-[var(--rf-bg)] p-2.5 space-y-1.5 text-[11.5px]">
+                              <div className="font-medium text-[var(--rf-fg)]">
+                                Fix option A (fastest, no domain needed) — open ReconFlow over an SSH tunnel:
+                              </div>
+                              <div className="flex items-center justify-between gap-2 bg-[var(--rf-code)] px-2.5 py-1.5 rounded border border-white/10">
+                                <code className="font-mono text-[var(--rf-code-fg)] truncate">{sshTunnelHelper.sshCmd}</code>
+                                <button
+                                  type="button"
+                                  onClick={() => void handleCopy('ssh-tunnel-cmd', sshTunnelHelper.sshCmd)}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-[var(--rf-line)] bg-[var(--rf-panel)] text-[11px] text-[var(--rf-fg)] hover:border-[var(--rf-accent)] shrink-0"
+                                >
+                                  {copiedId === 'ssh-tunnel-cmd' ? (
+                                    <Check className="w-3 h-3 text-[var(--rf-ok)]" />
+                                  ) : (
+                                    <Copy className="w-3 h-3" />
+                                  )}
+                                  {copiedId === 'ssh-tunnel-cmd' ? 'Copied' : 'Copy'}
+                                </button>
+                              </div>
+                              <p>
+                                Then open <code className="font-mono text-[var(--rf-fg)]">{sshTunnelHelper.localUrl}</code> in your browser (a Secure Context) — the trust key initializes automatically. Keep{' '}
+                                <strong className="text-[var(--rf-fg)]">Reachable ReconFlow URL</strong> set to{' '}
+                                <code className="font-mono text-[var(--rf-fg)]">{activeOrigin}</code> if your agent connects over LAN.
+                              </p>
+                              <div className="pt-1 font-medium text-[var(--rf-fg)]">
+                                Fix option B (production recommended) — enable HTTPS via{' '}
+                                <code className="font-mono">sh scripts/setup.sh</code> (Option 1 Caddy or Option 2 Nginx UI).
+                              </div>
+                            </div>
                           </div>
-                        </div>
+                        )}
                       </div>
                     )}
-                  </div>
-                )}
 
-                {effectiveCommands.releaseSource === 'self-hosted' && !binariesBundled && (
-                  <div className="rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-3.5 py-2.5 text-[11.5px] text-[var(--rf-mut)] flex items-start gap-2">
-                    <Info className="w-3.5 h-3.5 text-[var(--rf-accent)] shrink-0 mt-0.5" aria-hidden="true" />
-                    <span>
-                      Docker builds bundle both <code className="font-mono text-[var(--rf-fg)]">linux/amd64</code> and{' '}
-                      <code className="font-mono text-[var(--rf-fg)]">linux/arm64</code> binaries automatically. If running directly without Docker, run{' '}
-                      <code className="font-mono text-[var(--rf-fg)]">sh scripts/build-agent.sh</code> on your ReconFlow host first.
-                    </span>
-                  </div>
-                )}
-
-                {/* Main Install Command */}
-                <div className="rounded-md border border-[var(--rf-accent)]/45 bg-[var(--rf-code)] overflow-hidden">
-                  <div className="px-3.5 py-2 border-b border-white/10 flex items-center justify-between gap-2">
-                    <span className="font-mono text-[11px] text-[var(--rf-mut)]">
-                      Install &amp; enroll command · {agentMode}
-                    </span>
-                    <button
-                      type="button"
-                      data-testid="copy-install-cmd-btn"
-                      onClick={() => void handleCopy('install-cmd', effectiveCommands.installCommand)}
-                      className="inline-flex items-center gap-1.5 px-3 py-1 rounded bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] text-[12px] font-medium hover:brightness-105 whitespace-nowrap transition-colors"
-                    >
-                      {copiedId === 'install-cmd' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                      {copiedId === 'install-cmd' ? 'Copied' : 'Copy command'}
-                    </button>
-                  </div>
-                  <pre
-                    data-testid="install-command-box"
-                    className="p-3.5 font-mono text-[12px] text-[var(--rf-code-fg)] whitespace-pre-wrap break-all select-all"
-                  >
-                    {effectiveCommands.installCommand}
-                  </pre>
-                </div>
-
-                {/* Expandable details */}
-                <div className="divide-y divide-[var(--rf-line)] rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)]/60 overflow-hidden">
-                  <div>
-                    <button
-                      type="button"
-                      onClick={() => setShowWhatItDoes((v) => !v)}
-                      aria-expanded={showWhatItDoes}
-                      className="w-full px-3.5 py-2.5 flex items-center justify-between text-[12px] font-medium text-[var(--rf-fg)] hover:bg-[var(--rf-panel2)]/40 transition-colors"
-                    >
-                      <span className="flex items-center gap-1.5">
-                        {showWhatItDoes ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
-                        Show what this script does
-                      </span>
-                      <span className="font-mono text-[11px] text-[var(--rf-mut)]">POSIX sh · SHA-256 verified</span>
-                    </button>
-                    {showWhatItDoes && (
-                      <ul className="px-5 pb-3 pt-2 text-[12px] text-[var(--rf-mut)] space-y-1.5 list-disc border-t border-[var(--rf-line)]">
-                        <li>Detects Linux architecture (amd64 / arm64) and downloads <code className="font-mono text-[var(--rf-fg)]">reconflow-agent</code> directly from <code className="font-mono text-[var(--rf-fg)]">{effectiveCommands.releaseBaseUrl}</code>.</li>
-                        <li>Verifies the binary against <code className="font-mono text-[var(--rf-fg)]">SHA256SUMS</code> and aborts immediately on mismatch.</li>
-                        <li>Creates unprivileged system user <code className="font-mono text-[var(--rf-fg)]">reconflow-agent</code> (or installs under <code className="font-mono text-[var(--rf-fg)]">~/.local/bin</code> when non-root).</li>
-                        <li>Generates an Ed25519 key pair (mode <code className="font-mono text-[var(--rf-fg)]">0600</code>), enrolls once with the token, and pins your workspace key via <code className="font-mono text-[var(--rf-fg)]">--trust-key</code>.</li>
-                        <li>Starts a hardened systemd service (<code className="font-mono text-[var(--rf-fg)]">NoNewPrivileges=yes</code>, <code className="font-mono text-[var(--rf-fg)]">ProtectSystem=strict</code>) opening an outbound WebSocket only.</li>
-                      </ul>
-                    )}
-                  </div>
-
-                  <div>
-                    <button
-                      type="button"
-                      onClick={() => setShowManualSteps((v) => !v)}
-                      aria-expanded={showManualSteps}
-                      className="w-full px-3.5 py-2.5 flex items-center justify-between text-[12px] font-medium text-[var(--rf-fg)] hover:bg-[var(--rf-panel2)]/40 transition-colors"
-                    >
-                      <span className="flex items-center gap-1.5">
-                        {showManualSteps ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
-                        Prefer not to pipe to sh? Download, inspect, then run manually
-                      </span>
-                      <span className="font-mono text-[11px] text-[var(--rf-mut)]">3 steps</span>
-                    </button>
-                    {showManualSteps && (
-                      <div className="p-3.5 border-t border-[var(--rf-line)] space-y-2">
-                        <div className="flex justify-end">
-                          <button
-                            type="button"
-                            onClick={() => void handleCopy('manual-cmd', effectiveCommands.manualDownloadCommand)}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-[var(--rf-line)] bg-[var(--rf-panel)] text-[11px] text-[var(--rf-fg)] hover:border-[var(--rf-accent)]"
-                          >
-                            {copiedId === 'manual-cmd' ? <Check className="w-3 h-3 text-[var(--rf-ok)]" /> : <Copy className="w-3 h-3" />}
-                            {copiedId === 'manual-cmd' ? 'Copied' : 'Copy manual steps'}
-                          </button>
-                        </div>
-                        <pre className="font-mono text-[11.5px] text-[var(--rf-code-fg)] whitespace-pre-wrap break-all bg-[var(--rf-code)] p-3 rounded border border-[var(--rf-line)]">
-                          {effectiveCommands.manualDownloadCommand}
-                        </pre>
+                    {effectiveCommands.releaseSource === 'self-hosted' && !binariesBundled && (
+                      <div className="rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-3.5 py-2.5 text-[11.5px] text-[var(--rf-mut)] flex items-start gap-2">
+                        <Info className="w-3.5 h-3.5 text-[var(--rf-accent)] shrink-0 mt-0.5" aria-hidden="true" />
+                        <span>
+                          Docker builds bundle both <code className="font-mono text-[var(--rf-fg)]">linux/amd64</code> and{' '}
+                          <code className="font-mono text-[var(--rf-fg)]">linux/arm64</code> binaries automatically. If running directly without Docker, run{' '}
+                          <code className="font-mono text-[var(--rf-fg)]">sh scripts/build-agent.sh</code> on your ReconFlow host first.
+                        </span>
                       </div>
                     )}
-                  </div>
-                </div>
-              </div>
-            )}
 
-            {/* STEP 5: Live Connect Status (Hard Gate for Steps 6-7) */}
-            {step === 5 && (
-              <div className="space-y-4" data-testid="wizard-step-5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="space-y-1">
-                    <h3 className="text-[15px] font-semibold text-[var(--rf-fg)]">Waiting for agent connection</h3>
-                    <p className="text-[12.5px] text-[var(--rf-mut)]">
-                      This page updates automatically as soon as your server enrolls and authenticates over WebSocket.
-                    </p>
-                  </div>
-                  <span
-                    data-testid="agent-live-state-badge"
-                    className={`font-mono text-[12px] font-medium ${
-                      agentAuthenticated
-                        ? 'text-[var(--rf-ok)]'
-                        : liveState === 'connected'
-                          ? 'text-[var(--rf-accent)]'
-                          : 'text-[var(--rf-warn)]'
-                    }`}
-                  >
+                    {/* Main Install Command */}
+                    <div className="rounded-md border border-[var(--rf-accent)]/45 bg-[var(--rf-code)] overflow-hidden">
+                      <div className="px-3.5 py-2 border-b border-white/10 flex items-center justify-between gap-2">
+                        <span className="font-mono text-[11px] text-[var(--rf-mut)]">
+                          Install &amp; enroll command · {agentMode}
+                        </span>
+                        <button
+                          type="button"
+                          data-testid="copy-install-cmd-btn"
+                          onClick={() => void handleCopy('install-cmd', effectiveCommands.installCommand)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1 rounded bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] text-[12px] font-medium hover:brightness-105 whitespace-nowrap transition-colors"
+                        >
+                          {copiedId === 'install-cmd' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                          {copiedId === 'install-cmd' ? 'Copied' : 'Copy command'}
+                        </button>
+                      </div>
+                      <pre
+                        data-testid="install-command-box"
+                        className="p-3.5 font-mono text-[12px] text-[var(--rf-code-fg)] whitespace-pre-wrap break-all select-all"
+                      >
+                        {effectiveCommands.installCommand}
+                      </pre>
+                    </div>
+
+                    {/* Expandable details */}
+                    <div className="divide-y divide-[var(--rf-line)] rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)]/60 overflow-hidden">
+                      <div>
+                        <button
+                          type="button"
+                          onClick={() => setShowWhatItDoes((v) => !v)}
+                          aria-expanded={showWhatItDoes}
+                          className="w-full px-3.5 py-2.5 flex items-center justify-between text-[12px] font-medium text-[var(--rf-fg)] hover:bg-[var(--rf-panel2)]/40 transition-colors"
+                        >
+                          <span className="flex items-center gap-1.5">
+                            {showWhatItDoes ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+                            Show what this script does
+                          </span>
+                          <span className="font-mono text-[11px] text-[var(--rf-mut)]">POSIX sh · SHA-256 verified</span>
+                        </button>
+                        {showWhatItDoes && (
+                          <ul className="px-5 pb-3 pt-2 text-[12px] text-[var(--rf-mut)] space-y-1.5 list-disc border-t border-[var(--rf-line)]">
+                            <li>Detects Linux architecture (amd64 / arm64) and downloads <code className="font-mono text-[var(--rf-fg)]">reconflow-agent</code> directly from <code className="font-mono text-[var(--rf-fg)]">{effectiveCommands.releaseBaseUrl}</code>.</li>
+                            <li>Verifies the binary against <code className="font-mono text-[var(--rf-fg)]">SHA256SUMS</code> and aborts immediately on mismatch.</li>
+                            <li>Creates unprivileged system user <code className="font-mono text-[var(--rf-fg)]">reconflow-agent</code> (or installs under <code className="font-mono text-[var(--rf-fg)]">~/.local/bin</code> when non-root).</li>
+                            <li>Generates an Ed25519 key pair (mode <code className="font-mono text-[var(--rf-fg)]">0600</code>), enrolls once with the token, and pins your workspace key via <code className="font-mono text-[var(--rf-fg)]">--trust-key</code>.</li>
+                            <li>Starts a hardened systemd service (<code className="font-mono text-[var(--rf-fg)]">NoNewPrivileges=yes</code>, <code className="font-mono text-[var(--rf-fg)]">ProtectSystem=strict</code>) opening an outbound WebSocket only.</li>
+                          </ul>
+                        )}
+                      </div>
+
+                      <div>
+                        <button
+                          type="button"
+                          onClick={() => setShowManualSteps((v) => !v)}
+                          aria-expanded={showManualSteps}
+                          className="w-full px-3.5 py-2.5 flex items-center justify-between text-[12px] font-medium text-[var(--rf-fg)] hover:bg-[var(--rf-panel2)]/40 transition-colors"
+                        >
+                          <span className="flex items-center gap-1.5">
+                            {showManualSteps ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+                            Prefer not to pipe to sh? Download, inspect, then run manually
+                          </span>
+                          <span className="font-mono text-[11px] text-[var(--rf-mut)]">3 steps</span>
+                        </button>
+                        {showManualSteps && (
+                          <div className="p-3.5 border-t border-[var(--rf-line)] space-y-2">
+                            <div className="flex justify-end">
+                              <button
+                                type="button"
+                                onClick={() => void handleCopy('manual-cmd', effectiveCommands.manualDownloadCommand)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-[var(--rf-line)] bg-[var(--rf-panel)] text-[11px] text-[var(--rf-fg)] hover:border-[var(--rf-accent)]"
+                              >
+                                {copiedId === 'manual-cmd' ? <Check className="w-3 h-3 text-[var(--rf-ok)]" /> : <Copy className="w-3 h-3" />}
+                                {copiedId === 'manual-cmd' ? 'Copied' : 'Copy manual steps'}
+                              </button>
+                            </div>
+                            <pre className="font-mono text-[11.5px] text-[var(--rf-code-fg)] whitespace-pre-wrap break-all bg-[var(--rf-code)] p-3 rounded border border-[var(--rf-line)]">
+                              {effectiveCommands.manualDownloadCommand}
+                            </pre>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </>
+                ) : (
+                  <div className="rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-3.5 py-3 text-[12px] text-[var(--rf-mut)]">
                     {agentAuthenticated
-                      ? 'Authenticated'
-                      : liveState === 'connected'
-                        ? 'Tunnel connected · verifying key'
-                        : 'Listening for agent'}
-                  </span>
-                </div>
+                      ? 'This agent is already enrolled and authenticated. Click "Generate new token" above only if you need to re-enroll the host.'
+                      : 'Preparing enrollment command...'}
+                  </div>
+                )}
 
-                {/* 3-stage live indicator */}
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 font-mono text-[11.5px]">
-                  {[
-                    {
-                      id: 'waiting',
-                      label: '1. Listening for enroll',
-                      reached: true,
-                    },
-                    {
-                      id: 'connected',
-                      label: '2. Tunnel connected',
-                      reached: liveState === 'connected' || agentAuthenticated,
-                    },
-                    {
-                      id: 'authenticated',
-                      label: '3. Ed25519 authenticated',
-                      reached: agentAuthenticated,
-                    },
-                  ].map((stage) => (
-                    <div
-                      key={stage.id}
-                      className={`rounded-md border p-3 flex items-center gap-2.5 ${
-                        stage.reached
-                          ? 'border-[var(--rf-ok)]/45 bg-[var(--rf-ok)]/[0.06] text-[var(--rf-fg)]'
-                          : 'border-[var(--rf-line)] bg-[var(--rf-bg)] text-[var(--rf-mut)]'
+                {/* Merged Live Connection Status */}
+                <div className="rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)]/80 p-4 space-y-3" data-testid="merged-connect-status">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-[13px] font-semibold text-[var(--rf-fg)]">Live agent connection</div>
+                    <span
+                      data-testid="agent-live-state-badge"
+                      className={`font-mono text-[11.5px] font-medium ${
+                        agentAuthenticated
+                          ? 'text-[var(--rf-ok)]'
+                          : liveState === 'connected'
+                            ? 'text-[var(--rf-accent)]'
+                            : 'text-[var(--rf-warn)]'
                       }`}
                     >
-                      {stage.reached ? (
-                        <CheckCircle2 className="w-4 h-4 text-[var(--rf-ok)] shrink-0" aria-hidden="true" />
-                      ) : (
-                        <Loader2 className="w-4 h-4 animate-spin shrink-0 text-[var(--rf-mut)]" aria-hidden="true" />
-                      )}
-                      <span className="truncate">{stage.label}</span>
-                    </div>
-                  ))}
-                </div>
-
-                {agentAuthenticated && currentServer ? (
-                  <div className="rounded-md border border-[var(--rf-ok)]/45 bg-[var(--rf-ok)]/[0.08] p-4 text-[12.5px] text-[var(--rf-fg)] space-y-1">
-                    <div className="font-semibold text-[var(--rf-ok)] flex items-center gap-2">
-                      <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
-                      Agent authenticated and online
-                    </div>
-                    <p className="text-[var(--rf-mut)]">
-                      Connected as <code className="font-mono font-semibold text-[var(--rf-fg)]">agent@{currentServer.agentHostname ?? currentServer.host}</code>{' '}
-                      ({currentServer.osInfo ?? 'Linux'} {currentServer.arch ?? ''}). You can now run the signed end-to-end test in Step 6.
-                    </p>
+                      {agentAuthenticated
+                        ? 'Authenticated'
+                        : liveState === 'connected'
+                          ? 'Tunnel connected · verifying key'
+                          : 'Listening for agent'}
+                    </span>
                   </div>
-                ) : (
-                  <div className="space-y-3">
-                    {reachability.isPrivateOrLocal && (
-                      <ServerReachabilityPanel
-                        detectedOrigin={detectedOrigin}
-                        activeOrigin={activeOrigin}
-                        onChangeOrigin={setCustomServerUrl}
-                        onCopyText={handleCopy}
-                        copiedId={copiedId}
-                        compact
-                      />
-                    )}
-                    <div className="rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] p-4 text-[12px] text-[var(--rf-mut)] space-y-2">
-                      <div className="font-semibold text-[var(--rf-fg)]">
-                        Not connecting after 30 seconds? Check these items on your target server:
+
+                  {/* 3-stage live indicator */}
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 font-mono text-[11.5px]">
+                    {[
+                      {
+                        id: 'waiting',
+                        label: '1. Listening for enroll',
+                        reached: true,
+                      },
+                      {
+                        id: 'connected',
+                        label: '2. Tunnel connected',
+                        reached: liveState === 'connected' || agentAuthenticated,
+                      },
+                      {
+                        id: 'authenticated',
+                        label: '3. Ed25519 authenticated',
+                        reached: agentAuthenticated,
+                      },
+                    ].map((stage) => (
+                      <div
+                        key={stage.id}
+                        className={`rounded-md border p-2.5 flex items-center gap-2 ${
+                          stage.reached
+                            ? 'border-[var(--rf-ok)]/45 bg-[var(--rf-ok)]/[0.06] text-[var(--rf-fg)]'
+                            : 'border-[var(--rf-line)] bg-[var(--rf-panel)]/50 text-[var(--rf-mut)]'
+                        }`}
+                      >
+                        {stage.reached ? (
+                          <CheckCircle2 className="w-3.5 h-3.5 text-[var(--rf-ok)] shrink-0" aria-hidden="true" />
+                        ) : (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0 text-[var(--rf-mut)]" aria-hidden="true" />
+                        )}
+                        <span className="truncate">{stage.label}</span>
                       </div>
-                      <ul className="list-disc list-inside space-y-1.5 leading-relaxed">
+                    ))}
+                  </div>
+
+                  {agentAuthenticated && currentServer ? (
+                    <div className="rounded-md border border-[var(--rf-ok)]/45 bg-[var(--rf-ok)]/[0.08] p-3 text-[12px] text-[var(--rf-fg)] space-y-1">
+                      <div className="font-semibold text-[var(--rf-ok)] flex items-center gap-2">
+                        <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+                        Agent authenticated and online
+                      </div>
+                      <p className="text-[var(--rf-mut)]">
+                        Connected as <code className="font-mono font-semibold text-[var(--rf-fg)]">agent@{currentServer.agentHostname ?? currentServer.host}</code>{' '}
+                        ({currentServer.osInfo ?? 'Linux'} {currentServer.arch ?? ''}). Continue to Step 5 to verify signed execution.
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="text-[11.5px] text-[var(--rf-mut)] space-y-1 pt-1">
+                      <div className="font-medium text-[var(--rf-fg)]">Troubleshooting if it does not connect after 30s:</div>
+                      <ul className="list-disc list-inside space-y-1">
                         <li>
-                          Inspect agent service logs:{' '}
-                          <code className="font-mono text-[var(--rf-fg)]">sudo journalctl -u reconflow-agent -n 40</code>
+                          Inspect logs: <code className="font-mono text-[var(--rf-fg)]">sudo journalctl -u reconflow-agent -n 40</code>
                         </li>
                         <li>
-                          Test connectivity from the target server back to ReconFlow:{' '}
-                          <code className="font-mono text-[var(--rf-fg)]">curl -i {activeOrigin}/healthz</code>
+                          Test reachability: <code className="font-mono text-[var(--rf-fg)]">curl -i {activeOrigin}/healthz</code>
                         </li>
                         <li>
-                          If installed without root / on WSL2 without systemd, start it in your terminal:{' '}
-                          <code className="font-mono text-[var(--rf-fg)]">~/.local/bin/reconflow-agent run</code>
+                          Non-root / WSL2 without systemd: <code className="font-mono text-[var(--rf-fg)]">~/.local/bin/reconflow-agent run</code>
                         </li>
                       </ul>
                     </div>
-                  </div>
-                )}
+                  )}
+                </div>
               </div>
             )}
 
-            {/* STEP 6: Test connection */}
-            {step === 6 && (
-              <div className="space-y-4" data-testid="wizard-step-6">
+            {/* STEP 5: Test connection */}
+            {step === 5 && (
+              <div className="space-y-4" data-testid="wizard-step-5">
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div className="space-y-1">
                     <h3 className="text-[15px] font-semibold text-[var(--rf-fg)]">Verify signed execution</h3>
@@ -1729,19 +1846,31 @@ docker run -d --name reconflow-agent --restart unless-stopped \\
               </div>
             )}
 
-            {/* STEP 7: Install tools */}
-            {step === 7 && (
-              <div className="space-y-4" data-testid="wizard-step-7">
+            {/* STEP 6: Install tools */}
+            {step === 6 && (
+              <div className="space-y-4" data-testid="wizard-step-6">
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div className="space-y-1">
                     <h3 className="text-[15px] font-semibold text-[var(--rf-fg)]">Install recon tools</h3>
                     <p className="text-[12.5px] text-[var(--rf-mut)]">
                       {agentMode === 'allow-installs'
-                        ? 'Select allowlisted recon tools to install via signed agent jobs using official upstream recipes.'
+                        ? 'Checks installed tools via version commands first, then installs missing tools via signed agent jobs. Logs are saved on the server.'
                         : 'Recon-only mode disables remote tool installation. Copy any manual install command below to run directly on your server.'}
                     </p>
                   </div>
-                  <div className="flex items-center gap-2 shrink-0">
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    {agentAuthenticated && (
+                      <button
+                        type="button"
+                        disabled={checkingInstalledTools || installingTools}
+                        onClick={() => void runToolVersionCheck({ autoSelectMissing: true })}
+                        data-testid="recheck-tool-versions-btn"
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] text-[12px] text-[var(--rf-fg)] hover:border-[var(--rf-accent)] disabled:opacity-45 whitespace-nowrap"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${checkingInstalledTools ? 'animate-spin' : ''}`} aria-hidden="true" />
+                        {checkingInstalledTools ? 'Checking versions...' : 'Check versions'}
+                      </button>
+                    )}
                     {Object.keys(toolStates).length > 0 && (
                       <button
                         type="button"
@@ -1755,7 +1884,7 @@ docker run -d --name reconflow-agent --restart unless-stopped \\
                     {agentMode === 'allow-installs' && (
                       <button
                         type="button"
-                        disabled={installingTools || selectedTools.length === 0}
+                        disabled={installingTools || checkingInstalledTools || selectedTools.length === 0}
                         onClick={() => void handleInstallSelectedTools()}
                         data-testid="install-selected-tools-btn"
                         className="inline-flex items-center gap-1.5 px-4 py-2 rounded-md bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] text-[12.5px] font-medium hover:brightness-105 disabled:opacity-50 whitespace-nowrap"
@@ -1767,27 +1896,23 @@ docker run -d --name reconflow-agent --restart unless-stopped \\
                   </div>
                 </div>
 
-                {/* Live Install Terminal — always visible in Step 7 for real-time stdout/stderr */}
-                <LiveInstallTerminal
-                  entries={terminalEntries}
-                  activeTool={activeInstallTool}
-                  isRunning={installingTools || Boolean(activeInstallTool)}
-                  startedAtMs={installStartedAtMs}
-                  onClear={() => setTerminalEntries([])}
-                  onDownload={Object.keys(toolStates).length > 0 ? handleDownloadInstallLog : undefined}
-                  testId="tool-install-terminal"
-                  emptyHint={
-                    agentMode === 'allow-installs'
-                      ? 'Select tools below and click Install selected — live stdout/stderr from your agent will stream here line by line.'
-                      : 'Agent is in recon-only mode. Copy any manual install command below to run directly on your server.'
-                  }
-                />
+                {checkingInstalledTools && (
+                  <div
+                    data-testid="checking-tools-banner"
+                    className="rounded-md border border-[var(--rf-accent)]/40 bg-[var(--rf-accent)]/[0.06] px-3.5 py-2.5 text-[12px] text-[var(--rf-fg)] flex items-center gap-2"
+                  >
+                    <Loader2 className="w-3.5 h-3.5 text-[var(--rf-accent)] animate-spin shrink-0" aria-hidden="true" />
+                    Detecting already-installed tools on your server using version commands (<code className="font-mono">-v</code>)...
+                  </div>
+                )}
 
-                <div className="divide-y divide-[var(--rf-line)] rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] overflow-hidden">
+                <div className="divide-y divide-[var(--rf-line)] rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] overflow-hidden" data-testid="installable-tools-list">
                   {INSTALLABLE_TOOLS.map((t) => {
                     const checked = selectedTools.includes(t.id);
                     const st = toolStates[t.id];
-                    const alreadyInstalled = Boolean(currentServer?.tools?.[t.id]?.installed);
+                    const toolInfo = currentServer?.tools?.[t.id];
+                    const alreadyInstalled = Boolean(toolInfo?.installed);
+                    const cleanedVersion = cleanToolVersion(toolInfo?.version);
                     return (
                       <div key={t.id} className="px-3.5 py-3 space-y-1.5">
                         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1806,10 +1931,12 @@ docker run -d --name reconflow-agent --restart unless-stopped \\
                               className="accent-[var(--rf-accent)]"
                             />
                             <div className="min-w-0">
-                              <div className="flex items-center gap-2 text-[12.5px]">
+                              <div className="flex items-center gap-2 text-[12.5px] flex-wrap">
                                 <span className="font-mono font-semibold text-[var(--rf-fg)]">{t.name}</span>
                                 {alreadyInstalled && (
-                                  <span className="font-mono text-[11px] text-[var(--rf-ok)]">· installed</span>
+                                  <span className="font-mono text-[11px] text-[var(--rf-ok)]">
+                                    · installed{cleanedVersion ? ` (${cleanedVersion})` : ''}
+                                  </span>
                                 )}
                                 {st && (
                                   <span
@@ -1873,6 +2000,29 @@ docker run -d --name reconflow-agent --restart unless-stopped \\
                     );
                   })}
                 </div>
+
+                {/* Live Install Terminal — placed at the BOTTOM and persisted on server */}
+                <LiveInstallTerminal
+                  entries={terminalEntries}
+                  activeTool={activeInstallTool}
+                  isRunning={installingTools || checkingInstalledTools || Boolean(activeInstallTool)}
+                  startedAtMs={installStartedAtMs}
+                  onClear={() => {
+                    userClearedLogsRef.current = true;
+                    terminalEntriesRef.current = [];
+                    setTerminalEntries([]);
+                    if (serverId) {
+                      void clearServerInstallLogs(serverId);
+                    }
+                  }}
+                  onDownload={Object.keys(toolStates).length > 0 ? handleDownloadInstallLog : undefined}
+                  testId="tool-install-terminal"
+                  emptyHint={
+                    agentMode === 'allow-installs'
+                      ? 'Version checks and live install stdout/stderr stream here and are automatically saved on the server.'
+                      : 'Agent is in recon-only mode. Version check output appears here and is saved on the server.'
+                  }
+                />
               </div>
             )}
           </div>
@@ -1950,37 +2100,26 @@ docker run -d --name reconflow-agent --restart unless-stopped \\
                 data-testid="wizard-step3-next"
                 className="px-4 py-2 rounded-md bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] text-[12.5px] font-medium hover:brightness-105 disabled:opacity-45 whitespace-nowrap transition-colors"
               >
-                {busy ? 'Preparing command...' : 'Next: Install agent'}
+                {busy ? 'Preparing command...' : 'Next: Install & connect'}
               </button>
             )}
 
             {step === 4 && (
-              <button
-                type="button"
-                onClick={() => setStep(5)}
-                data-testid="wizard-step4-next"
-                className="px-4 py-2 rounded-md bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] text-[12.5px] font-medium hover:brightness-105 whitespace-nowrap transition-colors"
-              >
-                {agentEnrolledOrConnected ? 'Next: Connection status' : 'I ran the command — Watch connection'}
-              </button>
-            )}
-
-            {step === 5 && (
               <>
                 {!agentAuthenticated && (
                   <span
-                    data-testid="wizard-step5-gate-hint"
+                    data-testid="wizard-step4-gate-hint"
                     className="text-[11.5px] text-[var(--rf-mut)]"
                   >
-                    Connect the agent to unlock Step 6
+                    Connect the agent to unlock Step 5
                   </span>
                 )}
                 <button
                   type="button"
                   disabled={!agentAuthenticated}
-                  onClick={() => setStep(6)}
-                  data-testid="wizard-step5-next"
-                  title={!agentAuthenticated ? 'The agent must authenticate before you can test or install tools.' : undefined}
+                  onClick={() => setStep(5)}
+                  data-testid="wizard-step4-next"
+                  title={!agentAuthenticated ? 'Run the install command and wait for agent authentication before continuing.' : undefined}
                   className="px-4 py-2 rounded-md bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] text-[12.5px] font-medium hover:brightness-105 disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap transition-colors"
                 >
                   Next: Test connection
@@ -1988,15 +2127,15 @@ docker run -d --name reconflow-agent --restart unless-stopped \\
               </>
             )}
 
-            {step === 6 && (
+            {step === 5 && (
               <>
                 {!testResult?.ok && (
                   <button
                     type="button"
-                    data-testid="wizard-step6-skip"
+                    data-testid="wizard-step5-skip"
                     onClick={() => {
                       setConnectionTestSkipped(true);
-                      setStep(7);
+                      setStep(6);
                     }}
                     className="px-3.5 py-2 rounded-md border border-[var(--rf-line)] text-[12.5px] text-[var(--rf-fg)] hover:border-[var(--rf-accent)] whitespace-nowrap transition-colors"
                   >
@@ -2006,8 +2145,8 @@ docker run -d --name reconflow-agent --restart unless-stopped \\
                 <button
                   type="button"
                   disabled={!testResult?.ok}
-                  onClick={() => setStep(7)}
-                  data-testid="wizard-step6-next"
+                  onClick={() => setStep(6)}
+                  data-testid="wizard-step5-next"
                   title={!testResult?.ok ? 'Run the connection test or click Skip test to continue.' : undefined}
                   className="px-4 py-2 rounded-md bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] text-[12.5px] font-medium hover:brightness-105 disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap transition-colors"
                 >
@@ -2016,7 +2155,7 @@ docker run -d --name reconflow-agent --restart unless-stopped \\
               </>
             )}
 
-            {step === 7 && (
+            {step === 6 && (
               <div className="flex items-center gap-2">
                 <button
                   type="button"

@@ -424,6 +424,14 @@ export interface ScheduleGrantSummary {
   expired: boolean;
 }
 
+export interface ServerInstallLogEntry {
+  id: string;
+  ts: string;
+  tool: string;
+  stream: 'stdout' | 'stderr' | 'system' | 'ok' | 'err';
+  line: string;
+}
+
 export interface ServerRecord {
   id: string;
   workspaceId: string;
@@ -466,6 +474,7 @@ export interface ServerRecord {
   enrollTokenExpiresAt?: string | null;
   enrollTokenUsedAt?: string | null;
   preflightReport?: AgentPreflightReport | null;
+  installLogs?: ServerInstallLogEntry[];
 }
 
 export interface ServerHealthSummary {
