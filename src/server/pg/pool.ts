@@ -145,7 +145,7 @@ export function formatPgStartupErrorHint(err: unknown): string | null {
       '  Likely cause: the persistent Docker volume `reconflow-pgdata` was initialized earlier with a different POSTGRES_PASSWORD than what is currently in `.env`.',
       '  PostgreSQL ignores POSTGRES_PASSWORD changes after the data directory already exists.',
       '  Fix option 1 (keep existing data — sync PostgreSQL password to match `.env`):',
-      "    set -a && . ./.env && set +a && docker compose exec -T -e \"SYNC_PG_PASS=${POSTGRES_PASSWORD}\" postgres sh -c 'psql -v ON_ERROR_STOP=1 -U \"${POSTGRES_USER:-reconflow}\" -d \"${POSTGRES_DB:-reconflow}\" -v pw=\"$SYNC_PG_PASS\" -c \"ALTER USER \\\"${POSTGRES_USER:-reconflow}\\\" WITH PASSWORD :'\\''pw'\\'';\"' && docker compose restart reconflow",
+      '    set -a && . ./.env && set +a && printf \'%s\\n\' "ALTER USER :\\"pguser\\" WITH PASSWORD :\'pw\';" | docker compose exec -T -e "SYNC_PG_PASS=${POSTGRES_PASSWORD}" postgres sh -c \'PG_USER="${POSTGRES_USER:-reconflow}"; PG_DB="${POSTGRES_DB:-reconflow}"; exec psql -X -v ON_ERROR_STOP=1 -U "$PG_USER" -d "$PG_DB" -v pguser="$PG_USER" -v pw="$SYNC_PG_PASS" -f -\' && docker compose restart reconflow',
       '  Fix option 2 (fresh install only — wipe the volume and re-initialize from `.env`):',
       '    docker compose down -v && docker compose up -d',
     ].join('\n');

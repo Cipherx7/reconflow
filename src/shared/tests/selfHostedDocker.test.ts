@@ -390,6 +390,8 @@ test('scripts/docker-env.sh --force preserves secrets by default and warns on --
     assert.notEqual(rotated.POSTGRES_PASSWORD, initial.POSTGRES_PASSWORD);
     assert.notEqual(rotated.RECONFLOW_MASTER_KEY, initial.RECONFLOW_MASTER_KEY);
     assert.ok(rotateOut.includes('ALTER USER'), 'rotation warning must include ALTER USER command');
+    assert.ok(rotateOut.includes('-f -'), 'rotation warning must feed SQL via stdin (-f -)');
+    assert.ok(!/psql[^\n]*\s-c\s/.test(rotateOut), 'rotation warning must not use psql -c');
     assert.ok(rotateOut.includes('docker compose down -v'), 'rotation warning must include docker compose down -v option');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -403,7 +405,9 @@ test('formatPgStartupErrorHint returns actionable Docker recovery guidance for S
   });
   assert.ok(hintDirect, 'must return hint for 28P01');
   assert.ok(hintDirect.includes('reconflow-pgdata'));
-  assert.ok(hintDirect.includes('ALTER USER'));
+  assert.ok(hintDirect.includes('ALTER USER :\\"pguser\\" WITH PASSWORD :\'pw\';'));
+  assert.ok(hintDirect.includes('-f -'), 'Fix option 1 must feed SQL to psql via stdin (-f -), not -c');
+  assert.ok(!/psql[^\n]*\s-c\s/.test(hintDirect), 'Fix option 1 must NEVER pass SQL containing :\'pw\' via psql -c');
   assert.ok(hintDirect.includes('docker compose down -v'));
 
   const hintNested = formatPgStartupErrorHint({
@@ -417,9 +421,269 @@ test('formatPgStartupErrorHint returns actionable Docker recovery guidance for S
 
   const setupScript = fs.readFileSync(path.join(ROOT_DIR, 'scripts/setup.sh'), 'utf8');
   assert.ok(
-    setupScript.includes('SYNC_PG_PASS=') && setupScript.includes('ALTER USER'),
-    'scripts/setup.sh must automatically sync the bundled PostgreSQL role password before launching reconflow',
+    setupScript.includes('SYNC_PG_PASS=') &&
+      setupScript.includes('ALTER USER :"pguser" WITH PASSWORD :\'pw\';') &&
+      setupScript.includes('-f -'),
+    'scripts/setup.sh must sync PostgreSQL role password via psql stdin (-f -) with :"pguser" and :\'pw\'',
   );
+  assert.ok(
+    !/psql[^\n]*\s-c\s/.test(setupScript),
+    'scripts/setup.sh must NEVER pass :\'pw\' via psql -c',
+  );
+});
+
+test('scripts/setup.sh PostgreSQL password sync handles stdin/special chars, restarts existing app, and fails honestly', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rf-pg-sync-'));
+  const binDir = path.join(tmpDir, 'bin');
+  fs.mkdirSync(binDir, { recursive: true });
+
+  // Build mock docker, curl, and sleep binaries in a private PATH prefix
+  const dockerMockPath = path.join(binDir, 'docker');
+  const curlMockPath = path.join(binDir, 'curl');
+  const sleepMockPath = path.join(binDir, 'sleep');
+  const psqlMockPath = path.join(binDir, 'psql');
+  const pgIsReadyMockPath = path.join(binDir, 'pg_isready');
+
+  fs.writeFileSync(
+    sleepMockPath,
+    '#!/bin/sh\nexit 0\n',
+    { mode: 0o755 },
+  );
+
+  fs.writeFileSync(
+    pgIsReadyMockPath,
+    '#!/bin/sh\nexit 0\n',
+    { mode: 0o755 },
+  );
+
+  // Mock psql: rejects -c if ever passed, records argv + stdin + env into MOCK_PSQL_LOG
+  fs.writeFileSync(
+    psqlMockPath,
+    `#!/bin/sh
+if [ "\${MOCK_PSQL_FAIL:-0}" = "1" ]; then
+  echo "psql: error: FATAL: simulated role sync error" >&2
+  exit 2
+fi
+for arg in "$@"; do
+  if [ "$arg" = "-c" ]; then
+    echo "ERROR: syntax error at or near \\":\\" (psql -c does not interpolate :'pw')" >&2
+    exit 1
+  fi
+done
+{
+  printf 'ARGS:'
+  for arg in "$@"; do
+    printf ' [%s]' "$arg"
+  done
+  printf '\\nSTDIN:'
+  cat
+  printf '\\n'
+} > "\${MOCK_PSQL_LOG}"
+echo "ALTER ROLE"
+`,
+    { mode: 0o755 },
+  );
+
+  // Mock docker: records compose commands and executes postgres `exec -T ... sh -c ...` with our mock psql in PATH
+  fs.writeFileSync(
+    dockerMockPath,
+    `#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "Docker version 27.0.0"
+  exit 0
+fi
+if [ "$1" = "info" ]; then
+  exit 0
+fi
+if [ "$1" = "compose" ]; then
+  shift
+  if [ "$1" = "version" ]; then
+    echo "2.27.0"
+    exit 0
+  fi
+  # Strip --env-file <file>
+  if [ "$1" = "--env-file" ]; then
+    shift 2
+  fi
+  echo "$*" >> "\${MOCK_DOCKER_LOG}"
+  case "$1" in
+    config)
+      exit 0
+      ;;
+    ps)
+      if [ "\${MOCK_PREEXIST:-0}" = "1" ]; then
+        echo "existing_reconflow_cid"
+      fi
+      exit 0
+      ;;
+    logs)
+      echo "reconflow | simulated container startup log"
+      exit 0
+      ;;
+    up|restart)
+      exit 0
+      ;;
+    exec)
+      shift
+      # Parse -T and -e KEY=VAL flags until service name ("postgres")
+      while [ "$#" -gt 0 ]; do
+        case "$1" in
+          -T) shift ;;
+          -e)
+            export "$2"
+            shift 2
+            ;;
+          postgres)
+            shift
+            break
+            ;;
+          *)
+            shift
+            ;;
+        esac
+      done
+      export POSTGRES_USER="\${MOCK_PG_USER:-reconflow}"
+      export POSTGRES_DB="\${MOCK_PG_DB:-reconflow}"
+      exec "$@"
+      ;;
+  esac
+fi
+exit 0
+`,
+    { mode: 0o755 },
+  );
+
+  fs.writeFileSync(
+    curlMockPath,
+    `#!/bin/sh
+if [ "\${MOCK_HEALTHZ_OK:-1}" = "1" ]; then
+  echo '{"ok":true}'
+  exit 0
+fi
+exit 7
+`,
+    { mode: 0o755 },
+  );
+
+  const runSetupWithMock = (opts: {
+    envPath: string;
+    initialEnv?: string;
+    keepExistingSecrets?: boolean;
+    pgUser?: string;
+    preexist?: boolean;
+    psqlFail?: boolean;
+    healthzOk?: boolean;
+  }) => {
+    const dockerLog = path.join(tmpDir, `docker-${Math.random().toString(16).slice(2)}.log`);
+    const psqlLog = path.join(tmpDir, `psql-${Math.random().toString(16).slice(2)}.log`);
+    if (opts.initialEnv) {
+      fs.writeFileSync(opts.envPath, opts.initialEnv, { mode: 0o600 });
+    }
+    const answersList: string[] = [];
+    if (opts.initialEnv) {
+      answersList.push('y'); // Reconfigure existing .env
+      answersList.push(opts.keepExistingSecrets ? 'y' : 'n');
+    }
+    answersList.push(
+      '3',        // Local only (127.0.0.1)
+      '5091',     // Host port
+      'y',        // Enable admin password gate
+      '',         // Auto-generate strong password
+      '1',        // Bundled PostgreSQL
+      'UTC',      // Timezone
+      '',         // Default app name
+      'y',        // Build and start with Docker Compose now
+    );
+    const res = spawnSync(
+      'sh',
+      ['scripts/setup.sh', '--skip-dns', '--output', opts.envPath],
+      {
+        cwd: ROOT_DIR,
+        input: `${answersList.join('\n')}\n`,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          PATH: `${binDir}:${process.env.PATH || '/usr/bin:/bin'}`,
+          MOCK_DOCKER_LOG: dockerLog,
+          MOCK_PSQL_LOG: psqlLog,
+          MOCK_PG_USER: opts.pgUser || 'reconflow',
+          MOCK_PG_DB: 'reconflow',
+          MOCK_PREEXIST: opts.preexist ? '1' : '0',
+          MOCK_PSQL_FAIL: opts.psqlFail ? '1' : '0',
+          MOCK_HEALTHZ_OK: opts.healthzOk === false ? '0' : '1',
+        },
+      },
+    );
+    return {
+      res,
+      dockerCmds: fs.existsSync(dockerLog) ? fs.readFileSync(dockerLog, 'utf8').trim().split('\n') : [],
+      psqlRecord: fs.existsSync(psqlLog) ? fs.readFileSync(psqlLog, 'utf8') : '',
+    };
+  };
+
+  try {
+    // 1. Fresh install with special-char preserved password & custom POSTGRES_USER:
+    //    sync runs via stdin (-f -) BEFORE reconflow starts, preserves special chars verbatim, and succeeds.
+    const specialPass = `p'a"s$w o;rd\\123`;
+    const freshEnv = path.join(tmpDir, 'fresh.env');
+    const dummyMasterKey = 'a'.repeat(64);
+    const fresh = runSetupWithMock({
+      envPath: freshEnv,
+      initialEnv: `POSTGRES_PASSWORD=${specialPass}\nRECONFLOW_MASTER_KEY=${dummyMasterKey}\n`,
+      keepExistingSecrets: true,
+      pgUser: 'custom_rf_user',
+      preexist: false,
+      healthzOk: true,
+    });
+    assert.equal(fresh.res.status, 0, `fresh launch should exit 0; stderr:\n${fresh.res.stderr}`);
+    assert.ok(fresh.psqlRecord.includes('[-v] [pguser=custom_rf_user]'), `psql must follow POSTGRES_USER:\n${fresh.psqlRecord}`);
+    assert.ok(fresh.psqlRecord.includes(`[-v] [pw=${specialPass}]`), `psql must receive special-char password verbatim:\n${fresh.psqlRecord}`);
+    assert.ok(fresh.psqlRecord.includes('[-f] [-]'), 'psql must read SQL from stdin (-f -)');
+    assert.ok(
+      fresh.psqlRecord.includes('STDIN:ALTER USER :"pguser" WITH PASSWORD :\'pw\';'),
+      `psql stdin SQL mismatch:\n${fresh.psqlRecord}`,
+    );
+    const upPostgresIdx = fresh.dockerCmds.findIndex((l) => l === 'up -d postgres');
+    const upBuildIdx = fresh.dockerCmds.findIndex((l) => l === 'up -d --build');
+    assert.ok(upPostgresIdx >= 0 && upBuildIdx > upPostgresIdx, 'postgres must start and sync before up -d --build');
+    assert.ok(!fresh.dockerCmds.includes('restart reconflow'), 'fresh install should not need an extra restart');
+    assert.ok(fresh.res.stdout.includes('ReconFlow Ready — Quick Reference'));
+
+    // 2. Existing container (old volume password): restarts reconflow after sync succeeds
+    const existingEnv = path.join(tmpDir, 'existing.env');
+    const existing = runSetupWithMock({
+      envPath: existingEnv,
+      preexist: true,
+      healthzOk: true,
+    });
+    assert.equal(existing.res.status, 0, `existing launch should exit 0; stderr:\n${existing.res.stderr}`);
+    assert.ok(existing.dockerCmds.includes('restart reconflow'), 'existing reconflow container must be restarted after password sync');
+
+    // 3. Sync failure: exits non-zero, prints real psql error, never starts reconflow, never prints Ready banner
+    const syncFailEnv = path.join(tmpDir, 'syncfail.env');
+    const syncFail = runSetupWithMock({
+      envPath: syncFailEnv,
+      psqlFail: true,
+      healthzOk: true,
+    });
+    assert.notEqual(syncFail.res.status, 0, 'sync failure must exit non-zero');
+    assert.ok(syncFail.res.stderr.includes('simulated role sync error'), 'must display the real psql failure reason');
+    assert.ok(syncFail.res.stderr.includes('ReconFlow Startup Failed'), 'must display failure summary');
+    assert.ok(!syncFail.dockerCmds.includes('up -d --build'), 'must not start reconflow after password sync failure');
+    assert.ok(!syncFail.res.stdout.includes('ReconFlow Ready — Quick Reference'), 'must not print ReconFlow Ready banner on sync failure');
+
+    // 4. /healthz failure: exits non-zero, prints failure summary, omits ReconFlow Ready banner
+    const healthFailEnv = path.join(tmpDir, 'healthfail.env');
+    const healthFail = runSetupWithMock({
+      envPath: healthFailEnv,
+      healthzOk: false,
+    });
+    assert.notEqual(healthFail.res.status, 0, '/healthz failure must exit non-zero');
+    assert.ok(healthFail.res.stderr.includes('ReconFlow Startup Failed'), 'must display failure summary on /healthz timeout');
+    assert.ok(!healthFail.res.stdout.includes('ReconFlow Ready — Quick Reference'), 'must NOT print ReconFlow Ready banner when /healthz fails');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
 
 test('scripts/setup.sh option 5 (0.0.0.0) rejects an occupied TCP port and only continues on an available port', async () => {

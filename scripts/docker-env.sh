@@ -258,7 +258,8 @@ if [ "$PG_PASS_ROTATED" = "true" ] || [ "$MASTER_KEY_ROTATED" = "true" ]; then
     echo "  If the 'reconflow-pgdata' Docker volume was already initialized, PostgreSQL will reject"
     echo "  the new password (error 28P01) until you either:"
     echo "    1) Sync the existing DB user password (keeps existing data):"
-    echo "       docker compose exec postgres psql -U reconflow -d reconflow -c \"ALTER USER reconflow WITH PASSWORD '<new POSTGRES_PASSWORD from ${OUT_FILE}>';\""
+    printf '       set -a && . "%s" && set +a && ' "$OUT_FILE"
+    printf '%s\n' 'printf '\''%s\n'\'' "ALTER USER :\"pguser\" WITH PASSWORD :'\''pw'\'';" | docker compose exec -T -e "SYNC_PG_PASS=${POSTGRES_PASSWORD}" postgres sh -c '\''PG_USER="${POSTGRES_USER:-reconflow}"; PG_DB="${POSTGRES_DB:-reconflow}"; exec psql -X -v ON_ERROR_STOP=1 -U "$PG_USER" -d "$PG_DB" -v pguser="$PG_USER" -v pw="$SYNC_PG_PASS" -f -'\'' && docker compose restart reconflow'
     echo "    2) Or reset for a fresh install (DELETES existing database volume):"
     echo "       docker compose down -v && docker compose up -d"
   fi

@@ -900,6 +900,23 @@ print_final_footer() {
   echo ""
 }
 
+print_failure_summary() {
+  reason="$1"
+  echo "" >&2
+  echo "========================================================================" >&2
+  echo "  ReconFlow Startup Failed" >&2
+  echo "========================================================================" >&2
+  echo "  Reason: ${reason}" >&2
+  echo "" >&2
+  echo "  Next steps:" >&2
+  echo "    1. Inspect logs:  docker compose --env-file \"${OUT_FILE}\" logs --tail=80 reconflow postgres" >&2
+  echo "    2. Check status:  docker compose --env-file \"${OUT_FILE}\" ps" >&2
+  echo "    3. Verify ${OUT_FILE} (POSTGRES_PASSWORD / DATABASE_URL / HOST_PORT=${HOST_PORT})" >&2
+  echo "    4. Retry start:   ${START_CMD}" >&2
+  echo "========================================================================" >&2
+  echo "" >&2
+}
+
 if [ "$NO_START" = "true" ]; then
   if [ "$ADMIN_PASSWORD_GENERATED" = "true" ]; then
     print_final_footer
@@ -925,7 +942,8 @@ if [ "$COMPOSE_AVAILABLE" = "true" ] && [ "$DAEMON_RUNNING" = "true" ]; then
       PG_ATTEMPTS=0
       PG_READY="false"
       while [ "$PG_ATTEMPTS" -lt 20 ]; do
-        if docker compose --env-file "$OUT_FILE" exec -T postgres pg_isready -U reconflow -d reconflow >/dev/null 2>&1; then
+        if docker compose --env-file "$OUT_FILE" exec -T postgres \
+          sh -c 'pg_isready -U "${POSTGRES_USER:-reconflow}" -d "${POSTGRES_DB:-reconflow}"' >/dev/null 2>&1; then
           PG_READY="true"
           break
         fi
@@ -933,18 +951,45 @@ if [ "$COMPOSE_AVAILABLE" = "true" ] && [ "$DAEMON_RUNNING" = "true" ]; then
         sleep 2
       done
 
-      if [ "$PG_READY" = "true" ]; then
-        # Sync the PostgreSQL role password via local Unix socket (trust auth inside container)
-        # using a safe psql variable so existing volumes never fail with SQLSTATE 28P01.
-        if docker compose --env-file "$OUT_FILE" exec -T -e "SYNC_PG_PASS=${POSTGRES_PASSWORD}" postgres \
-          sh -c 'psql -v ON_ERROR_STOP=1 -U "${POSTGRES_USER:-reconflow}" -d "${POSTGRES_DB:-reconflow}" -v pw="$SYNC_PG_PASS" -c "ALTER USER \"${POSTGRES_USER:-reconflow}\" WITH PASSWORD :'\''pw'\'';" >/dev/null'; then
-          ok_msg "Verified PostgreSQL role password matches ${OUT_FILE}."
-        else
-          warn_msg "Could not auto-sync PostgreSQL role password (continuing startup)."
+      if [ "$PG_READY" != "true" ]; then
+        err_msg "Bundled PostgreSQL did not become ready within 40s. Recent postgres logs:"
+        docker compose --env-file "$OUT_FILE" logs --tail=30 postgres || true
+        print_failure_summary "Bundled PostgreSQL did not become ready within 40s."
+        exit 1
+      fi
+
+      # Sync the PostgreSQL role password via local Unix socket (trust auth inside container)
+      # using psql stdin variables (:"pguser" / :'pw') so existing volumes never fail with SQLSTATE 28P01.
+      # Note: psql only interpolates :'var' / :"var" from stdin or -f, never from -c.
+      PG_SYNC_ERR=""
+      if ! PG_SYNC_ERR="$(
+        docker compose --env-file "$OUT_FILE" exec -T \
+          -e "SYNC_PG_PASS=${POSTGRES_PASSWORD}" \
+          postgres \
+          sh -c 'PG_USER="${POSTGRES_USER:-reconflow}"; PG_DB="${POSTGRES_DB:-reconflow}"; exec psql -X -v ON_ERROR_STOP=1 -U "$PG_USER" -d "$PG_DB" -v pguser="$PG_USER" -v pw="$SYNC_PG_PASS" -f -' <<'SQL' 2>&1
+ALTER USER :"pguser" WITH PASSWORD :'pw';
+SQL
+      )"; then
+        err_msg "Failed to sync PostgreSQL role password with ${OUT_FILE}:"
+        if [ -n "$PG_SYNC_ERR" ]; then
+          printf '%s\n' "$PG_SYNC_ERR" >&2
         fi
+        print_failure_summary "PostgreSQL role password sync failed before starting ReconFlow."
+        exit 1
+      fi
+      ok_msg "Verified PostgreSQL role password matches ${OUT_FILE}."
+
+      RECONFLOW_PREEXISTED="false"
+      if [ -n "$(docker compose --env-file "$OUT_FILE" ps -q reconflow 2>/dev/null || true)" ]; then
+        RECONFLOW_PREEXISTED="true"
       fi
 
       docker compose --env-file "$OUT_FILE" up -d --build
+      if [ "$RECONFLOW_PREEXISTED" = "true" ]; then
+        # Restart existing reconflow container so it immediately reconnects with the synced password
+        # instead of waiting in a 28P01 crash-loop backoff.
+        docker compose --env-file "$OUT_FILE" restart reconflow
+      fi
     elif [ -n "$COMPOSE_PROFILES" ]; then
       docker compose --env-file "$OUT_FILE" up -d --build --no-deps reconflow "$COMPOSE_PROFILES"
     else
@@ -966,14 +1011,17 @@ if [ "$COMPOSE_AVAILABLE" = "true" ] && [ "$DAEMON_RUNNING" = "true" ]; then
       done
       if [ "$HEALTHY" = "true" ]; then
         ok_msg "ReconFlow is UP and healthy!"
+        print_final_footer
       else
-        warn_msg "ReconFlow did not answer /healthz within 45s. Recent container logs:"
+        err_msg "ReconFlow did not answer /healthz within 45s. Recent container logs:"
         docker compose --env-file "$OUT_FILE" logs --tail=40 reconflow || true
+        print_failure_summary "ReconFlow did not answer http://127.0.0.1:${HOST_PORT}/healthz within 45s."
+        exit 1
       fi
     else
       ok_msg "Containers started! Check readiness with: docker compose ps"
+      print_final_footer
     fi
-    print_final_footer
   else
     info_msg "Skipped launch. Start whenever ready with: ${START_CMD}"
     if [ "$ADMIN_PASSWORD_GENERATED" = "true" ]; then
