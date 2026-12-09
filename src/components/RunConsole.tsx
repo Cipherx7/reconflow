@@ -5,6 +5,7 @@ import { groupTableItems } from '../shared/tableGrouping';
 import type { FindingSeverity, LogEntry, ReconItem } from '../shared/types';
 import { useReconStore } from '../store/useReconStore';
 import { AssetGraph } from './AssetGraph';
+import { HttpxResultsTable } from './HttpxResultsTable';
 
 const SEVERITY_ORDER: FindingSeverity[] = ['critical', 'high', 'medium', 'low', 'info'];
 
@@ -23,6 +24,7 @@ export function RunConsole() {
 
   const [tableQuery, setTableQuery] = useState('');
   const [tableKind, setTableKind] = useState<string>('all');
+  const [tableViewMode, setTableViewMode] = useState<'auto' | 'httpx' | 'all'>('auto');
   const [sortKey, setSortKey] = useState<'value' | 'kind' | 'sources'>('value');
   const [sortAsc, setSortAsc] = useState(true);
   const [selectedFindingKey, setSelectedFindingKey] = useState<string | null>(null);
@@ -62,6 +64,14 @@ export function RunConsole() {
     }
     return collected;
   }, [activeRun]);
+
+  const hostItems = useMemo(
+    () => mergedItems.filter((i) => i.kind === 'host'),
+    [mergedItems],
+  );
+
+  const showHttpxTable =
+    hostItems.length > 0 && (tableViewMode === 'httpx' || tableViewMode === 'auto');
 
   const filteredTableItems = useMemo(() => {
     const q = tableQuery.trim().toLowerCase();
@@ -343,33 +353,85 @@ export function RunConsole() {
           {/* TAB 2: RESULTS TABLE */}
           {consoleTab === 'table' && (
             <div className="flex-1 min-h-0 flex flex-col bg-[var(--rf-bg)]">
-              <div className="px-3 py-1.5 border-b border-[var(--rf-line)] bg-[var(--rf-panel)] flex flex-wrap items-center gap-2">
-                <div className="relative flex-1 min-w-[180px] max-w-xs">
-                  <Search className="w-3.5 h-3.5 absolute left-2.5 top-2 text-[var(--rf-mut)]" aria-hidden="true" />
-                  <input
-                    type="text"
-                    value={tableQuery}
-                    onChange={(e) => setTableQuery(e.target.value)}
-                    placeholder="Filter assets, titles, tools..."
-                    aria-label="Filter results"
-                    className="w-full pl-8 pr-2.5 py-1 rounded border border-[var(--rf-line)] bg-[var(--rf-bg)] text-[12px] text-[var(--rf-fg)] focus:border-[var(--rf-accent)] focus:outline-none"
-                  />
+              {hostItems.length > 0 && (
+                <div className="px-3 py-1 border-b border-[var(--rf-line)] bg-[var(--rf-panel2)]/60 flex items-center justify-between gap-2 shrink-0">
+                  <div className="flex items-center gap-1" role="tablist" aria-label="Results table view">
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={showHttpxTable}
+                      onClick={() => setTableViewMode('httpx')}
+                      className={`px-2 py-0.5 rounded text-[11.5px] font-medium transition-colors ${
+                        showHttpxTable
+                          ? 'bg-[var(--rf-bg)] text-[var(--rf-fg)] border border-[var(--rf-line)]'
+                          : 'text-[var(--rf-mut)] hover:text-[var(--rf-fg)]'
+                      }`}
+                    >
+                      Live hosts · httpx ({hostItems.length})
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={!showHttpxTable}
+                      onClick={() => setTableViewMode('all')}
+                      className={`px-2 py-0.5 rounded text-[11.5px] font-medium transition-colors ${
+                        !showHttpxTable
+                          ? 'bg-[var(--rf-bg)] text-[var(--rf-fg)] border border-[var(--rf-line)]'
+                          : 'text-[var(--rf-mut)] hover:text-[var(--rf-fg)]'
+                      }`}
+                    >
+                      All items ({mergedItems.length})
+                    </button>
+                  </div>
+                  <span className="text-[10.5px] font-mono text-[var(--rf-mut)] hidden sm:inline">
+                    {showHttpxTable
+                      ? 'Click any host row to inspect Network, HTTP, Fingerprint, Timing & Raw JSON'
+                      : 'Combined view across all item types'}
+                  </span>
                 </div>
-                <select
-                  aria-label="Filter by item type"
-                  value={tableKind}
-                  onChange={(e) => setTableKind(e.target.value)}
-                  className="rounded border border-[var(--rf-line)] bg-[var(--rf-bg)] px-2 py-1 text-[12px] text-[var(--rf-fg)]"
-                >
-                  <option value="all">All types</option>
-                  <option value="subdomain">Subdomains</option>
-                  <option value="host">Live hosts</option>
-                  <option value="url">URLs</option>
-                  <option value="ip">IPs</option>
-                  <option value="dns_record">DNS records</option>
-                  <option value="email">Emails</option>
-                  <option value="finding">Findings</option>
-                </select>
+              )}
+
+              {showHttpxTable ? (
+                <HttpxResultsTable
+                  items={hostItems}
+                  workflowName={workflow?.name}
+                  onNotify={setToast}
+                />
+              ) : (
+                <>
+                  <div className="px-3 py-1.5 border-b border-[var(--rf-line)] bg-[var(--rf-panel)] flex flex-wrap items-center gap-2">
+                    <div className="relative flex-1 min-w-[180px] max-w-xs">
+                      <Search className="w-3.5 h-3.5 absolute left-2.5 top-2 text-[var(--rf-mut)]" aria-hidden="true" />
+                      <input
+                        type="text"
+                        value={tableQuery}
+                        onChange={(e) => setTableQuery(e.target.value)}
+                        placeholder="Filter assets, titles, tools..."
+                        aria-label="Filter results"
+                        className="w-full pl-8 pr-2.5 py-1 rounded border border-[var(--rf-line)] bg-[var(--rf-bg)] text-[12px] text-[var(--rf-fg)] focus:border-[var(--rf-accent)] focus:outline-none"
+                      />
+                    </div>
+                    <select
+                      aria-label="Filter by item type"
+                      value={tableKind}
+                      onChange={(e) => {
+                        const next = e.target.value;
+                        setTableKind(next);
+                        if (next === 'host' && hostItems.length > 0) {
+                          setTableViewMode('httpx');
+                        }
+                      }}
+                      className="rounded border border-[var(--rf-line)] bg-[var(--rf-bg)] px-2 py-1 text-[12px] text-[var(--rf-fg)]"
+                    >
+                      <option value="all">All types</option>
+                      <option value="subdomain">Subdomains</option>
+                      <option value="host">Live hosts</option>
+                      <option value="url">URLs</option>
+                      <option value="ip">IPs</option>
+                      <option value="dns_record">DNS records</option>
+                      <option value="email">Emails</option>
+                      <option value="finding">Findings</option>
+                    </select>
                 <div className="ml-auto flex items-center gap-1.5">
                   <button
                     type="button"
@@ -551,6 +613,8 @@ export function RunConsole() {
                   </table>
                 )}
               </div>
+                </>
+              )}
             </div>
           )}
 

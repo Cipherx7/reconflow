@@ -121,6 +121,13 @@ export const HttpxConfigSchema = z.object({
   title: z.boolean().default(true),
   statusCode: z.boolean().default(true),
   followRedirects: z.boolean().default(true),
+  tlsGrab: z.boolean().default(true),
+  cname: z.boolean().default(true),
+  cdn: z.boolean().default(true),
+  asn: z.boolean().default(true),
+  favicon: z.boolean().default(true),
+  includeResponseHeader: z.boolean().default(false),
+  jarm: z.boolean().default(false),
   ports: z.string().default('80,443,8080,8443'),
   timeoutSec: z.coerce.number().int().min(10).max(1200).default(180),
 });

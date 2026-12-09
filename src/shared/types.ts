@@ -28,6 +28,81 @@ export type FindingSeverity = 'info' | 'low' | 'medium' | 'high' | 'critical';
 
 export type ItemEnvelopeKind = 'subdomain' | 'url' | 'dns_record' | 'email' | 'host' | 'finding';
 
+export interface HttpxCpeEntry {
+  product?: string;
+  vendor?: string;
+  version?: string;
+  cpe?: string;
+  [k: string]: unknown;
+}
+
+export interface HttpxTlsInfo {
+  host?: string;
+  port?: string;
+  probe_status?: boolean;
+  tls_version?: string;
+  cipher?: string;
+  not_before?: string;
+  not_after?: string;
+  subject_dn?: string;
+  subject_cn?: string;
+  subject_an?: string[];
+  issuer_dn?: string;
+  issuer_cn?: string;
+  issuer_org?: string[];
+  fingerprint_hash?: Record<string, string>;
+  wildcard_certificate?: boolean;
+  [k: string]: unknown;
+}
+
+export interface HttpxAsnInfo {
+  as_number?: string;
+  as_name?: string;
+  as_country?: string;
+  as_range?: string[];
+  [k: string]: unknown;
+}
+
+export interface HttpxResultData {
+  timestamp?: string;
+  port?: string;
+  url?: string;
+  input?: string;
+  title?: string;
+  scheme?: string;
+  webserver?: string;
+  contentType?: string;
+  method?: string;
+  host?: string;
+  hostIp?: string;
+  path?: string;
+  finalUrl?: string;
+  responseTime?: string;
+  responseTimeMs?: number;
+  chainStatusCodes?: number[];
+  a?: string[];
+  cname?: string[];
+  tech?: string[];
+  words?: number;
+  lines?: number;
+  statusCode?: number;
+  contentLength?: number;
+  failed?: boolean;
+  pHash?: number | string;
+  favicon?: string;
+  faviconPath?: string;
+  resolvers?: string[];
+  cpe?: HttpxCpeEntry[];
+  cdn?: boolean;
+  cdnName?: string;
+  cdnType?: string;
+  asn?: HttpxAsnInfo;
+  tls?: HttpxTlsInfo;
+  jarm?: string;
+  headers?: Record<string, string | string[]>;
+  raw?: Record<string, unknown>;
+}
+
 export interface ReconItem {
   key: string;
   kind: ItemKind;
@@ -43,6 +118,7 @@ export interface ReconItem {
     title?: string;
     tech?: string[];
     ip?: string;
+    httpx?: HttpxResultData;
     recordType?: string;
     recordValue?: string;
     assetClass?: 'target_asset' | 'dns_intel' | 'third_party_infra';

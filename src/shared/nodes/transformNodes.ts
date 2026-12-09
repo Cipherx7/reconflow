@@ -8,6 +8,7 @@ import {
 import { HttpxEnvelopeSchema } from '../envelope';
 import { NoActionableTargetsError, buildSafeCommand } from '../safeCommand';
 import { extractProbeableHost } from '../dnsClassification';
+import { parseRawHttpxJsonObject } from '../httpxResults';
 import { extractHostFromValue, extractRootDomain } from '../scope';
 import type { FindingSeverity, ReconItem, ReconNodePlugin } from '../types';
 import type { z } from 'zod';
@@ -395,6 +396,13 @@ export const httpxNode: ReconNodePlugin<HttpxCfg> = {
     title: true,
     statusCode: true,
     followRedirects: true,
+    tlsGrab: true,
+    cname: true,
+    cdn: true,
+    asn: true,
+    favicon: true,
+    includeResponseHeader: false,
+    jarm: false,
     ports: '80,443,8080,8443',
     timeoutSec: 180,
   },
@@ -402,15 +410,32 @@ export const httpxNode: ReconNodePlugin<HttpxCfg> = {
     { key: 'ports', label: 'HTTP ports', type: 'text', placeholder: '80,443,8080,8443' },
     { key: 'threads', label: 'Threads', type: 'number', min: 1, max: 100 },
     { key: 'rateLimit', label: 'Rate limit (req/s)', type: 'number', min: 1, max: 300 },
-    { key: 'statusCode', label: 'Capture status code', type: 'boolean' },
-    { key: 'title', label: 'Capture page title', type: 'boolean' },
+    { key: 'statusCode', label: 'Capture status code (-sc)', type: 'boolean' },
+    { key: 'title', label: 'Capture page title (-title)', type: 'boolean' },
     { key: 'techDetect', label: 'Detect technologies (-td)', type: 'boolean' },
-    { key: 'followRedirects', label: 'Follow redirects', type: 'boolean' },
+    { key: 'followRedirects', label: 'Follow redirects (-follow-redirects)', type: 'boolean' },
+    { key: 'tlsGrab', label: 'Grab TLS cert info (-tls-grab)', type: 'boolean' },
+    { key: 'cname', label: 'Resolve CNAME records (-cname)', type: 'boolean' },
+    { key: 'cdn', label: 'Detect CDN provider (-cdn)', type: 'boolean' },
+    { key: 'asn', label: 'Lookup ASN details (-asn)', type: 'boolean' },
+    { key: 'favicon', label: 'Hash favicon (-favicon)', type: 'boolean' },
+    {
+      key: 'includeResponseHeader',
+      label: 'Include response headers (-include-response-header)',
+      type: 'boolean',
+    },
+    { key: 'jarm', label: 'TLS JARM fingerprint (-jarm)', type: 'boolean' },
   ],
   inputs: [{ id: 'in', label: 'hosts', type: 'hosts', multiple: true }],
   outputs: [{ id: 'out', label: 'alive hosts', type: 'hosts' }],
   summarizeConfig(cfg) {
-    return `httpx · ${cfg.threads}t${cfg.techDetect ? ' · tech' : ''}`;
+    const extras: string[] = [];
+    if (cfg.techDetect) extras.push('tech');
+    if (cfg.tlsGrab) extras.push('tls');
+    if (cfg.cdn) extras.push('cdn');
+    if (cfg.asn) extras.push('asn');
+    if (cfg.jarm) extras.push('jarm');
+    return `httpx · ${cfg.threads}t${extras.length > 0 ? ` · ${extras.join('/')}` : ''}`;
   },
   buildCommand(cfg, input) {
     const hosts = Array.from(
@@ -437,6 +462,13 @@ export const httpxNode: ReconNodePlugin<HttpxCfg> = {
     if (cfg.title) args.push('-title');
     if (cfg.techDetect) args.push('-td');
     if (cfg.followRedirects) args.push('-follow-redirects');
+    if (cfg.tlsGrab) args.push('-tls-grab');
+    if (cfg.cname) args.push('-cname');
+    if (cfg.cdn) args.push('-cdn');
+    if (cfg.asn) args.push('-asn');
+    if (cfg.favicon) args.push('-favicon');
+    if (cfg.includeResponseHeader) args.push('-include-response-header');
+    if (cfg.jarm) args.push('-jarm');
     if (portsClean) args.push('-p', portsClean);
 
     return buildSafeCommand({
@@ -454,7 +486,8 @@ export const httpxNode: ReconNodePlugin<HttpxCfg> = {
       if (line.startsWith('{')) {
         try {
           const obj = JSON.parse(line) as Record<string, unknown>;
-          const url = String(obj.url ?? obj.input ?? '').trim();
+          const parsed = parseRawHttpxJsonObject(obj);
+          const url = String(parsed.url ?? obj.url ?? obj.input ?? '').trim();
           if (!url) {
             options?.onMalformedLine?.(line, 'Missing url in httpx JSON');
             continue;
@@ -463,43 +496,50 @@ export const httpxNode: ReconNodePlugin<HttpxCfg> = {
           if (seen.has(key)) continue;
           seen.add(key);
 
-          const statusCode =
-            typeof obj.status_code === 'number'
-              ? obj.status_code
-              : typeof obj.statusCode === 'number'
-                ? obj.statusCode
-                : undefined;
-          const title = typeof obj.title === 'string' ? obj.title : undefined;
-          const tech = Array.isArray(obj.tech) ? obj.tech.map(String) : [];
-          const ip =
-            typeof obj.host === 'string'
-              ? obj.host
-              : Array.isArray(obj.a) && typeof obj.a[0] === 'string'
-                ? obj.a[0]
-                : undefined;
-          const contentLength =
-            typeof obj.content_length === 'number'
-              ? obj.content_length
-              : typeof obj.contentLength === 'number'
-                ? obj.contentLength
-                : undefined;
-          const tls =
-            obj.tls && typeof obj.tls === 'object' && !Array.isArray(obj.tls)
-              ? (obj.tls as Record<string, unknown>)
-              : undefined;
-
+          const tech = parsed.tech ?? [];
           const env = HttpxEnvelopeSchema.safeParse({
             type: 'host',
             value: url,
             source: sourceNode,
             firstSeen: new Date().toISOString(),
             meta: {
-              ...(statusCode !== undefined ? { statusCode } : {}),
-              ...(title !== undefined ? { title } : {}),
+              ...(parsed.statusCode !== undefined ? { statusCode: parsed.statusCode } : {}),
+              ...(parsed.title !== undefined ? { title: parsed.title } : {}),
               tech,
-              ...(ip ? { ip } : {}),
-              ...(contentLength !== undefined ? { contentLength } : {}),
-              ...(tls ? { tls } : {}),
+              ...(parsed.hostIp ? { ip: parsed.hostIp } : {}),
+              ...(parsed.contentLength !== undefined ? { contentLength: parsed.contentLength } : {}),
+              ...(parsed.tls ? { tls: parsed.tls } : {}),
+              ...(parsed.input ? { input: parsed.input } : {}),
+              ...(parsed.host ? { host: parsed.host } : {}),
+              ...(parsed.hostIp ? { hostIp: parsed.hostIp } : {}),
+              ...(parsed.port ? { port: parsed.port } : {}),
+              ...(parsed.scheme ? { scheme: parsed.scheme } : {}),
+              ...(parsed.path !== undefined ? { path: parsed.path } : {}),
+              ...(parsed.method ? { method: parsed.method } : {}),
+              ...(parsed.webserver ? { webserver: parsed.webserver } : {}),
+              ...(parsed.contentType ? { contentType: parsed.contentType } : {}),
+              ...(parsed.finalUrl ? { finalUrl: parsed.finalUrl } : {}),
+              ...(parsed.responseTime ? { responseTime: parsed.responseTime } : {}),
+              ...(parsed.responseTimeMs !== undefined ? { responseTimeMs: parsed.responseTimeMs } : {}),
+              ...(parsed.chainStatusCodes ? { chainStatusCodes: parsed.chainStatusCodes } : {}),
+              ...(parsed.a ? { a: parsed.a } : {}),
+              ...(parsed.cname ? { cname: parsed.cname } : {}),
+              ...(parsed.words !== undefined ? { words: parsed.words } : {}),
+              ...(parsed.lines !== undefined ? { lines: parsed.lines } : {}),
+              ...(parsed.failed !== undefined ? { failed: parsed.failed } : {}),
+              ...(parsed.pHash !== undefined ? { pHash: parsed.pHash } : {}),
+              ...(parsed.favicon ? { favicon: parsed.favicon } : {}),
+              ...(parsed.faviconPath ? { faviconPath: parsed.faviconPath } : {}),
+              ...(parsed.resolvers ? { resolvers: parsed.resolvers } : {}),
+              ...(parsed.cpe ? { cpe: parsed.cpe } : {}),
+              ...(parsed.cdn !== undefined ? { cdn: parsed.cdn } : {}),
+              ...(parsed.cdnName ? { cdnName: parsed.cdnName } : {}),
+              ...(parsed.cdnType ? { cdnType: parsed.cdnType } : {}),
+              ...(parsed.asn ? { asn: parsed.asn } : {}),
+              ...(parsed.jarm ? { jarm: parsed.jarm } : {}),
+              ...(parsed.headers ? { headers: parsed.headers } : {}),
+              ...(parsed.timestamp ? { timestamp: parsed.timestamp } : {}),
+              raw: obj,
             },
           });
           if (!env.success) {
@@ -518,10 +558,11 @@ export const httpxNode: ReconNodePlugin<HttpxCfg> = {
             firstSeen: env.data.firstSeen,
             meta: env.data.meta,
             metadata: {
-              statusCode,
-              title,
+              statusCode: parsed.statusCode,
+              title: parsed.title,
               tech: tech.length > 0 ? tech : undefined,
-              ip,
+              ip: parsed.hostIp,
+              httpx: parsed,
             },
           };
         } catch {
