@@ -570,8 +570,11 @@ test('Part A: allow-installs systemd unit permits install-helper writes (Protect
     ['apps/agent/internal/systemd/systemd.go', systemdGo],
   ] as const) {
     assert.ok(src.includes('UV_NO_MODIFY_PATH=1'), `${label} must set UV_NO_MODIFY_PATH=1 for uv installer`);
-    assert.ok(src.includes('UV_CACHE_DIR="/tmp/reconflow-uv-cache"'), `${label} must keep uv cache outside read-only /root`);
+    assert.ok(src.includes('UV_CACHE_DIR="${UV_TMP}/cache"'), `${label} must keep uv cache in isolated mktemp dir outside read-only /root`);
+    assert.ok(src.includes('XDG_CACHE_HOME="${UV_TMP}/cache"'), `${label} must keep XDG_CACHE_HOME outside read-only /root`);
+    assert.ok(src.includes('HOME="${UV_TMP}/home"'), `${label} must keep HOME outside read-only /root during uv sync`);
     assert.ok(src.includes('UV_PYTHON_INSTALL_DIR="/opt/uv-python"'), `${label} must keep uv python outside read-only /root`);
+    assert.ok(src.includes('if [ -x "/opt/${NAME}/.venv/bin/${ENTRY}" ]; then'), `${label} launcher must exec .venv/bin directly to avoid runtime uv cache locks`);
     assert.ok(src.includes('if [ -d "$TARGET" ] && [ ! -L "$TARGET" ]; then'), `${label} must clean stray directory at /usr/local/bin/<tool>`);
     assert.ok(src.includes('mv -f "${TARGET}.tmp.$$" "$TARGET"'), `${label} must atomically install into /usr/local/bin/<tool>`);
     assert.ok(src.includes('ensure_system_env'), `${label} must configure /etc/profile.d/go.sh with Go and tool PATHs`);

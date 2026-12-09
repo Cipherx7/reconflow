@@ -378,7 +378,7 @@ func InstallTool(ctx context.Context, cfg *config.Config, tool string, forceRein
 			return fmt.Errorf("uv sync %s failed: %w", tool, err)
 		}
 		launcherPath := filepath.Join(localBinDir, tool)
-		launcherScript := fmt.Sprintf("#!/bin/sh\nexec %s run --project %s %s \"$@\"\n", uvBin, repoDir, spec.Entry)
+		launcherScript := fmt.Sprintf("#!/bin/sh\nif [ -x \"%s/.venv/bin/%s\" ]; then\n  exec \"%s/.venv/bin/%s\" \"$@\"\nfi\nexec %s run --no-sync --project %s %s \"$@\"\n", repoDir, spec.Entry, repoDir, spec.Entry, uvBin, repoDir, spec.Entry)
 		if err := os.WriteFile(launcherPath, []byte(launcherScript), 0o755); err != nil {
 			return fmt.Errorf("write launcher %s: %w", launcherPath, err)
 		}

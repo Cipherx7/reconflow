@@ -142,7 +142,13 @@ ensure_uv() {
   if [ -x /usr/local/bin/uv ]; then
     return 0
   fi
-  curl -fsSL https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin UV_NO_MODIFY_PATH=1 sh
+  UV_DL_TMP="$(mktemp -d)"
+  mkdir -p "${UV_DL_TMP}/cache"
+  if ! curl -fsSL https://astral.sh/uv/install.sh | env HOME="$UV_DL_TMP" XDG_CACHE_HOME="${UV_DL_TMP}/cache" UV_INSTALL_DIR=/usr/local/bin UV_NO_MODIFY_PATH=1 sh; then
+    rm -rf "$UV_DL_TMP"
+    exit 1
+  fi
+  rm -rf "$UV_DL_TMP"
   chmod 755 /usr/local/bin/uv
 }
 
@@ -153,7 +159,10 @@ install_go_tool() {
   ensure_go
   BUILD_DIR="$(mktemp -d)"
   trap 'rm -rf "$BUILD_DIR"' EXIT
-  env PATH="/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin" \
+  mkdir -p "${BUILD_DIR}/home" "${BUILD_DIR}/gopath" "${BUILD_DIR}/gocache"
+  env HOME="${BUILD_DIR}/home" \
+    XDG_CACHE_HOME="${BUILD_DIR}/gocache" \
+    PATH="/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin" \
     GOBIN="$BUILD_DIR" \
     GOPATH="${BUILD_DIR}/gopath" \
     GOCACHE="${BUILD_DIR}/gocache" \
@@ -174,22 +183,33 @@ install_uv_repo_tool() {
   ENTRY="$3"
   ensure_uv
   DEST="/opt/${NAME}"
+  UV_TMP="$(mktemp -d)"
+  trap 'rm -rf "$UV_TMP"' EXIT
+  mkdir -p /opt/uv-python /opt/uv-data "${UV_TMP}/cache" "${UV_TMP}/home"
   if [ -d "${DEST}/.git" ]; then
-    git -C "$DEST" pull --ff-only
+    env HOME="${UV_TMP}/home" git -C "$DEST" pull --ff-only
   else
     rm -rf "$DEST"
-    git clone --depth 1 "$REPO" "$DEST"
+    env HOME="${UV_TMP}/home" git clone --depth 1 "$REPO" "$DEST"
   fi
-  mkdir -p /opt/uv-python /tmp/reconflow-uv-cache
-  (cd "$DEST" && env UV_CACHE_DIR="/tmp/reconflow-uv-cache" UV_PYTHON_INSTALL_DIR="/opt/uv-python" /usr/local/bin/uv sync)
-  chmod -R a+rX /opt/uv-python "$DEST" 2>/dev/null || true
+  (cd "$DEST" && env \
+    HOME="${UV_TMP}/home" \
+    XDG_CACHE_HOME="${UV_TMP}/cache" \
+    XDG_DATA_HOME="/opt/uv-data" \
+    UV_CACHE_DIR="${UV_TMP}/cache" \
+    UV_PYTHON_INSTALL_DIR="/opt/uv-python" \
+    /usr/local/bin/uv sync)
+  chmod -R a+rX /opt/uv-python /opt/uv-data "$DEST" 2>/dev/null || true
   TARGET="/usr/local/bin/${NAME}"
   if [ -d "$TARGET" ] && [ ! -L "$TARGET" ]; then
     rm -rf "$TARGET"
   fi
   cat > "${TARGET}.tmp.$$" <<EOF_LAUNCH
 #!/bin/sh
-exec env UV_PYTHON_INSTALL_DIR="/opt/uv-python" /usr/local/bin/uv run --project /opt/${NAME} ${ENTRY} "\$@"
+if [ -x "/opt/${NAME}/.venv/bin/${ENTRY}" ]; then
+  exec "/opt/${NAME}/.venv/bin/${ENTRY}" "\$@"
+fi
+exec env UV_CACHE_DIR="\${TMPDIR:-/tmp}/reconflow-uv-cache-\$(id -u)" UV_PYTHON_INSTALL_DIR="/opt/uv-python" /usr/local/bin/uv run --no-sync --project /opt/${NAME} ${ENTRY} "\$@"
 EOF_LAUNCH
   chmod 0755 "${TARGET}.tmp.$$"
   mv -f "${TARGET}.tmp.$$" "$TARGET"
