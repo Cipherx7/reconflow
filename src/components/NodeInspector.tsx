@@ -9,22 +9,40 @@ import {
   FastForward,
   FileJson,
   HelpCircle,
+  KeyRound,
+  MessageSquarePlus,
   Play,
+  RotateCcw,
+  ShieldAlert,
   Terminal,
   Trash2,
 } from 'lucide-react';
+import { getNodeManifest } from '../../packages/nodes/registry';
+import { checkOptionSupport } from '../../packages/nodes/versionProbe';
+import type { ManifestOption, OptionGroup } from '../../packages/nodes/schema';
 import { hashJsCode, TOOL_FIXED_JSON_DOCS } from '../shared/envelope';
 import { getNodePlugin } from '../shared/nodes';
 import { renderCommandPreview } from '../shared/safeCommand';
 import type { ReconItem, ReconNodePlugin } from '../shared/types';
 import { useReconStore } from '../store/useReconStore';
 import { NodeDocsModal } from './NodeDocsModal';
+import { RiskBadge } from './RiskBadge';
+
+const GROUP_META: Array<{ id: OptionGroup; label: string }> = [
+  { id: 'Basic', label: 'Basic' },
+  { id: 'Performance', label: 'Performance' },
+  { id: 'Advanced', label: 'Advanced' },
+];
+
+const NUCLEI_UNLOCK_PHRASE = 'I CONFIRM AUTHORIZED TESTING';
 
 export function NodeInspector({ headerAction }: { headerAction?: ReactNode }) {
   const workflow = useReconStore((s) => s.workflow);
   const selectedNodeId = useReconStore((s) => s.selectedNodeId);
   const servers = useReconStore((s) => s.servers);
+  const workspaceApiKeyMeta = useReconStore((s) => s.workspaceApiKeyMeta);
   const updateNodeConfig = useReconStore((s) => s.updateNodeConfig);
+  const resetNodeConfig = useReconStore((s) => s.resetNodeConfig);
   const updateNodeServer = useReconStore((s) => s.updateNodeServer);
   const updateNodeLabel = useReconStore((s) => s.updateNodeLabel);
   const deleteNode = useReconStore((s) => s.deleteNode);
@@ -38,23 +56,43 @@ export function NodeInspector({ headerAction }: { headerAction?: ReactNode }) {
   const [toolHelpOutput, setToolHelpOutput] = useState<string | null>(null);
   const [toolHelpLoading, setToolHelpLoading] = useState(false);
   const [toolHelpError, setToolHelpError] = useState<string | null>(null);
+  const [openGroups, setOpenGroups] = useState<Record<OptionGroup, boolean>>({
+    Basic: true,
+    Performance: false,
+    Advanced: false,
+  });
+  const [nucleiConfirmOpen, setNucleiConfirmOpen] = useState(false);
+  const [nucleiConfirmInput, setNucleiConfirmInput] = useState('');
 
   const node = useMemo(
     () => workflow?.nodes.find((n) => n.id === selectedNodeId) ?? null,
     [workflow, selectedNodeId],
   );
   const plugin = node ? getNodePlugin(node.data.type) : undefined;
+  const manifest = node ? getNodeManifest(node.data.type) : undefined;
 
   useEffect(() => {
     setToolHelpOutput(null);
     setToolHelpError(null);
     setJsonSchemaExpanded(false);
     setDocsModalPlugin(null);
+    setOpenGroups({ Basic: true, Performance: false, Advanced: false });
+    setNucleiConfirmOpen(false);
+    setNucleiConfirmInput('');
   }, [selectedNodeId]);
+
+  const boundServer = node?.data.serverId
+    ? servers.find((s) => s.id === node.data.serverId) ?? null
+    : null;
+  const toolBinary = plugin?.tool?.binary;
+  const toolInfo = boundServer && toolBinary ? boundServer.tools[toolBinary] : undefined;
 
   const commandPreview = useMemo(() => {
     if (!node || !plugin) return '';
     if (!plugin.buildCommand) {
+      if (manifest?.executionKind === 'builtin-http') {
+        return `# Built-in HTTPS node (${plugin.type}) — executes directly without shell or external binary`;
+      }
       return `# ${plugin.category.toLowerCase()} node (${plugin.type}) — runs locally in workflow engine`;
     }
     try {
@@ -79,13 +117,39 @@ export function NodeInspector({ headerAction }: { headerAction?: ReactNode }) {
           sources: ['target'],
           firstSeen: new Date().toISOString(),
         },
+        {
+          key: `url:https://${firstDomain}`,
+          kind: 'url',
+          value: `https://${firstDomain}/app.js?id=1`,
+          rootDomain: firstDomain,
+          source: 'httpx',
+          sources: ['httpx'],
+          firstSeen: new Date().toISOString(),
+        },
       ];
-      const cmd = plugin.buildCommand(parsed.data, sampleInput);
+      const cmd = plugin.buildCommand(parsed.data, sampleInput, {
+        detectedVersion: toolInfo?.version ?? null,
+        supportedFlags: toolInfo?.supportedFlags ? new Set(toolInfo.supportedFlags) : undefined,
+      });
       return renderCommandPreview(cmd);
     } catch (err) {
       return `# ${err instanceof Error ? err.message : 'Unable to build command preview'}`;
     }
-  }, [node, plugin, workflow]);
+  }, [node, plugin, manifest, workflow, toolInfo]);
+
+  const optionsByGroup = useMemo(() => {
+    const map: Record<OptionGroup, ManifestOption[]> = {
+      Basic: [],
+      Performance: [],
+      Advanced: [],
+    };
+    const opts = manifest?.options ?? [];
+    for (const opt of opts) {
+      const bucket = map[opt.group] ?? map.Advanced;
+      bucket.push(opt);
+    }
+    return map;
+  }, [manifest]);
 
   if (!node || !plugin) {
     return (
@@ -95,7 +159,7 @@ export function NodeInspector({ headerAction }: { headerAction?: ReactNode }) {
           {headerAction}
         </div>
         <p className="mt-1.5 text-[12.5px] text-[var(--rf-mut)] leading-relaxed">
-          Select a node on the canvas to configure its parameters, open its manual, bind a server credential, or preview its SafeCommand.
+          Select a node on the canvas to configure its parameters, open its manual, bind a server credential, or preview its redacted SafeCommand.
         </p>
         <div className="mt-5 pt-4 border-t border-[var(--rf-line)] space-y-2 text-[12px] text-[var(--rf-mut)]">
           <div className="font-mono text-[11px] uppercase tracking-wider">Shortcuts</div>
@@ -152,9 +216,12 @@ export function NodeInspector({ headerAction }: { headerAction?: ReactNode }) {
         >
           <div>
             <div className="flex items-center justify-between gap-1.5">
-              <span className="font-mono text-[10.5px] uppercase tracking-wider text-[var(--rf-mut)] truncate">
-                {plugin.category} · {plugin.type}
-              </span>
+              <div className="flex items-center gap-1.5 min-w-0">
+                <span className="font-mono text-[10.5px] uppercase tracking-wider text-[var(--rf-mut)] truncate">
+                  {plugin.paletteCategory ?? plugin.category} · {plugin.type}
+                </span>
+                <RiskBadge riskClass={plugin.riskClass} compact />
+              </div>
               <div className="flex items-center gap-0.5 shrink-0">
                 <button
                   type="button"
@@ -229,12 +296,20 @@ export function NodeInspector({ headerAction }: { headerAction?: ReactNode }) {
     );
   }
 
-  // ---- Standard Node Inspector (Input / Recon / Scan / Transform / Output) ----
-  const boundServer = node.data.serverId ? servers.find((s) => s.id === node.data.serverId) : null;
-  const toolBinary = plugin.tool?.binary;
-  const toolInfo = boundServer && toolBinary ? boundServer.tools[toolBinary] : undefined;
+  // ---- Manifest-Driven Standard Node Inspector ----
   const configValidation = plugin.configSchema.safeParse(node.data.config);
-  const fixedJsonDoc = toolBinary ? TOOL_FIXED_JSON_DOCS[plugin.type] : undefined;
+  const manifestOutputDoc = manifest?.outputSchema;
+  const legacyFixedDoc = toolBinary ? TOOL_FIXED_JSON_DOCS[plugin.type] : undefined;
+  const fixedJsonDoc = manifestOutputDoc
+    ? {
+        schemaSummary: manifestOutputDoc.summary,
+        fields: manifestOutputDoc.fields,
+        example: manifestOutputDoc.sample,
+      }
+    : legacyFixedDoc;
+
+  const apiKeyReqs = manifest?.requiredApiKeys ?? [];
+  const configuredKeySet = new Set(workspaceApiKeyMeta.map((m) => m.id));
 
   const handleShowToolHelp = async () => {
     if (!toolBinary) return;
@@ -254,16 +329,285 @@ export function NodeInspector({ headerAction }: { headerAction?: ReactNode }) {
     }
   };
 
+  const renderManifestOption = (opt: ManifestOption) => {
+    const val = node.data.config[opt.key];
+    const support = checkOptionSupport(opt, {
+      version: toolInfo?.version ?? null,
+      supportedFlags: toolInfo?.supportedFlags,
+    });
+    const isDisabled = !support.supported;
+    const disabledTitle = support.reason;
+
+    // Special safety gate: Nuclei safeMode toggle requires typed phrase to disable
+    if (plugin.type === 'nuclei' && opt.key === 'safeMode') {
+      const isSafeOn = val !== false;
+      return (
+        <div key={opt.key} className="space-y-1.5 rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] p-2.5">
+          <label className="flex items-start gap-2 text-[12px] text-[var(--rf-fg)] cursor-pointer">
+            <input
+              type="checkbox"
+              checked={isSafeOn}
+              onChange={(e) => {
+                if (e.target.checked) {
+                  setNucleiConfirmOpen(false);
+                  setNucleiConfirmInput('');
+                  updateNodeConfig(node.id, { safeMode: true });
+                } else {
+                  setNucleiConfirmOpen(true);
+                }
+              }}
+              data-testid="nuclei-safemode-checkbox"
+              className="mt-0.5 rounded border-[var(--rf-line)] accent-[var(--rf-accent)]"
+            />
+            <span className="min-w-0 flex-1 leading-snug break-words">
+              <strong className="font-semibold">{opt.label}</strong>
+              {opt.helpText && <span className="block text-[10.5px] text-[var(--rf-mut)] mt-0.5 break-words">{opt.helpText}</span>}
+            </span>
+          </label>
+          {nucleiConfirmOpen && isSafeOn && (
+            <div className="pt-2 border-t border-[var(--rf-warn)]/40 space-y-1.5">
+              <div className="text-[11px] text-[var(--rf-warn)] leading-snug">
+                Disabling Safe mode relaxes tag exclusions (DoS/intrusive/exploit remain blocked by policy). Type{' '}
+                <code className="font-mono text-[10.5px]">{NUCLEI_UNLOCK_PHRASE}</code> to confirm:
+              </div>
+              <input
+                type="text"
+                value={nucleiConfirmInput}
+                onChange={(e) => setNucleiConfirmInput(e.target.value)}
+                placeholder={NUCLEI_UNLOCK_PHRASE}
+                className="w-full rounded border border-[var(--rf-warn)]/60 bg-[var(--rf-panel)] px-2 py-1 font-mono text-[11px] text-[var(--rf-fg)]"
+              />
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={nucleiConfirmInput.trim() !== NUCLEI_UNLOCK_PHRASE}
+                  onClick={() => {
+                    updateNodeConfig(node.id, { safeMode: false });
+                    setNucleiConfirmOpen(false);
+                    setNucleiConfirmInput('');
+                  }}
+                  className="px-2 py-1 rounded bg-[var(--rf-warn)] text-[#0a0f14] text-[11px] font-semibold disabled:opacity-40"
+                >
+                  Disable Safe mode
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setNucleiConfirmOpen(false);
+                    setNucleiConfirmInput('');
+                  }}
+                  className="px-2 py-1 rounded border border-[var(--rf-line)] text-[11px] text-[var(--rf-mut)]"
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    if (opt.type === 'bool') {
+      return (
+        <div key={opt.key} title={disabledTitle} className={isDisabled ? 'opacity-50' : ''}>
+          <label className="flex items-start gap-2 text-[12px] text-[var(--rf-fg)] cursor-pointer">
+            <input
+              type="checkbox"
+              disabled={isDisabled}
+              checked={Boolean(val ?? opt.default)}
+              onChange={(e) => updateNodeConfig(node.id, { [opt.key]: e.target.checked })}
+              className="mt-0.5 rounded border-[var(--rf-line)] accent-[var(--rf-accent)]"
+            />
+            <span className="min-w-0 flex-1 leading-snug break-words">
+              <span>{opt.label}</span>
+              {opt.flag && <span className="ml-1 font-mono text-[10px] text-[var(--rf-mut)]">{opt.flag}</span>}
+              {isDisabled && disabledTitle && (
+                <span className="block text-[10px] text-[var(--rf-warn)] break-words">{disabledTitle}</span>
+              )}
+              {opt.helpText && !isDisabled && (
+                <span className="block text-[10.5px] text-[var(--rf-mut)] font-normal break-words">{opt.helpText}</span>
+              )}
+            </span>
+          </label>
+        </div>
+      );
+    }
+
+    if (opt.type === 'enum') {
+      return (
+        <label
+          key={opt.key}
+          title={disabledTitle}
+          className={`block text-[11.5px] font-medium text-[var(--rf-mut)] ${isDisabled ? 'opacity-50' : ''}`}
+        >
+          <span className="flex items-center justify-between gap-1">
+            <span>{opt.label}</span>
+            {opt.flag && <span className="font-mono text-[10px] opacity-70">{opt.flag}</span>}
+          </span>
+          <select
+            disabled={isDisabled}
+            value={String(val ?? opt.default ?? '')}
+            onChange={(e) => updateNodeConfig(node.id, { [opt.key]: e.target.value })}
+            className="mt-1 block w-full rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-2.5 py-1.5 text-[12px] text-[var(--rf-fg)] focus:border-[var(--rf-accent)] focus:outline-none"
+          >
+            {(opt.allowedValues ?? []).map((choice) => (
+              <option key={choice} value={choice}>
+                {choice}
+              </option>
+            ))}
+          </select>
+          {isDisabled && disabledTitle ? (
+            <span className="mt-0.5 block text-[10px] text-[var(--rf-warn)] font-normal">{disabledTitle}</span>
+          ) : opt.helpText ? (
+            <span className="mt-0.5 block text-[10.5px] text-[var(--rf-mut)] font-normal">{opt.helpText}</span>
+          ) : null}
+        </label>
+      );
+    }
+
+    if (opt.type === 'list' && opt.allowedValues && opt.allowedValues.length > 0) {
+      const selectedValues = Array.isArray(val)
+        ? val.map(String)
+        : typeof val === 'string'
+          ? val.split(',').map((s) => s.trim()).filter(Boolean)
+          : Array.isArray(opt.default)
+            ? opt.default.map(String)
+            : [];
+      return (
+        <div key={opt.key} title={disabledTitle} className={isDisabled ? 'opacity-50' : ''}>
+          <div className="flex items-center justify-between text-[11.5px] font-medium text-[var(--rf-mut)] mb-1">
+            <span>{opt.label}</span>
+            {opt.flag && <span className="font-mono text-[10px] opacity-70">{opt.flag}</span>}
+          </div>
+          <div className="flex flex-wrap gap-1.5">
+            {opt.allowedValues.map((choice) => {
+              const active = selectedValues.includes(choice);
+              return (
+                <button
+                  key={choice}
+                  type="button"
+                  disabled={isDisabled}
+                  onClick={() => {
+                    const next = active
+                      ? selectedValues.filter((v) => v !== choice)
+                      : [...selectedValues, choice];
+                    updateNodeConfig(node.id, {
+                      [opt.key]: typeof opt.default === 'string' ? next.join(',') : next,
+                    });
+                  }}
+                  className={`px-2 py-0.5 rounded border font-mono text-[10.5px] transition-colors ${
+                    active
+                      ? 'border-[var(--rf-accent)] bg-[var(--rf-accent)]/15 text-[var(--rf-fg)]'
+                      : 'border-[var(--rf-line)] bg-[var(--rf-bg)] text-[var(--rf-mut)] hover:text-[var(--rf-fg)]'
+                  }`}
+                >
+                  {choice}
+                </button>
+              );
+            })}
+          </div>
+          {opt.helpText && <span className="mt-1 block text-[10.5px] text-[var(--rf-mut)]">{opt.helpText}</span>}
+        </div>
+      );
+    }
+
+    if (opt.type === 'string' && opt.multiline) {
+      return (
+        <label
+          key={opt.key}
+          title={disabledTitle}
+          className={`block text-[11.5px] font-medium text-[var(--rf-mut)] ${isDisabled ? 'opacity-50' : ''}`}
+        >
+          <span>{opt.label}</span>
+          <textarea
+            rows={3}
+            disabled={isDisabled}
+            value={String(val ?? opt.default ?? '')}
+            placeholder={opt.placeholder}
+            onChange={(e) => updateNodeConfig(node.id, { [opt.key]: e.target.value })}
+            className="mt-1 block w-full rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-2.5 py-1.5 font-mono text-[11.5px] text-[var(--rf-fg)] focus:border-[var(--rf-accent)] focus:outline-none resize-y"
+          />
+          {opt.helpText && <span className="mt-0.5 block text-[10.5px] text-[var(--rf-mut)] font-normal">{opt.helpText}</span>}
+        </label>
+      );
+    }
+
+    const isInt = opt.type === 'int';
+    const rawVal = val !== undefined && val !== null ? val : opt.default;
+    const displayVal = Array.isArray(rawVal) ? rawVal.join(', ') : rawVal === undefined || rawVal === null ? '' : String(rawVal);
+    return (
+      <label
+        key={opt.key}
+        title={disabledTitle}
+        className={`block text-[11.5px] font-medium text-[var(--rf-mut)] ${isDisabled ? 'opacity-50' : ''}`}
+      >
+        <span className="flex items-center justify-between gap-1">
+          <span>{opt.label}</span>
+          {opt.flag && <span className="font-mono text-[10px] opacity-70">{opt.flag}</span>}
+        </span>
+        <input
+          type={isInt ? 'number' : 'text'}
+          disabled={isDisabled}
+          min={opt.range?.min}
+          max={opt.range?.max}
+          value={displayVal}
+          placeholder={opt.placeholder}
+          onChange={(e) => {
+            if (isInt) {
+              updateNodeConfig(node.id, { [opt.key]: Number(e.target.value) });
+            } else if (opt.type === 'list' && Array.isArray(opt.default)) {
+              updateNodeConfig(node.id, {
+                [opt.key]: e.target.value
+                  .split(/[\n,]+/)
+                  .map((s) => s.trim())
+                  .filter(Boolean),
+              });
+            } else {
+              updateNodeConfig(node.id, { [opt.key]: e.target.value });
+            }
+          }}
+          className="mt-1 block w-full rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-2.5 py-1.5 font-mono text-[11.5px] text-[var(--rf-fg)] focus:border-[var(--rf-accent)] focus:outline-none"
+        />
+        {isDisabled && disabledTitle ? (
+          <span className="mt-0.5 block text-[10px] text-[var(--rf-warn)] font-normal">{disabledTitle}</span>
+        ) : opt.helpText ? (
+          <span className="mt-0.5 block text-[10.5px] text-[var(--rf-mut)] font-normal">{opt.helpText}</span>
+        ) : null}
+      </label>
+    );
+  };
+
+  const issueUrl = `https://github.com/reconflow/reconflow/issues/new?template=request-node-option.yml&title=${encodeURIComponent(
+    `[Node Option Request] ${plugin.label} (${plugin.type})`,
+  )}`;
+
   return (
     <>
-      <aside className="w-full h-full border-l border-[var(--rf-line)] bg-[var(--rf-panel)] p-3.5 overflow-y-auto space-y-3.5" aria-label="Node inspector">
-        {/* Header with man link */}
+      <aside
+        className="w-full h-full border-l border-[var(--rf-line)] bg-[var(--rf-panel)] p-3.5 overflow-y-auto space-y-3.5"
+        aria-label="Node inspector"
+        data-testid="node-inspector"
+      >
+        {/* Header: category, risk badge, man link, reset, delete */}
         <div>
           <div className="flex items-center justify-between gap-1.5">
-            <span className="font-mono text-[10.5px] uppercase tracking-wider text-[var(--rf-mut)] truncate">
-              {plugin.category} · {plugin.type}
-            </span>
+            <div className="flex items-center gap-1.5 min-w-0">
+              <span className="font-mono text-[10px] uppercase tracking-wider text-[var(--rf-mut)] truncate">
+                {plugin.paletteCategory ?? plugin.category}
+              </span>
+              <RiskBadge riskClass={plugin.riskClass} />
+            </div>
             <div className="flex items-center gap-0.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => resetNodeConfig(node.id)}
+                title="Reset options to defaults"
+                aria-label="Reset options to defaults"
+                data-testid="inspector-reset-defaults-btn"
+                className="p-1 rounded text-[var(--rf-mut)] hover:text-[var(--rf-fg)] hover:bg-[var(--rf-panel2)] transition-colors"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+              </button>
               <button
                 type="button"
                 onClick={() => deleteNode(node.id)}
@@ -289,6 +633,82 @@ export function NodeInspector({ headerAction }: { headerAction?: ReactNode }) {
           </div>
           <p className="mt-1 text-[12px] text-[var(--rf-mut)] leading-snug">{plugin.description}</p>
         </div>
+
+        {/* Special Safety Notices */}
+        {plugin.riskClass === 'third-party' && (
+          <div
+            data-testid="third-party-warning-banner"
+            className="rounded-md border border-sky-500/40 bg-sky-500/10 px-2.5 py-2 text-[11.5px] text-sky-300 space-y-1"
+          >
+            <div className="flex items-center gap-1.5 font-semibold">
+              <ShieldAlert className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              Third-party cloud enumeration (read-only)
+            </div>
+            <p className="text-[11px] opacity-90 leading-snug">
+              Queries public cloud storage endpoints (AWS S3, Azure, GCP) for target keywords. Confirm authorization in the options below before running.
+            </p>
+          </div>
+        )}
+
+        {plugin.type === 'secretfinder' && (
+          <div className="rounded-md border border-[var(--rf-warn)]/40 bg-[var(--rf-warn)]/10 px-2.5 py-2 text-[11px] text-[var(--rf-warn)] leading-snug">
+            <strong>Responsible disclosure &amp; masking:</strong> Discovered secrets are automatically masked (first 4 + last 2 chars + SHA-256 hash) before logs, storage, or export.
+          </div>
+        )}
+
+        {manifest?.requiresSudo && (
+          <div className="rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-2.5 py-1.5 text-[11px] text-[var(--rf-mut)] leading-snug">
+            <strong className="text-[var(--rf-fg)]">Privilege note:</strong> SYN scan requires root/sudo on the agent server; Connect scan works unprivileged.
+          </div>
+        )}
+
+        {/* Required / Optional API Keys Block */}
+        {apiKeyReqs.length > 0 && (
+          <div
+            data-testid="inspector-api-keys-block"
+            className="rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] p-2.5 space-y-2"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 font-mono text-[10.5px] uppercase tracking-wider text-[var(--rf-mut)]">
+                <KeyRound className="w-3 h-3 text-[var(--rf-accent)]" aria-hidden="true" />
+                API keys
+              </span>
+              <button
+                type="button"
+                onClick={() => setView('settings')}
+                className="text-[11px] font-medium text-[var(--rf-accent)] hover:underline"
+              >
+                Add key
+              </button>
+            </div>
+            <div className="space-y-1">
+              {apiKeyReqs.map((k) => {
+                const isSet = configuredKeySet.has(k.id);
+                return (
+                  <div key={k.id} className="flex items-center justify-between gap-2 text-[11.5px]">
+                    <span className="text-[var(--rf-fg)] truncate">
+                      {k.label}{' '}
+                      <span className="font-mono text-[10px] text-[var(--rf-mut)]">
+                        ({k.required ? 'required' : 'optional'})
+                      </span>
+                    </span>
+                    <span
+                      className={`font-mono text-[10px] px-1.5 py-0.5 rounded border shrink-0 ${
+                        isSet
+                          ? 'border-[var(--rf-ok)]/40 text-[var(--rf-ok)] bg-[var(--rf-ok)]/10'
+                          : k.required
+                            ? 'border-[var(--rf-warn)]/50 text-[var(--rf-warn)] bg-[var(--rf-warn)]/10'
+                            : 'border-[var(--rf-line)] text-[var(--rf-mut)]'
+                      }`}
+                    >
+                      {isSet ? 'Configured' : 'Missing'}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         {/* Bound Server Selector */}
         {plugin.requiresServer && (
@@ -329,7 +749,7 @@ export function NodeInspector({ headerAction }: { headerAction?: ReactNode }) {
                   <>
                     <AlertTriangle className="w-3.5 h-3.5 text-[var(--rf-warn)] shrink-0 mt-0.5" aria-hidden="true" />
                     <span className="text-[var(--rf-mut)]">
-                      <span className="font-mono text-[var(--rf-fg)]">{toolBinary}</span> not cached on {boundServer.name}. Auto-install will run before execution.
+                      <span className="font-mono text-[var(--rf-fg)]">{toolBinary}</span> not installed on {boundServer.name}. Auto-install will run before execution.
                     </span>
                   </>
                 )}
@@ -338,7 +758,7 @@ export function NodeInspector({ headerAction }: { headerAction?: ReactNode }) {
           </div>
         )}
 
-        {/* Fixed JSON Output Block (all tool nodes output fixed JSON envelopes, never editable) */}
+        {/* Fixed JSON Output Block */}
         {fixedJsonDoc && (
           <div
             data-testid="fixed-json-output-block"
@@ -395,76 +815,40 @@ export function NodeInspector({ headerAction }: { headerAction?: ReactNode }) {
           </div>
         )}
 
-        {/* Auto-driven Config Form */}
-        <div className="pt-2 border-t border-[var(--rf-line)] space-y-2.5">
-          {plugin.fields.map((field) => {
-            const val = node.data.config[field.key];
-            if (field.type === 'boolean') {
-              return (
-                <label key={field.key} className="flex items-center gap-2 text-[12.5px] text-[var(--rf-fg)] cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={Boolean(val)}
-                    onChange={(e) => updateNodeConfig(node.id, { [field.key]: e.target.checked })}
-                    className="rounded border-[var(--rf-line)] accent-[var(--rf-accent)]"
-                  />
-                  <span>{field.label}</span>
-                </label>
-              );
-            }
-
-            if (field.type === 'select') {
-              return (
-                <label key={field.key} className="block text-[11.5px] font-medium text-[var(--rf-mut)]">
-                  {field.label}
-                  <select
-                    value={String(val ?? '')}
-                    onChange={(e) => updateNodeConfig(node.id, { [field.key]: e.target.value })}
-                    className="mt-1 block w-full rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-2.5 py-1.5 text-[12.5px] text-[var(--rf-fg)] focus:border-[var(--rf-accent)] focus:outline-none"
-                  >
-                    {(field.options ?? []).map((opt) => (
-                      <option key={opt} value={opt}>
-                        {opt}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              );
-            }
-
-            if (field.type === 'textarea') {
-              return (
-                <label key={field.key} className="block text-[11.5px] font-medium text-[var(--rf-mut)]">
-                  {field.label}
-                  <textarea
-                    rows={3}
-                    value={String(val ?? '')}
-                    placeholder={field.placeholder}
-                    onChange={(e) => updateNodeConfig(node.id, { [field.key]: e.target.value })}
-                    className="mt-1 block w-full rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-2.5 py-1.5 font-mono text-[12px] text-[var(--rf-fg)] focus:border-[var(--rf-accent)] focus:outline-none resize-y"
-                  />
-                  {field.help && <span className="mt-0.5 block text-[11px] text-[var(--rf-mut)] font-normal">{field.help}</span>}
-                </label>
-              );
-            }
-
+        {/* Manifest-Driven Collapsible Option Groups (Basic open, Performance & Advanced collapsed) */}
+        <div className="pt-2 border-t border-[var(--rf-line)] space-y-2">
+          {GROUP_META.map(({ id, label }) => {
+            const opts = optionsByGroup[id];
+            if (opts.length === 0) return null;
+            const isOpen = openGroups[id];
             return (
-              <label key={field.key} className="block text-[11.5px] font-medium text-[var(--rf-mut)]">
-                {field.label}
-                <input
-                  type={field.type === 'number' ? 'number' : 'text'}
-                  min={field.min}
-                  max={field.max}
-                  value={val === undefined || val === null ? '' : String(val)}
-                  placeholder={field.placeholder}
-                  onChange={(e) =>
-                    updateNodeConfig(node.id, {
-                      [field.key]: field.type === 'number' ? Number(e.target.value) : e.target.value,
-                    })
-                  }
-                  className="mt-1 block w-full rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-2.5 py-1.5 font-mono text-[12px] text-[var(--rf-fg)] focus:border-[var(--rf-accent)] focus:outline-none"
-                />
-              </label>
+              <div
+                key={id}
+                data-testid={`inspector-group-${id.toLowerCase()}`}
+                className="rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)]/40 overflow-hidden"
+              >
+                <button
+                  type="button"
+                  aria-expanded={isOpen}
+                  onClick={() => setOpenGroups((prev) => ({ ...prev, [id]: !prev[id] }))}
+                  className="w-full px-2.5 py-1.5 flex items-center justify-between gap-2 text-left hover:bg-[var(--rf-panel2)]/40 transition-colors"
+                >
+                  <span className="font-mono text-[11px] uppercase tracking-wider font-semibold text-[var(--rf-fg)]">
+                    {label}
+                    <span className="ml-1.5 font-normal text-[var(--rf-mut)]">({opts.length})</span>
+                  </span>
+                  {isOpen ? (
+                    <ChevronDown className="w-3.5 h-3.5 text-[var(--rf-mut)]" />
+                  ) : (
+                    <ChevronRight className="w-3.5 h-3.5 text-[var(--rf-mut)]" />
+                  )}
+                </button>
+                {isOpen && (
+                  <div className="px-2.5 pb-2.5 pt-2 border-t border-[var(--rf-line)] space-y-2.5">
+                    {opts.map(renderManifestOption)}
+                  </div>
+                )}
+              </div>
             );
           })}
         </div>
@@ -489,7 +873,10 @@ export function NodeInspector({ headerAction }: { headerAction?: ReactNode }) {
               </button>
             )}
           </div>
-          <pre className="rounded-md bg-[var(--rf-code)] text-[var(--rf-code-fg)] p-2.5 font-mono text-[11.5px] leading-relaxed overflow-x-auto whitespace-pre-wrap break-all">
+          <pre
+            data-testid="safe-command-preview"
+            className="rounded-md bg-[var(--rf-code)] text-[var(--rf-code-fg)] p-2.5 font-mono text-[11.5px] leading-relaxed overflow-x-auto whitespace-pre-wrap break-all"
+          >
             {commandPreview}
           </pre>
           {toolHelpError && (
@@ -522,6 +909,21 @@ export function NodeInspector({ headerAction }: { headerAction?: ReactNode }) {
             <FastForward className="w-3 h-3" aria-hidden="true" />
             Run from here
           </button>
+        </div>
+
+        {/* Request an option link (no free-form flags) */}
+        <div className="pt-2 border-t border-[var(--rf-line)] flex items-center justify-between text-[11px] text-[var(--rf-mut)]">
+          <span>Need another safe flag?</span>
+          <a
+            href={issueUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            data-testid="request-option-link"
+            className="inline-flex items-center gap-1 text-[var(--rf-accent)] hover:underline"
+          >
+            <MessageSquarePlus className="w-3 h-3" aria-hidden="true" />
+            Request an option
+          </a>
         </div>
       </aside>
 

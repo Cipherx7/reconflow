@@ -1,0 +1,52 @@
+{
+  "schemaVersion": 1,
+  "templateVersion": "1.0.0",
+  "id": "classic-methodology",
+  "name": "Classic Methodology",
+  "description": "Balanced end-to-end methodology: multi-source subdomains (Subfinder + Amass + DNSRecon) -> Merge -> HTTPX -> GAU -> Noise Filter -> Safe-mode Nuclei -> Attack Surface Map.",
+  "category": "Methodology",
+  "difficulty": "intermediate",
+  "estimatedTime": "5–12 min",
+  "riskSummary": "active-light",
+  "stages": ["Asset Discovery", "Probing & Fingerprinting", "Endpoint Harvesting", "Automated Checks", "Attack Surface Map"],
+  "requiredTools": ["subfinder", "amass", "dnsrecon", "httpx", "gau", "nuclei"],
+  "requiredApiKeys": [],
+  "parameters": [
+    { "key": "targets", "label": "Target domain(s)", "description": "Authorized root domain(s).", "required": true, "defaultValue": "example.com" }
+  ],
+  "notes": "Nuclei runs in Safe Mode (excludes dos, fuzz, intrusive, brute-force, exploit).",
+  "scope": {
+    "inScope": ["*.example.com", "example.com"],
+    "outOfScope": ["admin.example.com", "billing.example.com"],
+    "notes": "Authorized reconnaissance scope.",
+    "authorized": false,
+    "authorizedAt": null,
+    "authorizedBy": null
+  },
+  "nodes": [
+    { "id": "n1", "type": "reconNode", "position": { "x": 40, "y": 220 }, "data": { "type": "target", "label": "Target", "serverId": null, "config": { "targets": "example.com" } } },
+    { "id": "n2", "type": "reconNode", "position": { "x": 300, "y": 60 }, "data": { "type": "subfinder", "label": "Subfinder", "serverId": null, "config": { "rateLimit": 50, "recursive": false } } },
+    { "id": "n3", "type": "reconNode", "position": { "x": 300, "y": 200 }, "data": { "type": "amass", "label": "Amass Passive", "serverId": null, "config": { "subcommand": "enum", "mode": "passive" } } },
+    { "id": "n4", "type": "reconNode", "position": { "x": 300, "y": 340 }, "data": { "type": "dnsrecon", "label": "DNSRecon", "serverId": null, "config": { "recordType": "std", "threads": 10 } } },
+    { "id": "n5", "type": "reconNode", "position": { "x": 560, "y": 200 }, "data": { "type": "merge", "label": "Merge & Dedupe", "serverId": null, "config": { "dedupeBy": "key", "normalizeLowercase": true, "trackSources": true } } },
+    { "id": "n6", "type": "reconNode", "position": { "x": 820, "y": 200 }, "data": { "type": "httpx", "label": "HTTPX Probe", "serverId": null, "config": { "threads": 30, "statusCode": true, "title": true, "techDetect": true, "includeCdn": true } } },
+    { "id": "n7", "type": "reconNode", "position": { "x": 1080, "y": 100 }, "data": { "type": "gau", "label": "GAU Archive", "serverId": null, "config": { "threads": 5, "includeSubs": true } } },
+    { "id": "n8", "type": "reconNode", "position": { "x": 1340, "y": 100 }, "data": { "type": "filter", "label": "Filter Noise", "serverId": null, "config": { "field": "value", "excludeRegex": "\\.(png|jpg|jpeg|gif|css|svg|ico|woff2?)$" } } },
+    { "id": "n9", "type": "reconNode", "position": { "x": 1080, "y": 300 }, "data": { "type": "nuclei", "label": "Nuclei (Safe)", "serverId": null, "config": { "safeMode": true, "tags": "exposure,misconfig,tech,cve", "excludeTags": "dos,fuzz,intrusive,brute-force,exploit", "severities": "low,medium,high,critical", "rateLimit": 75 } } },
+    { "id": "n10", "type": "reconNode", "position": { "x": 1600, "y": 200 }, "data": { "type": "export", "label": "Attack Surface Map", "serverId": null, "config": { "format": "attack_surface_map", "filename": "classic-methodology-map" } } }
+  ],
+  "edges": [
+    { "id": "ecm-1", "source": "n1", "sourceHandle": "out", "target": "n2", "targetHandle": "in" },
+    { "id": "ecm-2", "source": "n1", "sourceHandle": "out", "target": "n3", "targetHandle": "in" },
+    { "id": "ecm-3", "source": "n1", "sourceHandle": "out", "target": "n4", "targetHandle": "in" },
+    { "id": "ecm-4", "source": "n2", "sourceHandle": "out", "target": "n5", "targetHandle": "in" },
+    { "id": "ecm-5", "source": "n3", "sourceHandle": "out", "target": "n5", "targetHandle": "in" },
+    { "id": "ecm-6", "source": "n4", "sourceHandle": "out", "target": "n5", "targetHandle": "in" },
+    { "id": "ecm-7", "source": "n5", "sourceHandle": "out", "target": "n6", "targetHandle": "in" },
+    { "id": "ecm-8", "source": "n6", "sourceHandle": "out", "target": "n7", "targetHandle": "in" },
+    { "id": "ecm-9", "source": "n7", "sourceHandle": "out", "target": "n8", "targetHandle": "in" },
+    { "id": "ecm-10", "source": "n6", "sourceHandle": "out", "target": "n9", "targetHandle": "in" },
+    { "id": "ecm-11", "source": "n8", "sourceHandle": "out", "target": "n10", "targetHandle": "in" },
+    { "id": "ecm-12", "source": "n9", "sourceHandle": "out", "target": "n10", "targetHandle": "in" }
+  ]
+}

@@ -1,0 +1,65 @@
+import { validateNodeManifest, type NodeManifest } from './schema';
+
+export const webhookManifest: NodeManifest = validateNodeManifest({
+  id: 'webhook',
+  label: 'Webhook Notify',
+  description: 'Delivers summary alerts of new recon discoveries to Discord, Slack, Telegram, or a custom HTTPS webhook.',
+  category: 'Utilities',
+  legacyCategory: 'Output',
+  riskClass: 'passive',
+  binary: null,
+  executionKind: 'local',
+  manDocUrl: 'reconflow://docs/webhook',
+  manIsExternal: false,
+  installRecipeId: null,
+  minVersion: null,
+  inputTypes: ['domain', 'host', 'url', 'endpoint', 'param', 'port', 'tech', 'finding', 'secret', 'screenshot', 'asn'],
+  outputItemType: null,
+  outputSchema: {
+    summary: 'Dispatches redacted summary notifications to an HTTPS webhook.',
+    fields: [{ path: 'channel', type: 'string', description: 'Target notification channel' }],
+    sample: { channel: 'slack', delivered: 12 },
+  },
+  options: [
+    {
+      key: 'channel',
+      label: 'Channel',
+      group: 'Basic',
+      type: 'enum',
+      allowedValues: ['discord', 'slack', 'telegram', 'custom'],
+      default: 'slack',
+      helpText: 'Destination messaging provider format.',
+    },
+    {
+      key: 'endpointUrl',
+      label: 'HTTPS Webhook URL',
+      group: 'Basic',
+      type: 'string',
+      default: '',
+      placeholder: 'https://hooks.slack.com/services/...',
+      helpText: 'Leave blank for dry-run preview. Private/loopback IPs are blocked by SSRF guard.',
+    },
+    {
+      key: 'onlyNewFindings',
+      label: 'Notify only on new items (diff)',
+      group: 'Advanced',
+      type: 'bool',
+      default: true,
+      helpText: 'Suppress alerts for assets already seen in previous runs.',
+    },
+  ],
+  requiredApiKeys: [],
+  defaultRate: null,
+  notes: 'Protected by ReconFlow SSRF guard; raw secrets are never transmitted.',
+  provenance: {
+    installRecipeId: null,
+    installMethod: 'none',
+    installSource: 'built-in',
+    verifiedOn: '2026-12-09',
+    verifiedVersion: '1.0.0',
+    requiresRoot: false,
+  },
+  summarizeConfig(cfg) {
+    return `${String(cfg.channel ?? 'slack')}${cfg.onlyNewFindings !== false ? ' · diff only' : ''}`;
+  },
+});

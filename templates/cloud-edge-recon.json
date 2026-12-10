@@ -1,0 +1,45 @@
+{
+  "schemaVersion": 1,
+  "templateVersion": "1.0.0",
+  "id": "cloud-edge-recon",
+  "name": "Cloud & Edge Recon",
+  "description": "Identify CDN/WAF edges via HTTPX + WAFW00F alongside opt-in read-only cloud storage checks (cloud_enum and S3Scanner, both OFF until confirmed in the inspector).",
+  "category": "Cloud",
+  "difficulty": "advanced",
+  "estimatedTime": "4–10 min",
+  "riskSummary": "third-party",
+  "stages": ["Probing & Fingerprinting", "Cloud & Edge Intel", "Attack Surface Map"],
+  "requiredTools": ["subfinder", "httpx", "wafw00f", "cloud_enum", "s3scanner"],
+  "requiredApiKeys": [],
+  "parameters": [
+    { "key": "targets", "label": "Target domain(s)", "description": "Root domain(s) to evaluate cloud edge & storage footprint.", "required": true, "defaultValue": "example.com" }
+  ],
+  "notes": "cloud_enum and S3Scanner are third-party cloud checks and ship with confirmation OFF by default. Enable each node in the inspector after verifying your engagement scope permits third-party bucket checks. S3Scanner never dumps or enumerates object contents.",
+  "scope": {
+    "inScope": ["*.example.com", "example.com"],
+    "outOfScope": [],
+    "notes": "Verify engagement explicitly authorizes read-only cloud bucket checks.",
+    "authorized": false,
+    "authorizedAt": null,
+    "authorizedBy": null
+  },
+  "nodes": [
+    { "id": "ce1", "type": "reconNode", "position": { "x": 40, "y": 190 }, "data": { "type": "target", "label": "Target", "serverId": null, "config": { "targets": "example.com" } } },
+    { "id": "ce2", "type": "reconNode", "position": { "x": 300, "y": 70 }, "data": { "type": "subfinder", "label": "Subfinder", "serverId": null, "config": { "rateLimit": 50 } } },
+    { "id": "ce3", "type": "reconNode", "position": { "x": 580, "y": 70 }, "data": { "type": "httpx", "label": "HTTPX CDN/ASN", "serverId": null, "config": { "threads": 30, "includeCdn": true, "includeAsn": true, "includeCname": true } } },
+    { "id": "ce4", "type": "reconNode", "position": { "x": 860, "y": 70 }, "data": { "type": "wafw00f", "label": "WAFW00F", "serverId": null, "config": { "findAll": false } } },
+    { "id": "ce5", "type": "reconNode", "position": { "x": 300, "y": 210 }, "data": { "type": "cloud_enum", "label": "cloud_enum (Confirm)", "serverId": null, "config": { "confirmThirdPartyProbe": false, "checkAws": true, "checkAzure": true, "checkGcp": true, "threads": 5 } } },
+    { "id": "ce6", "type": "reconNode", "position": { "x": 300, "y": 340 }, "data": { "type": "s3scanner", "label": "S3Scanner (Confirm)", "serverId": null, "config": { "confirmThirdPartyProbe": false, "provider": "aws", "threads": 4 } } },
+    { "id": "ce7", "type": "reconNode", "position": { "x": 1140, "y": 190 }, "data": { "type": "export", "label": "Export Cloud Map", "serverId": null, "config": { "format": "attack_surface_map", "filename": "cloud-edge-recon-map" } } }
+  ],
+  "edges": [
+    { "id": "ece-1", "source": "ce1", "sourceHandle": "out", "target": "ce2", "targetHandle": "in" },
+    { "id": "ece-2", "source": "ce2", "sourceHandle": "out", "target": "ce3", "targetHandle": "in" },
+    { "id": "ece-3", "source": "ce3", "sourceHandle": "out", "target": "ce4", "targetHandle": "in" },
+    { "id": "ece-4", "source": "ce1", "sourceHandle": "out", "target": "ce5", "targetHandle": "in" },
+    { "id": "ece-5", "source": "ce1", "sourceHandle": "out", "target": "ce6", "targetHandle": "in" },
+    { "id": "ece-6", "source": "ce4", "sourceHandle": "out", "target": "ce7", "targetHandle": "in" },
+    { "id": "ece-7", "source": "ce5", "sourceHandle": "out", "target": "ce7", "targetHandle": "in" },
+    { "id": "ece-8", "source": "ce6", "sourceHandle": "out", "target": "ce7", "targetHandle": "in" }
+  ]
+}

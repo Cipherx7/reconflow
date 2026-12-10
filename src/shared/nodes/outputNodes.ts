@@ -1,3 +1,4 @@
+import { buildAttackSurfaceMapMarkdown } from '../../../packages/nodes/parserHelpers';
 import { ExportConfigSchema, WebhookConfigSchema, SaveWorkspaceConfigSchema } from '../schemas';
 import type { ReconItem, ReconNodePlugin } from '../types';
 import type { z } from 'zod';
@@ -6,17 +7,30 @@ type ExportCfg = z.infer<typeof ExportConfigSchema>;
 type WebhookCfg = z.infer<typeof WebhookConfigSchema>;
 type SaveWorkspaceCfg = z.infer<typeof SaveWorkspaceConfigSchema>;
 
-export function formatItemsExport(items: ReconItem[], format: ExportCfg['format'], workflowName: string): string {
+export function formatItemsExport(
+  items: ReconItem[],
+  format: ExportCfg['format'] | 'attack_surface_map',
+  workflowName: string,
+  itemTypeFilter?: string,
+): string {
+  const filtered =
+    itemTypeFilter && itemTypeFilter !== 'all'
+      ? items.filter((i) => i.kind === itemTypeFilter || i.type === itemTypeFilter)
+      : items;
+
+  if (format === 'attack_surface_map') {
+    return buildAttackSurfaceMapMarkdown(filtered, workflowName);
+  }
   if (format === 'json') {
-    return JSON.stringify(items, null, 2);
+    return JSON.stringify(filtered, null, 2);
   }
   if (format === 'txt') {
-    return items.map((i) => i.value).join('\n');
+    return filtered.map((i) => i.value).join('\n');
   }
   if (format === 'csv') {
     const header = ['kind', 'value', 'rootDomain', 'sources', 'statusCode', 'severity', 'firstSeen'];
     const escCsv = (s: unknown) => `"${String(s ?? '').replace(/"/g, '""')}"`;
-    const rows = items.map((i) =>
+    const rows = filtered.map((i) =>
       [
         i.kind,
         i.value,

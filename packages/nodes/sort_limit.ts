@@ -1,0 +1,66 @@
+import { validateNodeManifest, type NodeManifest } from './schema';
+
+export const sortLimitManifest: NodeManifest = validateNodeManifest({
+  id: 'sort_limit',
+  label: 'Sort / Limit',
+  description: 'Sorts items by value, status code, severity, or source count and caps list size.',
+  category: 'Utilities',
+  legacyCategory: 'Transform',
+  riskClass: 'passive',
+  binary: null,
+  executionKind: 'local',
+  manDocUrl: 'reconflow://docs/sort_limit',
+  manIsExternal: false,
+  installRecipeId: null,
+  minVersion: null,
+  inputTypes: ['domain', 'host', 'url', 'endpoint', 'param', 'port', 'tech', 'finding', 'secret', 'screenshot', 'asn'],
+  outputItemType: 'host',
+  outputSchema: {
+    summary: 'Ordered and capped list of items.',
+    fields: [{ path: 'value', type: 'string', description: 'Sorted item value' }],
+    sample: { type: 'host', value: 'api.example.com', source: 'Sort / Limit', firstSeen: '2026-12-09T12:00:00.000Z', meta: {} },
+  },
+  options: [
+    {
+      key: 'sortBy',
+      label: 'Sort by',
+      group: 'Basic',
+      type: 'enum',
+      allowedValues: ['value', 'statusCode', 'severity', 'sourcesCount'],
+      default: 'value',
+      helpText: 'Field used to rank items.',
+    },
+    {
+      key: 'order',
+      label: 'Order',
+      group: 'Basic',
+      type: 'enum',
+      allowedValues: ['asc', 'desc'],
+      default: 'asc',
+      helpText: 'Ascending or descending sort order.',
+    },
+    {
+      key: 'limit',
+      label: 'Max items',
+      group: 'Performance',
+      type: 'int',
+      range: { min: 1, max: 50000 },
+      default: 500,
+      helpText: 'Maximum items passed downstream.',
+    },
+  ],
+  requiredApiKeys: [],
+  defaultRate: null,
+  notes: 'Useful to cap targets before heavier active steps like screenshots or port scans.',
+  provenance: {
+    installRecipeId: null,
+    installMethod: 'none',
+    installSource: 'built-in',
+    verifiedOn: '2026-12-09',
+    verifiedVersion: '1.0.0',
+    requiresRoot: false,
+  },
+  summarizeConfig(cfg) {
+    return `${String(cfg.sortBy ?? 'value')} ${String(cfg.order ?? 'asc')} · cap ${Number(cfg.limit ?? 500)}`;
+  },
+});

@@ -2,6 +2,23 @@ import type { ZodType } from 'zod';
 
 export type NodeCategory = 'Input' | 'Recon' | 'Scan' | 'Transform' | 'Output';
 
+export type PaletteCategory =
+  | 'Input'
+  | 'Sources'
+  | 'Resolve and probe'
+  | 'Ports'
+  | 'Crawl and URLs'
+  | 'Params'
+  | 'JavaScript'
+  | 'Fingerprint'
+  | 'Screenshots'
+  | 'Takeover and hijack'
+  | 'Cloud'
+  | 'Checks'
+  | 'Utilities';
+
+export type NodeRiskClass = 'passive' | 'active-light' | 'third-party';
+
 export type PortType =
   | 'any'
   | 'domains'
@@ -11,7 +28,14 @@ export type PortType =
   | 'dns_records'
   | 'emails'
   | 'findings'
-  | 'graph';
+  | 'graph'
+  | 'endpoints'
+  | 'params'
+  | 'ports'
+  | 'tech'
+  | 'secrets'
+  | 'screenshots'
+  | 'asns';
 
 export type ItemKind =
   | 'domain'
@@ -19,14 +43,37 @@ export type ItemKind =
   | 'host'
   | 'ip'
   | 'url'
+  | 'endpoint'
+  | 'param'
+  | 'port'
+  | 'tech'
   | 'dns_record'
   | 'email'
   | 'finding'
+  | 'secret'
+  | 'screenshot'
+  | 'asn'
+  | 'cloud_asset'
+  | 'js_file'
   | 'graph_edge';
 
 export type FindingSeverity = 'info' | 'low' | 'medium' | 'high' | 'critical';
 
-export type ItemEnvelopeKind = 'subdomain' | 'url' | 'dns_record' | 'email' | 'host' | 'finding';
+export type ItemEnvelopeKind =
+  | 'domain'
+  | 'subdomain'
+  | 'url'
+  | 'endpoint'
+  | 'param'
+  | 'port'
+  | 'tech'
+  | 'dns_record'
+  | 'email'
+  | 'host'
+  | 'finding'
+  | 'secret'
+  | 'screenshot'
+  | 'asn';
 
 export interface HttpxCpeEntry {
   product?: string;
@@ -206,11 +253,16 @@ export interface ReconNodePlugin<
 > {
   type: string;
   category: NodeCategory;
+  paletteCategory?: PaletteCategory;
+  riskClass?: NodeRiskClass;
+  executionKind?: 'cli' | 'builtin-http' | 'local';
   label: string;
   description: string;
   docs: NodeDocsSpec;
   tool?: ToolSpec;
   requiresServer: boolean;
+  requiresSudo?: boolean;
+  offByDefault?: boolean;
   configSchema: ZodType<Cfg>;
   defaultConfig: Cfg;
   fields: FieldDescriptor[];
@@ -228,6 +280,9 @@ export interface ReconNodePlugin<
 export interface CommandBuildContext {
   runDir?: string;
   providerConfigPath?: string;
+  supportedFlags?: Set<string>;
+  detectedVersion?: string | null;
+  apiKeys?: Record<string, string>;
 }
 
 export interface ScopeConfig {
@@ -262,6 +317,7 @@ export interface WorkflowSettings {
   authorizedAckAt: string | null;
   authorizedAckBy: string | null;
   defaultServerId: string | null;
+  passiveOnly?: boolean;
 }
 
 export interface WorkspaceRecord {
@@ -309,6 +365,18 @@ export interface WorkflowGraph {
   scope: ScopeConfig;
   settings?: WorkflowSettings;
   scheduleCron?: string | null;
+  sourceTemplateId?: string | null;
+  sourceTemplateVersion?: string | number | null;
+  stageGroups?: Array<{
+    id: string;
+    label: string;
+    stageNumber?: number;
+    color: string;
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+  }>;
   createdAt?: string;
   updatedAt: string;
   archivedAt?: string | null;
@@ -351,6 +419,7 @@ export interface ToolVersionInfo {
   scope?: ToolInstallScope;
   managedByReconFlow?: boolean;
   installedAt?: string;
+  supportedFlags?: string[];
 }
 
 export type PrivilegeLevel = 'root' | 'passwordless_sudo' | 'password_sudo' | 'no_sudo' | 'unknown';
@@ -707,9 +776,12 @@ export interface NodeRunResult {
   startedAt: string | null;
   finishedAt: string | null;
   durationMs: number | null;
+  inputCount?: number;
   itemCount: number;
   droppedOutOfScope: number;
   malformedLines?: number;
+  toolVersion?: string | null;
+  skippedReason?: string | null;
   error: string | null;
   fixHint: string | null;
   stderrTail?: string[];
@@ -887,12 +959,43 @@ export interface WorkspaceUser {
   role: 'owner' | 'member';
 }
 
+export interface TemplateStageGroup {
+  id: string;
+  label: string;
+  stageNumber?: number;
+  color: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface TemplateParameterSpec {
+  key: string;
+  label: string;
+  type?: 'domain' | 'cidr' | 'string' | 'bool';
+  required?: boolean;
+  default?: string | boolean;
+  defaultValue?: string;
+  description?: string;
+}
+
 export interface WorkflowTemplate {
+  schemaVersion?: number;
+  templateVersion?: string | number;
   id: string;
   name: string;
   category: string;
   description: string;
   estimatedTime: string;
+  difficulty?: 'beginner' | 'intermediate' | 'advanced' | 'Beginner' | 'Intermediate' | 'Advanced';
+  riskSummary?: NodeRiskClass;
+  stages?: string[];
+  requiredTools?: string[];
+  requiredApiKeys?: string[];
+  parameters?: TemplateParameterSpec[];
+  stageGroups?: TemplateStageGroup[];
+  notes?: string;
   nodes: WorkflowNodeInstance[];
   edges: WorkflowEdgeInstance[];
   scope: ScopeConfig;

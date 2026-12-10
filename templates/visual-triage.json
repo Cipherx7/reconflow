@@ -1,0 +1,39 @@
+{
+  "schemaVersion": 1,
+  "templateVersion": "1.0.0",
+  "id": "visual-triage",
+  "name": "Visual Triage",
+  "description": "Discover subdomains, probe live web surfaces with HTTPX, capture lightweight screenshot metadata with Gowitness (thumbnails loaded on demand), and generate a visual triage report.",
+  "category": "Screenshots",
+  "difficulty": "beginner",
+  "estimatedTime": "3–8 min",
+  "riskSummary": "active-light",
+  "stages": ["Asset Discovery", "Probing & Fingerprinting", "Visual Triage"],
+  "requiredTools": ["subfinder", "httpx", "gowitness"],
+  "requiredApiKeys": [],
+  "parameters": [
+    { "key": "targets", "label": "Target domain(s)", "description": "Root domain(s) to visually inspect live web pages.", "required": true, "defaultValue": "example.com" }
+  ],
+  "notes": "Gowitness writes metadata-only JSON (URL, title, status, perceptual hash, file path) to keep run outputs small; thumbnails stay on the user's server until requested.",
+  "scope": {
+    "inScope": ["*.example.com", "example.com"],
+    "outOfScope": [],
+    "notes": "Authorized visual reconnaissance scope.",
+    "authorized": false,
+    "authorizedAt": null,
+    "authorizedBy": null
+  },
+  "nodes": [
+    { "id": "vt1", "type": "reconNode", "position": { "x": 40, "y": 140 }, "data": { "type": "target", "label": "Target", "serverId": null, "config": { "targets": "example.com" } } },
+    { "id": "vt2", "type": "reconNode", "position": { "x": 300, "y": 140 }, "data": { "type": "subfinder", "label": "Subfinder", "serverId": null, "config": { "rateLimit": 50 } } },
+    { "id": "vt3", "type": "reconNode", "position": { "x": 580, "y": 140 }, "data": { "type": "httpx", "label": "HTTPX Probe", "serverId": null, "config": { "threads": 30, "statusCode": true, "title": true, "techDetect": true } } },
+    { "id": "vt4", "type": "reconNode", "position": { "x": 860, "y": 140 }, "data": { "type": "gowitness", "label": "Gowitness Capture", "serverId": null, "config": { "threads": 4, "timeoutSec": 30, "fullPage": false } } },
+    { "id": "vt5", "type": "reconNode", "position": { "x": 1140, "y": 140 }, "data": { "type": "export", "label": "Export Visual Report", "serverId": null, "config": { "format": "attack_surface_map", "filename": "visual-triage-report" } } }
+  ],
+  "edges": [
+    { "id": "evt-1", "source": "vt1", "sourceHandle": "out", "target": "vt2", "targetHandle": "in" },
+    { "id": "evt-2", "source": "vt2", "sourceHandle": "out", "target": "vt3", "targetHandle": "in" },
+    { "id": "evt-3", "source": "vt3", "sourceHandle": "out", "target": "vt4", "targetHandle": "in" },
+    { "id": "evt-4", "source": "vt4", "sourceHandle": "out", "target": "vt5", "targetHandle": "in" }
+  ]
+}

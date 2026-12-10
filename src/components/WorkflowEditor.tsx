@@ -34,14 +34,22 @@ import {
   PanelRightOpen,
   AlertTriangle,
   X,
+  Shield,
+  Wrench,
 } from 'lucide-react';
 import { validateAndPlanDag } from '../shared/dag';
-import { ALL_NODE_PLUGINS, NODE_CATEGORIES, arePortTypesCompatible, getNodePlugin } from '../shared/nodes';
+import {
+  ALL_NODE_PLUGINS,
+  NODE_PALETTE_CATEGORIES,
+  checkEdgeCompatibility,
+  getNodePlugin,
+} from '../shared/nodes';
 import { formatDurationCompact } from '../shared/progress';
 import type { ReconNodePlugin, WorkflowEdgeInstance, WorkflowNodeInstance } from '../shared/types';
 import { useReconStore } from '../store/useReconStore';
 import { DeletableEdge } from './DeletableEdge';
 import { ReconNodeCard } from './ReconNodeCard';
+import { RiskBadge } from './RiskBadge';
 import { NodeInspector } from './NodeInspector';
 import { RunConsole } from './RunConsole';
 import { WorkflowSettingsPanel } from './WorkflowSettingsPanel';
@@ -49,7 +57,28 @@ import { WorkflowVersionsTab } from './WorkflowVersionsTab';
 import { JavaScriptInspectorModal } from './JavaScriptInspectorModal';
 import { NodeDocsModal } from './NodeDocsModal';
 
-const nodeTypes = { reconNode: ReconNodeCard };
+function StageGroupBackdrop({ data }: { data: { label: string; stageNumber: number; color: string; width: number; height: number } }) {
+  return (
+    <div
+      style={{
+        width: data.width,
+        height: data.height,
+        borderColor: `${data.color}55`,
+        backgroundColor: `${data.color}12`,
+      }}
+      className="rounded-xl border border-dashed pointer-events-none select-none p-2.5"
+    >
+      <div
+        style={{ color: data.color }}
+        className="font-mono text-[10.5px] font-semibold uppercase tracking-wider"
+      >
+        Stage {data.stageNumber} · {data.label}
+      </div>
+    </div>
+  );
+}
+
+const nodeTypes = { reconNode: ReconNodeCard, stageGroup: StageGroupBackdrop };
 const edgeTypes = { deletable: DeletableEdge };
 const DEFAULT_CANVAS_ZOOM = 0.8;
 
@@ -249,6 +278,8 @@ export function WorkflowEditor() {
   const keepLocalDraftAfterConflict = useReconStore((s) => s.keepLocalDraftAfterConflict);
   const pauseActiveRun = useReconStore((s) => s.pauseActiveRun);
   const resumeActiveRun = useReconStore((s) => s.resumeActiveRun);
+  const toggleWorkflowPassiveOnly = useReconStore((s) => s.toggleWorkflowPassiveOnly);
+  const updateServerTool = useReconStore((s) => s.updateServerTool);
   const setToast = useReconStore((s) => s.setToast);
   const jsEditorNodeId = useReconStore((s) => s.jsEditorNodeId);
   const setJsEditorNodeId = useReconStore((s) => s.setJsEditorNodeId);
@@ -449,7 +480,23 @@ export function WorkflowEditor() {
       setLocalNodes([]);
       return;
     }
-    const next: Node[] = workflow.nodes.map((n) => ({
+    const stageNodes: Node[] = (workflow.stageGroups ?? []).map((sg) => ({
+      id: `stage-${sg.id}`,
+      type: 'stageGroup',
+      position: { x: sg.x, y: sg.y },
+      data: {
+        label: sg.label,
+        stageNumber: sg.stageNumber,
+        color: sg.color,
+        width: sg.width,
+        height: sg.height,
+      },
+      selectable: false,
+      draggable: false,
+      focusable: false,
+      zIndex: -1,
+    }));
+    const reconNodes: Node[] = workflow.nodes.map((n) => ({
       id: n.id,
       type: 'reconNode',
       position: n.position,
@@ -457,6 +504,7 @@ export function WorkflowEditor() {
       selected: n.id === selectedNodeId,
       ...(measuredMapRef.current[n.id] ? { measured: measuredMapRef.current[n.id] } : {}),
     }));
+    const next: Node[] = [...stageNodes, ...reconNodes];
     localNodesRef.current = next;
     setLocalNodes(next);
   }, [workflow, selectedNodeId]);
@@ -522,8 +570,9 @@ export function WorkflowEditor() {
         setMeasuredMap(nextMeasured);
       }
 
-      if (nextRfNodes.length !== workflow.nodes.length) {
-        const nextNodes: WorkflowNodeInstance[] = nextRfNodes.map((n: Node) => ({
+      const reconOnly = nextRfNodes.filter((n) => n.type === 'reconNode');
+      if (reconOnly.length !== workflow.nodes.length) {
+        const nextNodes: WorkflowNodeInstance[] = reconOnly.map((n: Node) => ({
           id: n.id,
           type: 'reconNode',
           position: n.position,
@@ -542,7 +591,7 @@ export function WorkflowEditor() {
   const onNodeDragStop = useCallback(() => {
     isDraggingRef.current = false;
     if (!workflow) return;
-    const currentNodes = localNodesRef.current;
+    const currentNodes = localNodesRef.current.filter((n) => n.type === 'reconNode');
     const moved = currentNodes.some((n) => {
       const orig = workflow.nodes.find((wn) => wn.id === n.id);
       return (
@@ -598,10 +647,20 @@ export function WorkflowEditor() {
 
       const srcPort = srcPlugin.outputs.find((p) => p.id === (conn.sourceHandle ?? 'out')) ?? srcPlugin.outputs[0];
       const dstPort = dstPlugin.inputs.find((p) => p.id === (conn.targetHandle ?? 'in')) ?? dstPlugin.inputs[0];
-      if (!srcPort || !dstPort || !arePortTypesCompatible(srcPort.type, dstPort.type)) {
+      if (!srcPort || !dstPort) {
         setToast({
           kind: 'err',
-          message: `Incompatible ports: ${srcPlugin.label} (${srcPort?.type ?? 'none'}) cannot connect to ${dstPlugin.label} (${dstPort?.type ?? 'none'}).`,
+          message: `Cannot connect ${srcPlugin.label} to ${dstPlugin.label}: missing compatible input/output port.`,
+        });
+        return;
+      }
+      const compat = checkEdgeCompatibility(srcPort.type, dstPort.type);
+      if (!compat.compatible) {
+        setToast({
+          kind: 'err',
+          message: `${compat.reason ?? `Incompatible ports (${srcPort.type} → ${dstPort.type}).`}${
+            compat.suggestion ? ` ${compat.suggestion}` : ''
+          }`,
         });
         return;
       }
@@ -675,10 +734,21 @@ export function WorkflowEditor() {
         p.label.toLowerCase().includes(q) ||
         p.type.toLowerCase().includes(q) ||
         p.description.toLowerCase().includes(q) ||
-        p.category.toLowerCase().includes(q),
+        (p.paletteCategory ?? p.category).toLowerCase().includes(q) ||
+        (p.riskClass ?? 'passive').toLowerCase().includes(q),
     );
   }, [paletteSearch]);
 
+  const defaultPaletteServer = useMemo(() => {
+    const prefId = workflow?.settings?.defaultServerId;
+    if (prefId) {
+      const found = servers.find((s) => s.id === prefId);
+      if (found) return found;
+    }
+    return servers[0] ?? null;
+  }, [servers, workflow]);
+
+  const passiveOnly = Boolean(workflow?.settings?.passiveOnly);
   const isRunning = activeRun?.workflowId === workflow?.id && activeRun?.status === 'running';
   const isPaused = activeRun?.workflowId === workflow?.id && activeRun?.status === 'paused';
 
@@ -744,6 +814,22 @@ export function WorkflowEditor() {
 
           {workflowTab === 'graph' && (
             <>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={passiveOnly}
+                onClick={toggleWorkflowPassiveOnly}
+                data-testid="passive-only-toggle"
+                title="When ON, only passive nodes run; active-light and third-party nodes are skipped and logged."
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded border text-[11.5px] font-mono whitespace-nowrap transition-colors ${
+                  passiveOnly
+                    ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-400'
+                    : 'border-[var(--rf-line)] bg-[var(--rf-bg)] text-[var(--rf-mut)] hover:text-[var(--rf-fg)]'
+                }`}
+              >
+                <Shield className="w-3 h-3 shrink-0" aria-hidden="true" />
+                <span>Passive only: {passiveOnly ? 'ON' : 'OFF'}</span>
+              </button>
               <button
                 type="button"
                 onClick={undo}
@@ -926,28 +1012,62 @@ export function WorkflowEditor() {
                     </button>
                   </div>
                   <div className="flex-1 overflow-y-auto p-2 space-y-2.5">
-                    {NODE_CATEGORIES.map((cat) => {
-                      const items = filteredPlugins.filter((p) => p.category === cat);
+                    {NODE_PALETTE_CATEGORIES.map((cat) => {
+                      const items = filteredPlugins.filter((p) => (p.paletteCategory ?? 'Utilities') === cat);
                       if (items.length === 0) return null;
                       return (
-                        <div key={cat}>
-                          <div className="font-mono text-[10px] uppercase tracking-wider text-[var(--rf-mut)] mb-1 px-0.5">
-                            {cat}
+                        <div key={cat} data-testid={`palette-cat-${cat.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`}>
+                          <div className="font-mono text-[10px] uppercase tracking-wider text-[var(--rf-mut)] mb-1 px-0.5 flex items-center justify-between">
+                            <span>{cat}</span>
+                            <span className="opacity-60">{items.length}</span>
                           </div>
                           <div className="space-y-1">
-                            {items.map((p) => (
-                              <button
-                                key={p.type}
-                                type="button"
-                                onClick={() => addNode(p.type)}
-                                className="w-full text-left rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-2 py-1.5 hover:border-[var(--rf-accent)] transition-colors group"
-                              >
-                                <div className="font-mono text-[12px] font-medium text-[var(--rf-fg)] group-hover:text-[var(--rf-accent)] truncate">
-                                  {p.label}
+                            {items.map((p) => {
+                              const bin = p.tool?.binary;
+                              const isMissingOnSrv = Boolean(
+                                p.requiresServer &&
+                                  bin &&
+                                  defaultPaletteServer &&
+                                  !defaultPaletteServer.tools[bin]?.installed,
+                              );
+                              return (
+                                <div
+                                  key={p.type}
+                                  className="rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] hover:border-[var(--rf-accent)] transition-colors"
+                                >
+                                  <button
+                                    type="button"
+                                    onClick={() => addNode(p.type)}
+                                    data-testid={`palette-node-${p.type}`}
+                                    className="w-full text-left px-2 py-1.5 group"
+                                  >
+                                    <div className="flex items-center justify-between gap-1">
+                                      <span className="font-mono text-[11.5px] font-medium text-[var(--rf-fg)] group-hover:text-[var(--rf-accent)] truncate">
+                                        {p.label}
+                                      </span>
+                                      <RiskBadge riskClass={p.riskClass} compact />
+                                    </div>
+                                    <div className="text-[10px] text-[var(--rf-mut)] line-clamp-1 mt-0.5">
+                                      {p.description}
+                                    </div>
+                                  </button>
+                                  {isMissingOnSrv && defaultPaletteServer && bin && (
+                                    <div className="px-2 pb-1.5 flex items-center justify-between gap-1 text-[9.5px] font-mono">
+                                      <span className="text-[var(--rf-warn)]">not installed</span>
+                                      <button
+                                        type="button"
+                                        onClick={() => void updateServerTool(defaultPaletteServer.id, bin)}
+                                        className="inline-flex items-center gap-0.5 text-[var(--rf-accent)] hover:underline truncate"
+                                        title={`Install ${bin} on ${defaultPaletteServer.name}`}
+                                      >
+                                        <Wrench className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
+                                        <span className="truncate">Install on {defaultPaletteServer.name}</span>
+                                      </button>
+                                    </div>
+                                  )}
                                 </div>
-                                <div className="text-[10.5px] text-[var(--rf-mut)] line-clamp-1">{p.description}</div>
-                              </button>
-                            ))}
+                              );
+                            })}
                           </div>
                         </div>
                       );
@@ -1048,13 +1168,14 @@ export function WorkflowEditor() {
                     </button>
                   </div>
                   <div className="flex-1 overflow-y-auto p-2 space-y-2.5">
-                    {NODE_CATEGORIES.map((cat) => {
-                      const items = filteredPlugins.filter((p) => p.category === cat);
+                    {NODE_PALETTE_CATEGORIES.map((cat) => {
+                      const items = filteredPlugins.filter((p) => (p.paletteCategory ?? 'Utilities') === cat);
                       if (items.length === 0) return null;
                       return (
                         <div key={cat}>
-                          <div className="font-mono text-[10px] uppercase tracking-wider text-[var(--rf-mut)] mb-1 px-0.5">
-                            {cat}
+                          <div className="font-mono text-[10px] uppercase tracking-wider text-[var(--rf-mut)] mb-1 px-0.5 flex items-center justify-between">
+                            <span>{cat}</span>
+                            <span className="opacity-60">{items.length}</span>
                           </div>
                           <div className="space-y-1">
                             {items.map((p) => (
@@ -1064,10 +1185,13 @@ export function WorkflowEditor() {
                                 onClick={() => addNode(p.type)}
                                 className="w-full text-left rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-2 py-1.5 hover:border-[var(--rf-accent)] transition-colors group"
                               >
-                                <div className="font-mono text-[12px] font-medium text-[var(--rf-fg)] group-hover:text-[var(--rf-accent)] truncate">
-                                  {p.label}
+                                <div className="flex items-center justify-between gap-1">
+                                  <span className="font-mono text-[11.5px] font-medium text-[var(--rf-fg)] group-hover:text-[var(--rf-accent)] truncate">
+                                    {p.label}
+                                  </span>
+                                  <RiskBadge riskClass={p.riskClass} compact />
                                 </div>
-                                <div className="text-[10.5px] text-[var(--rf-mut)] line-clamp-1">{p.description}</div>
+                                <div className="text-[10px] text-[var(--rf-mut)] line-clamp-1 mt-0.5">{p.description}</div>
                               </button>
                             ))}
                           </div>

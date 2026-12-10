@@ -1,0 +1,47 @@
+{
+  "schemaVersion": 1,
+  "templateVersion": "1.0.0",
+  "id": "org-asn-intel",
+  "name": "Organisation & ASN Intel",
+  "description": "Map infrastructure ownership via Amass Intel (ASN/WHOIS), DNSRecon, theHarvester, DNSX, Naabu (top-100 ports), and Nmap service identification (safe scripts only).",
+  "category": "Infrastructure",
+  "difficulty": "advanced",
+  "estimatedTime": "8–20 min",
+  "riskSummary": "active-light",
+  "stages": ["Asset Discovery", "Infrastructure Intel", "Attack Surface Map"],
+  "requiredTools": ["amass", "dnsrecon", "theHarvester", "dnsx", "naabu", "nmap"],
+  "requiredApiKeys": [],
+  "parameters": [
+    { "key": "targets", "label": "Target domain(s)", "description": "Root domain(s) or CIDR blocks to investigate.", "required": true, "defaultValue": "example.com" }
+  ],
+  "notes": "Naabu defaults to top-100 ports at 1000 pps and excludes CDN IPs. Nmap runs safe service-version profile (-sV --script=safe) only.",
+  "scope": {
+    "inScope": ["*.example.com", "example.com"],
+    "outOfScope": [],
+    "notes": "Authorized infrastructure & port reconnaissance scope.",
+    "authorized": false,
+    "authorizedAt": null,
+    "authorizedBy": null
+  },
+  "nodes": [
+    { "id": "oa1", "type": "reconNode", "position": { "x": 40, "y": 190 }, "data": { "type": "target", "label": "Target", "serverId": null, "config": { "targets": "example.com" } } },
+    { "id": "oa2", "type": "reconNode", "position": { "x": 300, "y": 60 }, "data": { "type": "amass", "label": "Amass Intel", "serverId": null, "config": { "subcommand": "intel", "mode": "passive", "intelWhois": true } } },
+    { "id": "oa3", "type": "reconNode", "position": { "x": 300, "y": 190 }, "data": { "type": "dnsrecon", "label": "DNSRecon", "serverId": null, "config": { "recordType": "std", "threads": 10 } } },
+    { "id": "oa4", "type": "reconNode", "position": { "x": 300, "y": 320 }, "data": { "type": "theharvester", "label": "theHarvester", "serverId": null, "config": { "sources": "crtsh,rapiddns,otx,hackertarget", "limit": 200 } } },
+    { "id": "oa5", "type": "reconNode", "position": { "x": 580, "y": 190 }, "data": { "type": "dnsx", "label": "DNSX Resolve", "serverId": null, "config": { "queryA": true, "queryAaaa": true, "queryMxTxtNs": true } } },
+    { "id": "oa6", "type": "reconNode", "position": { "x": 860, "y": 190 }, "data": { "type": "naabu", "label": "Naabu Ports", "serverId": null, "config": { "portPreset": "100", "rate": 1000, "excludeCdn": true } } },
+    { "id": "oa7", "type": "reconNode", "position": { "x": 1140, "y": 190 }, "data": { "type": "nmap", "label": "Nmap Safe Service", "serverId": null, "config": { "profile": "service_version", "timing": "T3" } } },
+    { "id": "oa8", "type": "reconNode", "position": { "x": 1420, "y": 190 }, "data": { "type": "export", "label": "Export Infra Map", "serverId": null, "config": { "format": "attack_surface_map", "filename": "org-asn-infra-map" } } }
+  ],
+  "edges": [
+    { "id": "eoa-1", "source": "oa1", "sourceHandle": "out", "target": "oa2", "targetHandle": "in" },
+    { "id": "eoa-2", "source": "oa1", "sourceHandle": "out", "target": "oa3", "targetHandle": "in" },
+    { "id": "eoa-3", "source": "oa1", "sourceHandle": "out", "target": "oa4", "targetHandle": "in" },
+    { "id": "eoa-4", "source": "oa2", "sourceHandle": "out", "target": "oa5", "targetHandle": "in" },
+    { "id": "eoa-5", "source": "oa3", "sourceHandle": "out", "target": "oa5", "targetHandle": "in" },
+    { "id": "eoa-6", "source": "oa4", "sourceHandle": "out", "target": "oa5", "targetHandle": "in" },
+    { "id": "eoa-7", "source": "oa5", "sourceHandle": "out", "target": "oa6", "targetHandle": "in" },
+    { "id": "eoa-8", "source": "oa6", "sourceHandle": "out", "target": "oa7", "targetHandle": "in" },
+    { "id": "eoa-9", "source": "oa7", "sourceHandle": "out", "target": "oa8", "targetHandle": "in" }
+  ]
+}

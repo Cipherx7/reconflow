@@ -1,5 +1,5 @@
 import { hashJsCode } from './envelope';
-import { arePortTypesCompatible, getNodePlugin } from './nodes';
+import { checkEdgeCompatibility, getNodePlugin } from './nodes';
 import type { WorkflowEdgeInstance, WorkflowGraph, WorkflowNodeInstance } from './types';
 
 export interface DagValidationError {
@@ -193,12 +193,22 @@ export function validateAndPlanDag(
       continue;
     }
 
-    if (!arePortTypesCompatible(srcPort.type, dstPort.type)) {
+    const edgeCheck = checkEdgeCompatibility(srcPort.type, dstPort.type, {
+      sourceNodeType: srcNode.data.type,
+      targetNodeType: dstNode.data.type,
+      sourceLabel: srcNode.data.label,
+      targetLabel: dstNode.data.label,
+    });
+    if (!edgeCheck.compatible) {
       errors.push({
         code: 'INCOMPATIBLE_PORTS',
         edgeId: edge.id,
-        message: `Incompatible ports: ${srcNode.data.label} (${srcPort.type}) -> ${dstNode.data.label} (${dstPort.type}).`,
-        fixHint: 'Insert a Transform/JavaScript node or connect compatible typed ports.',
+        message:
+          edgeCheck.reason ??
+          `Incompatible ports: ${srcNode.data.label} (${srcPort.type}) -> ${dstNode.data.label} (${dstPort.type}).`,
+        fixHint:
+          edgeCheck.suggestion ??
+          'Insert a Transform/JavaScript node or connect compatible typed ports.',
       });
     }
   }

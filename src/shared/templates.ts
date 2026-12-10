@@ -1,40 +1,16 @@
-import { hashJsCode } from './envelope';
+import quickReconJson from '../../templates/quick-recon.json';
+import passiveSubdomainFusionJson from '../../templates/passive-subdomain-fusion.json';
+import classicMethodologyJson from '../../templates/classic-methodology.json';
+import fullMethodologyFlowJson from '../../templates/full-methodology-flow.json';
+import jsArcheologyJson from '../../templates/js-archeology.json';
+import endpointParameterMiningJson from '../../templates/endpoint-parameter-mining.json';
+import takeoverHijackCheckJson from '../../templates/takeover-hijack-check.json';
+import cloudEdgeReconJson from '../../templates/cloud-edge-recon.json';
+import orgAsnIntelJson from '../../templates/org-asn-intel.json';
+import visualTriageJson from '../../templates/visual-triage.json';
 import { getNodePlugin } from './nodes';
-import { JS_SNIPPETS } from './nodes/transformNodes';
-import type { ScopeConfig, WorkflowEdgeInstance, WorkflowNodeInstance, WorkflowTemplate } from './types';
-
-function mkNode(
-  id: string,
-  type: string,
-  x: number,
-  y: number,
-  serverId: string | null,
-  configOverrides?: Record<string, unknown>,
-  labelOverride?: string,
-): WorkflowNodeInstance {
-  const plugin = getNodePlugin(type);
-  return {
-    id,
-    type: 'reconNode',
-    position: { x, y },
-    data: {
-      type,
-      label: labelOverride ?? plugin?.label ?? type,
-      serverId,
-      config: { ...(plugin?.defaultConfig ?? {}), ...(configOverrides ?? {}) },
-    },
-  };
-}
-
-function mkEdge(source: string, target: string, sourceHandle = 'out', targetHandle = 'in'): WorkflowEdgeInstance {
-  return {
-    id: `e-${source}-${target}`,
-    source,
-    sourceHandle,
-    target,
-    targetHandle,
-  };
-}
+import { WorkflowTemplateFileSchema, type WorkflowTemplateFile } from './templateSchema';
+import type { ScopeConfig, WorkflowTemplate } from './types';
 
 export function createDefaultScope(): ScopeConfig {
   return {
@@ -47,160 +23,94 @@ export function createDefaultScope(): ScopeConfig {
   };
 }
 
+const RAW_BUILTIN_TEMPLATES: unknown[] = [
+  classicMethodologyJson,
+  passiveSubdomainFusionJson,
+  quickReconJson,
+  fullMethodologyFlowJson,
+  jsArcheologyJson,
+  endpointParameterMiningJson,
+  takeoverHijackCheckJson,
+  cloudEdgeReconJson,
+  orgAsnIntelJson,
+  visualTriageJson,
+];
+
+export const BUILTIN_TEMPLATE_FILES: WorkflowTemplateFile[] = RAW_BUILTIN_TEMPLATES.map((raw, idx) => {
+  const parsed = WorkflowTemplateFileSchema.safeParse(raw);
+  if (!parsed.success) {
+    throw new Error(
+      `Invalid built-in template at index ${idx}: ${parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ')}`,
+    );
+  }
+  return parsed.data;
+});
+
+/** Legacy template ID aliases preserved for backwards compatibility */
+export const LEGACY_TEMPLATE_ID_MAP: Record<string, string> = {
+  'tpl-full-recon': 'classic-methodology',
+  'tpl-passive-sweep': 'passive-subdomain-fusion',
+  'tpl-url-param-hunt': 'endpoint-parameter-mining',
+  'tpl-continuous-monitor': 'quick-recon',
+};
+
+function hydrateTemplate(
+  file: WorkflowTemplateFile,
+  primaryServerId: string | null,
+): WorkflowTemplate {
+  return {
+    id: file.id,
+    templateVersion: file.templateVersion,
+    name: file.name,
+    category: file.category,
+    difficulty: file.difficulty,
+    description: file.description,
+    estimatedTime: file.estimatedTime,
+    riskSummary: file.riskSummary,
+    stages: file.stages,
+    requiredTools: file.requiredTools,
+    requiredApiKeys: file.requiredApiKeys,
+    parameters: file.parameters,
+    stageGroups: file.stageGroups,
+    notes: file.notes,
+    scope: {
+      inScope: [...file.scope.inScope],
+      outOfScope: [...file.scope.outOfScope],
+      notes: file.scope.notes,
+      authorized: false,
+      authorizedAt: null,
+      authorizedBy: null,
+    },
+    nodes: file.nodes.map((n) => {
+      const plugin = getNodePlugin(n.data.type);
+      return {
+        id: n.id,
+        type: 'reconNode',
+        position: { ...n.position },
+        data: {
+          type: n.data.type,
+          label: n.data.label,
+          serverId: plugin?.requiresServer ? primaryServerId : null,
+          config: { ...(plugin?.defaultConfig ?? {}), ...(n.data.config ?? {}) },
+        },
+      };
+    }),
+    edges: file.edges.map((e) => ({ ...e })),
+  };
+}
+
 export function buildTemplates(
   primaryServerId: string | null = null,
-  secondaryServerId: string | null = null,
+  _secondaryServerId: string | null = null,
 ): WorkflowTemplate[] {
-  return [
-    {
-      id: 'tpl-full-recon',
-      name: 'Full recon',
-      category: 'Comprehensive',
-      description:
-        'Multi-source subdomain sweep, DNS records, historical URLs, noise filtering, non-intrusive nuclei checks, and Markdown report.',
-      estimatedTime: '4–10 min',
-      scope: createDefaultScope(),
-      nodes: [
-        mkNode('n1', 'target', 40, 220, null, { targets: 'example.com' }),
-        mkNode('n2', 'subfinder', 300, 60, primaryServerId, { rateLimit: 50, recursive: false }),
-        mkNode('n3', 'amass', 300, 200, primaryServerId, { mode: 'passive', emitGraph: true }),
-        mkNode('n4', 'dnsrecon', 300, 340, secondaryServerId, { scanType: 'std', threads: 10 }),
-        mkNode('n5', 'merge', 560, 200, null, { dedupeBy: 'key', trackSources: true }),
-        mkNode('n6', 'httpx', 820, 200, primaryServerId, { threads: 30, techDetect: true, title: true }),
-        mkNode('n7', 'gau', 1080, 100, primaryServerId, { threads: 5, includeSubs: true }),
-        mkNode('n8', 'filter', 1340, 100, null, {
-          action: 'keep',
-          field: 'value',
-          operator: 'not_regex',
-          pattern: '\\.(png|jpg|jpeg|gif|css|svg|ico|woff2?)$',
-        }),
-        mkNode('n9', 'nuclei', 1080, 300, primaryServerId, {
-          tags: 'exposure,misconfig,tech,cve',
-          excludeTags: 'dos,fuzz,intrusive,brute-force,exploit',
-          severity: 'low,medium,high,critical',
-          rateLimit: 75,
-        }),
-        mkNode('n10', 'export', 1600, 200, null, { format: 'markdown', filename: 'full-recon-report' }),
-      ],
-      edges: [
-        mkEdge('n1', 'n2'),
-        mkEdge('n1', 'n3'),
-        mkEdge('n1', 'n4'),
-        mkEdge('n2', 'n5'),
-        mkEdge('n3', 'n5'),
-        mkEdge('n4', 'n5'),
-        mkEdge('n5', 'n6'),
-        mkEdge('n6', 'n7'),
-        mkEdge('n7', 'n8'),
-        mkEdge('n6', 'n9'),
-        mkEdge('n8', 'n10'),
-        mkEdge('n9', 'n10'),
-      ],
-    },
-    {
-      id: 'tpl-passive-sweep',
-      name: 'Passive subdomain sweep',
-      category: 'Discovery',
-      description:
-        'Zero-touch passive discovery combining subfinder, amass passive, and theHarvester, merged and resolved with httpx.',
-      estimatedTime: '2–4 min',
-      scope: createDefaultScope(),
-      nodes: [
-        mkNode('p1', 'target', 40, 200, null, { targets: 'example.com' }),
-        mkNode('p2', 'subfinder', 300, 60, primaryServerId, { rateLimit: 50 }),
-        mkNode('p3', 'amass', 300, 200, primaryServerId, { mode: 'passive', emitGraph: true }),
-        mkNode('p4', 'theharvester', 300, 340, primaryServerId, { sources: 'crtsh,rapiddns,otx', limit: 200 }),
-        mkNode('p5', 'merge', 570, 200, null, { dedupeBy: 'key', trackSources: true }),
-        mkNode('p6', 'httpx', 840, 200, primaryServerId, { threads: 30, statusCode: true, title: true, techDetect: true }),
-        mkNode('p7', 'export', 1110, 200, null, { format: 'csv', filename: 'passive-subdomains' }),
-      ],
-      edges: [
-        mkEdge('p1', 'p2'),
-        mkEdge('p1', 'p3'),
-        mkEdge('p1', 'p4'),
-        mkEdge('p2', 'p5'),
-        mkEdge('p3', 'p5'),
-        mkEdge('p4', 'p5'),
-        mkEdge('p5', 'p6'),
-        mkEdge('p6', 'p7'),
-      ],
-    },
-    {
-      id: 'tpl-url-param-hunt',
-      name: 'URL and parameter hunt',
-      category: 'Web Surface',
-      description:
-        'Enumerate subdomains, verify live web hosts, pull archived URLs with gau, and run sandboxed JavaScript to extract query parameters and JS bundles.',
-      estimatedTime: '3–6 min',
-      scope: createDefaultScope(),
-      nodes: [
-        mkNode('u1', 'target', 40, 180, null, { targets: 'example.com' }),
-        mkNode('u2', 'subfinder', 300, 180, primaryServerId, { rateLimit: 50 }),
-        mkNode('u3', 'httpx', 560, 180, primaryServerId, { threads: 30, statusCode: true, techDetect: true }),
-        mkNode('u4', 'gau', 820, 180, primaryServerId, { threads: 5, includeSubs: true }),
-        mkNode(
-          'u5',
-          'javascript',
-          1080,
-          100,
-          null,
-          {
-            code: JS_SNIPPETS[0]!.code,
-            timeoutMs: 5000,
-            validationState: 'valid',
-            validatedCodeHash: hashJsCode(JS_SNIPPETS[0]!.code),
-          },
-          'Extract params',
-        ),
-        mkNode(
-          'u6',
-          'javascript',
-          1080,
-          270,
-          null,
-          {
-            code: JS_SNIPPETS[3]!.code,
-            timeoutMs: 5000,
-            validationState: 'valid',
-            validatedCodeHash: hashJsCode(JS_SNIPPETS[3]!.code),
-          },
-          'Extract JS files',
-        ),
-        mkNode('u7', 'export', 1350, 180, null, { format: 'json', filename: 'url-param-inventory' }),
-      ],
-      edges: [
-        mkEdge('u1', 'u2'),
-        mkEdge('u2', 'u3'),
-        mkEdge('u3', 'u4'),
-        mkEdge('u4', 'u5'),
-        mkEdge('u4', 'u6'),
-        mkEdge('u5', 'u7'),
-        mkEdge('u6', 'u7'),
-      ],
-    },
-    {
-      id: 'tpl-continuous-monitor',
-      name: 'Continuous monitor',
-      category: 'Monitoring',
-      description:
-        'Scheduled passive sweep with scope guard, workspace baseline diffing, and notifications fired only on newly discovered assets or findings.',
-      estimatedTime: 'Scheduled (daily)',
-      scope: createDefaultScope(),
-      nodes: [
-        mkNode('m1', 'target', 40, 180, null, { targets: 'example.com' }),
-        mkNode('m2', 'scope_guard', 290, 180, null, { strict: true, extraOutOfScope: 'admin.example.com' }),
-        mkNode('m3', 'subfinder', 540, 180, primaryServerId, { rateLimit: 30 }),
-        mkNode('m4', 'httpx', 790, 180, primaryServerId, { threads: 20, statusCode: true, title: true }),
-        mkNode('m5', 'save_workspace', 1040, 180, null, { label: 'daily-baseline', computeDiff: true }),
-        mkNode('m6', 'webhook', 1300, 180, null, { channel: 'slack', onlyNewFindings: true, minSeverity: 'low' }),
-      ],
-      edges: [
-        mkEdge('m1', 'm2'),
-        mkEdge('m2', 'm3'),
-        mkEdge('m3', 'm4'),
-        mkEdge('m4', 'm5'),
-        mkEdge('m5', 'm6'),
-      ],
-    },
-  ];
+  return BUILTIN_TEMPLATE_FILES.map((file) => hydrateTemplate(file, primaryServerId));
+}
+
+export function findTemplateById(
+  id: string,
+  primaryServerId: string | null = null,
+): WorkflowTemplate | undefined {
+  const canonicalId = LEGACY_TEMPLATE_ID_MAP[id] ?? id;
+  const found = BUILTIN_TEMPLATE_FILES.find((f) => f.id === canonicalId);
+  return found ? hydrateTemplate(found, primaryServerId) : undefined;
 }

@@ -2,11 +2,13 @@ import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { getDownstreamSubgraph, validateAndPlanDag } from '../shared/dag';
 import { runJsInNodeSandbox } from './jsSandboxNode';
-import { getNodePlugin } from '../shared/nodes';
+import { getNodeManifest, getNodePlugin } from '../shared/nodes';
 import { parseTargetList } from '../shared/nodes/inputNodes';
 import { formatItemsExport } from '../shared/nodes/outputNodes';
 import { applyFilterConfig, applyMergeAndDedupe, applySortAndLimit } from '../shared/nodes/transformNodes';
 import { NoActionableTargetsError, redactSecrets, renderCommandPreview } from '../shared/safeCommand';
+import { maskSecretsInLogLine } from '../../packages/nodes/secretMask';
+import { extractValidDomains } from '../../packages/nodes/commandBuilder';
 import { ScopeEngine } from '../shared/scope';
 import { getEffectiveNextCronDate } from '../shared/cron';
 import {
@@ -781,6 +783,8 @@ export interface StartRunOptions {
   waitForCompletion?: boolean;
   fastReconnectBackoff?: boolean;
   ephemeralServerSecrets?: Record<string, StoredServerSecrets>;
+  ephemeralApiKeys?: Record<string, string>;
+  passiveOnly?: boolean;
   agentRelayHub?: AgentRelayHub;
   signRequestTimeoutMs?: number;
 }
@@ -798,6 +802,8 @@ export async function startWorkflowRun(options: StartRunOptions): Promise<RunRec
     trigger = 'manual',
     fastReconnectBackoff = false,
     ephemeralServerSecrets,
+    ephemeralApiKeys,
+    passiveOnly,
     agentRelayHub = agentRelay,
     signRequestTimeoutMs = 30_000,
   } = options;
@@ -1184,13 +1190,18 @@ export async function startWorkflowRun(options: StartRunOptions): Promise<RunRec
     }
   };
 
+  const effectivePassiveOnly = Boolean(passiveOnly ?? graph.settings?.passiveOnly);
+
   const pushLog = (nodeId: string, level: LogEntry['level'], message: string) => {
+    const nodeType = nodeResults[nodeId]?.nodeType;
+    const scrubbed = nodeType === 'secretfinder' ? maskSecretsInLogLine(message) : message;
+    const extraRedactions = ephemeralApiKeys ? Object.values(ephemeralApiKeys).filter(Boolean) : [];
     const entry: LogEntry = {
       id: `log-${crypto.randomUUID().slice(0, 8)}`,
       ts: new Date().toISOString(),
       nodeId,
       level,
-      message: redactSecrets(message),
+      message: redactSecrets(scrubbed, extraRedactions),
     };
     nodeResults[nodeId]?.logs.push(entry);
     emitEvent(runId, 'log', entry);
@@ -1289,6 +1300,37 @@ export async function startWorkflowRun(options: StartRunOptions): Promise<RunRec
               pushLog(nodeId, 'sys', `Using ${pinnedInput.length} pinned/upstream input item(s).`);
             }
 
+            const manifest = getNodeManifest(node.data.type);
+            nr.inputCount = incoming.length;
+
+            // Global Passive-Only Run Mode (Part G): skip active-light and third-party nodes with clear reason
+            const effectiveRisk = manifest?.riskClass ?? plugin.riskClass ?? 'passive';
+            if (effectivePassiveOnly && effectiveRisk !== 'passive') {
+              nr.status = 'skipped';
+              nr.skippedReason = `Skipped by Passive-Only run mode (${effectiveRisk} node).`;
+              nr.finishedAt = new Date().toISOString();
+              nr.durationMs = 0;
+              nodeOutputs.set(nodeId, []);
+              pushLog(nodeId, 'sys', nr.skippedReason);
+              emitNode(nodeId, true);
+              return;
+            }
+
+            // Required API Key check (Part B5): skip cleanly with clear reason when a required provider key is absent
+            const missingRequiredKey = (manifest?.requiredApiKeys ?? []).find(
+              (k) => k.required && !(ephemeralApiKeys?.[k.id] || process.env[k.envVar]),
+            );
+            if (missingRequiredKey && transport.mode !== 'mock') {
+              nr.status = 'skipped';
+              nr.skippedReason = `Missing required API key: ${missingRequiredKey.label} (${missingRequiredKey.envVar}). Add it in Settings -> API Keys.`;
+              nr.finishedAt = new Date().toISOString();
+              nr.durationMs = 0;
+              nodeOutputs.set(nodeId, []);
+              pushLog(nodeId, 'sys', nr.skippedReason);
+              emitNode(nodeId, true);
+              return;
+            }
+
             try {
               const cfg = plugin.configSchema.parse(node.data.config);
               let produced: ReconItem[] = [];
@@ -1360,11 +1402,69 @@ export async function startWorkflowRun(options: StartRunOptions): Promise<RunRec
                 pushLog(nodeId, 'ok', `JavaScript sandbox returned ${produced.length} item(s) in ${res.durationMs}ms.`);
               } else if (node.data.type === 'export') {
                 produced = incoming;
-                const format = String(cfg.format) as 'json' | 'csv' | 'txt' | 'markdown';
-                const filename = String(cfg.filename || 'recon-report');
-                const ext = format === 'markdown' ? 'md' : format;
-                const rendered = formatItemsExport(incoming, format, graph.name);
+                const format = String(cfg.format) as 'json' | 'csv' | 'txt' | 'markdown' | 'attack_surface_map';
+                const filename = String(cfg.filename || 'attack-surface-map');
+                const ext = format === 'markdown' || format === 'attack_surface_map' ? 'md' : format;
+                const rendered = formatItemsExport(
+                  incoming,
+                  format,
+                  graph.name,
+                  typeof cfg.itemTypeFilter === 'string' ? cfg.itemTypeFilter : undefined,
+                );
                 pushLog(nodeId, 'ok', `Generated ${filename}.${ext} (${incoming.length} items, ${rendered.length} bytes).`);
+              } else if (plugin.executionKind === 'builtin-http' && plugin.parseOutput) {
+                const scopedIn = scopeEngine.filterItems(incoming);
+                nr.droppedOutOfScope += scopedIn.dropped.length;
+                run.totalDroppedOutOfScope += scopedIn.dropped.length;
+                logScopeDrops(nodeId, null, null, scopedIn.dropped, `Blocked out-of-scope input before ${plugin.label}`);
+
+                if (scopedIn.kept.length === 0) {
+                  pushLog(nodeId, 'sys', `No in-scope domains arrived for ${plugin.label}; skipping.`);
+                  produced = [];
+                } else {
+                  const domains = extractValidDomains(scopedIn.kept, plugin.label);
+                  const collected: ReconItem[] = [];
+                  for (const domain of domains.slice(0, 10)) {
+                    let bodyText = '';
+                    if (transport.mode === 'mock') {
+                      bodyText =
+                        node.data.type === 'crtsh'
+                          ? JSON.stringify([{ name_value: `portal.${domain}\napi.${domain}`, issuer_name: "Let's Encrypt" }])
+                          : JSON.stringify({ domain, subdomains: ['vpn', 'dev'] });
+                    } else if (node.data.type === 'crtsh') {
+                      const q = encodeURIComponent(`%.${domain}`);
+                      const url = `https://crt.sh/?q=${q}&output=json${cfg.excludeExpired ? '&exclude=expired' : ''}`;
+                      nr.commandPreview = `HTTPS GET https://crt.sh/?q=%25.${domain}&output=json`;
+                      const resp = await fetch(url, { signal: AbortSignal.timeout(Number(cfg.timeoutSec ?? 30) * 1000) });
+                      if (!resp.ok) throw new Error(`crt.sh returned HTTP ${resp.status}`);
+                      bodyText = await resp.text();
+                    } else if (node.data.type === 'shodan_subdomains') {
+                      const shodanKey = ephemeralApiKeys?.shodan_api_key || process.env.SHODAN_API_KEY || '';
+                      nr.commandPreview = `HTTPS GET https://api.shodan.io/dns/domain/${domain}?key=[REDACTED]`;
+                      const url = `https://api.shodan.io/dns/domain/${encodeURIComponent(domain)}?key=${encodeURIComponent(shodanKey)}${cfg.includeHistory ? '&history=true' : ''}`;
+                      const resp = await fetch(url, { signal: AbortSignal.timeout(30_000) });
+                      if (!resp.ok) throw new Error(`Shodan DNS API returned HTTP ${resp.status}`);
+                      bodyText = await resp.text();
+                    }
+                    async function* singleChunk() {
+                      yield bodyText;
+                    }
+                    for await (const item of plugin.parseOutput(singleChunk(), node.data.label, {
+                      onMalformedLine: () => {
+                        nr.malformedLines = (nr.malformedLines ?? 0) + 1;
+                      },
+                    })) {
+                      collected.push(item);
+                    }
+                  }
+                  const scopedOut = scopeEngine.filterItems(collected);
+                  produced = scopedOut.kept;
+                  nr.droppedOutOfScope += scopedOut.dropped.length;
+                  run.totalDroppedOutOfScope += scopedOut.dropped.length;
+                  logScopeDrops(nodeId, null, null, scopedOut.dropped, `Dropped out-of-scope hit from ${plugin.label}`);
+                  nr.toolVersion = 'built-in HTTPS';
+                  pushLog(nodeId, 'ok', `${plugin.label} returned ${produced.length} in-scope item(s).`);
+                }
               } else if (node.data.type === 'save_workspace') {
                 const diff = computeDiffAgainstPrevious(incoming, previousRun);
                 run.diff = diff;
@@ -1443,12 +1543,20 @@ export async function startWorkflowRun(options: StartRunOptions): Promise<RunRec
                   produced = [];
                 } else {
                   let safeCmd: ReturnType<NonNullable<typeof plugin.buildCommand>> | null = null;
+                  const cachedToolMeta = server.tools[plugin.tool.binary];
+                  nr.toolVersion = cachedToolMeta?.version ?? null;
                   try {
                     safeCmd = plugin.buildCommand(cfg, scopedIn.kept, {
                       // Agent isolates each job in its own working directory and rejects `~/` paths
                       runDir: isAgentServer ? undefined : `~/reconflow/runs/${runId}`,
                       providerConfigPath:
                         !isAgentServer && server.hasProviderConfig ? '~/reconflow/configs/providers.yaml' : undefined,
+                      supportedFlags:
+                        cachedToolMeta?.supportedFlags && cachedToolMeta.supportedFlags.length > 0
+                          ? new Set(cachedToolMeta.supportedFlags)
+                          : undefined,
+                      detectedVersion: cachedToolMeta?.version ?? null,
+                      apiKeys: ephemeralApiKeys,
                     });
                   } catch (buildErr) {
                     if (buildErr instanceof NoActionableTargetsError) {

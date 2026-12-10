@@ -33,6 +33,8 @@ export const ALLOWLISTED_JOB_TYPES = [
   'nuclei_templates_update',
   'cancel',
   'fetch_result',
+  'fetch_artifact',
+  'tool_probe',
   'agent_update',
 ] as const;
 
@@ -46,6 +48,32 @@ export const ALLOWLISTED_TOOLS = [
   'dnsrecon',
   'httpx',
   'theHarvester',
+  'dnsx',
+  'assetfinder',
+  'chaos',
+  'bbot',
+  'waybackurls',
+  'waymore',
+  'paramspider',
+  'katana',
+  'uro',
+  'gf',
+  'unfurl',
+  'arjun',
+  'subjs',
+  'getJS',
+  'linkfinder',
+  'secretfinder',
+  'webanalyze',
+  'wafw00f',
+  'naabu',
+  'nmap',
+  'gowitness',
+  'subzy',
+  'socialhunter',
+  'nikto',
+  'cloud_enum',
+  's3scanner',
 ] as const;
 
 export type AllowlistedTool = (typeof ALLOWLISTED_TOOLS)[number];
@@ -86,7 +114,7 @@ export const ToolRunArgsSchema = z.object({
   stdinLines: z.array(z.string().max(1024)).max(10000).optional(),
   timeoutSec: z.number().int().min(10).max(3600).default(300),
   maxOutputBytes: z.number().int().min(1024).max(100 * 1024 * 1024).default(25 * 1024 * 1024),
-  rateLimit: z.number().int().min(1).max(500).optional(),
+  rateLimit: z.number().int().min(1).max(5000).optional(),
 });
 
 export const ToolInstallArgsSchema = z.object({
@@ -263,6 +291,8 @@ export function validateAgentJobArgs(job: AgentJobPayload): { ok: true } | { ok:
   switch (job.type) {
     case 'health':
     case 'system_info':
+    case 'tool_probe':
+    case 'fetch_artifact':
     case 'nuclei_templates_update':
       return { ok: true };
 

@@ -8,11 +8,14 @@ import {
   HardDrive,
   KeyRound,
   Link2,
+  Lock,
   Moon,
   RefreshCw,
   ShieldCheck,
   Sun,
+  Trash2,
 } from 'lucide-react';
+import { WORKSPACE_API_KEY_CATALOG } from '../../packages/nodes/registry';
 import { checkTargetInScope } from '../shared/scope';
 import type { RateLimitDefaults } from '../shared/types';
 import { useReconStore } from '../store/useReconStore';
@@ -38,6 +41,9 @@ export function SettingsView() {
   const getRecoveryLink = useReconStore((s) => s.getRecoveryLink);
   const rotateRecoveryKey = useReconStore((s) => s.rotateRecoveryKey);
   const downloadWorkspaceBackup = useReconStore((s) => s.downloadWorkspaceBackup);
+  const workspaceApiKeyMeta = useReconStore((s) => s.workspaceApiKeyMeta);
+  const setWorkspaceApiKey = useReconStore((s) => s.setWorkspaceApiKey);
+  const removeWorkspaceApiKey = useReconStore((s) => s.removeWorkspaceApiKey);
   const setToast = useReconStore((s) => s.setToast);
 
   const [testTarget, setTestTarget] = useState('');
@@ -46,6 +52,8 @@ export function SettingsView() {
   const [confirmRotate, setConfirmRotate] = useState(false);
   const [rotating, setRotating] = useState(false);
   const [exportingBackup, setExportingBackup] = useState(false);
+  const [apiKeyDrafts, setApiKeyDrafts] = useState<Record<string, string>>({});
+  const [savingApiKeyId, setSavingApiKeyId] = useState<string | null>(null);
 
   const rateSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -322,6 +330,98 @@ export function SettingsView() {
               </div>
             </div>
           )}
+        </section>
+
+        {/* Section 1b: Encrypted Workspace Provider API Keys */}
+        <section
+          id="provider-api-keys"
+          data-testid="settings-provider-api-keys"
+          className="rounded-lg border border-[var(--rf-line)] bg-[var(--rf-panel)] p-5 space-y-4"
+        >
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h2 className="text-[15px] font-semibold text-[var(--rf-fg)] flex items-center gap-2">
+                <Lock className="w-4 h-4 text-[var(--rf-accent)]" aria-hidden="true" />
+                Provider API keys (browser-encrypted)
+              </h2>
+              <p className="text-[12.5px] text-[var(--rf-mut)] mt-1 max-w-2xl">
+                Encrypted with your workspace recovery key (AES-256-GCM) in your browser. Keys are injected only via environment variables or 0600 temp files during execution and never appear in command arguments, logs, run history, or workflow exports.
+              </p>
+            </div>
+            <span className="font-mono text-[11px] text-[var(--rf-mut)] bg-[var(--rf-bg)] border border-[var(--rf-line)] rounded px-2 py-1">
+              {workspaceApiKeyMeta.length} / {WORKSPACE_API_KEY_CATALOG.length} configured
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            {WORKSPACE_API_KEY_CATALOG.map((spec) => {
+              const saved = workspaceApiKeyMeta.find((m) => m.id === spec.id);
+              const draft = apiKeyDrafts[spec.id] ?? '';
+              return (
+                <div
+                  key={spec.id}
+                  data-testid={`api-key-card-${spec.id}`}
+                  className="rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] p-3 space-y-2"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="text-[12.5px] font-semibold text-[var(--rf-fg)]">{spec.label}</div>
+                      <div className="font-mono text-[10.5px] text-[var(--rf-mut)] truncate" title={spec.description}>
+                        env: {spec.envVar} · {spec.description}
+                      </div>
+                    </div>
+                    {saved ? (
+                      <span className="shrink-0 font-mono text-[10.5px] px-1.5 py-0.5 rounded border border-[var(--rf-ok)]/40 bg-[var(--rf-ok)]/10 text-[var(--rf-ok)]">
+                        {saved.masked}
+                      </span>
+                    ) : (
+                      <span className="shrink-0 font-mono text-[10.5px] px-1.5 py-0.5 rounded border border-[var(--rf-line)] text-[var(--rf-mut)]">
+                        Not set
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="password"
+                      autoComplete="off"
+                      value={draft}
+                      onChange={(e) => setApiKeyDrafts((prev) => ({ ...prev, [spec.id]: e.target.value }))}
+                      placeholder={saved ? 'Enter new key to replace...' : `Paste ${spec.label}...`}
+                      aria-label={spec.label}
+                      className="flex-1 min-w-0 rounded border border-[var(--rf-line)] bg-[var(--rf-panel)] px-2 py-1 font-mono text-[11.5px] text-[var(--rf-fg)] focus:border-[var(--rf-accent)] focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      disabled={!draft.trim() || savingApiKeyId === spec.id}
+                      onClick={async () => {
+                        setSavingApiKeyId(spec.id);
+                        try {
+                          await setWorkspaceApiKey(spec.id, draft);
+                          setApiKeyDrafts((prev) => ({ ...prev, [spec.id]: '' }));
+                        } finally {
+                          setSavingApiKeyId(null);
+                        }
+                      }}
+                      className="px-2.5 py-1 rounded bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] text-[11.5px] font-medium disabled:opacity-40"
+                    >
+                      Save
+                    </button>
+                    {saved && (
+                      <button
+                        type="button"
+                        onClick={() => void removeWorkspaceApiKey(spec.id)}
+                        aria-label={`Remove ${spec.label}`}
+                        title={`Remove ${spec.label}`}
+                        className="p-1.5 rounded border border-[var(--rf-line)] text-[var(--rf-mut)] hover:text-[var(--rf-bad)] hover:border-[var(--rf-bad)]/50"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
         </section>
 
         {/* Section 2: Canvas Appearance (Connector Lines + Dot Intensity) */}

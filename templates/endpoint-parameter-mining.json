@@ -1,0 +1,54 @@
+{
+  "schemaVersion": 1,
+  "templateVersion": "1.0.0",
+  "id": "endpoint-parameter-mining",
+  "name": "Endpoint & Parameter Mining",
+  "description": "Collect archived URLs via GAU, Waybackurls, Waymore, and ParamSpider, deduplicate with Uro, parse keys with Unfurl, classify with GF, and discover hidden parameters via Arjun.",
+  "category": "Web Surface",
+  "difficulty": "intermediate",
+  "estimatedTime": "6–15 min",
+  "riskSummary": "active-light",
+  "stages": ["Endpoint Harvesting", "Params & Classification", "Attack Surface Map"],
+  "requiredTools": ["gau", "waybackurls", "waymore", "paramspider", "uro", "unfurl", "gf", "arjun"],
+  "requiredApiKeys": [],
+  "parameters": [
+    { "key": "targets", "label": "Target domain(s)", "description": "Root domain(s) to mine archived URLs and parameters.", "required": true, "defaultValue": "example.com" }
+  ],
+  "notes": "GF is strictly classification-only (no payload injection). Waymore runs in URL-only mode (-mode U).",
+  "scope": {
+    "inScope": ["*.example.com", "example.com"],
+    "outOfScope": [],
+    "notes": "Authorized URL and parameter discovery scope.",
+    "authorized": false,
+    "authorizedAt": null,
+    "authorizedBy": null
+  },
+  "nodes": [
+    { "id": "ep1", "type": "reconNode", "position": { "x": 40, "y": 210 }, "data": { "type": "target", "label": "Target", "serverId": null, "config": { "targets": "example.com" } } },
+    { "id": "ep2", "type": "reconNode", "position": { "x": 300, "y": 40 }, "data": { "type": "gau", "label": "GAU", "serverId": null, "config": { "threads": 5, "includeSubs": true } } },
+    { "id": "ep3", "type": "reconNode", "position": { "x": 300, "y": 150 }, "data": { "type": "waybackurls", "label": "Waybackurls", "serverId": null, "config": { "noSubs": false } } },
+    { "id": "ep4", "type": "reconNode", "position": { "x": 300, "y": 260 }, "data": { "type": "waymore", "label": "Waymore (URLs)", "serverId": null, "config": { "noSubs": false, "limitCc": 2 } } },
+    { "id": "ep5", "type": "reconNode", "position": { "x": 300, "y": 370 }, "data": { "type": "paramspider", "label": "ParamSpider", "serverId": null, "config": { "placeholder": "FUZZ" } } },
+    { "id": "ep6", "type": "reconNode", "position": { "x": 600, "y": 210 }, "data": { "type": "uro", "label": "Uro Dedupe", "serverId": null, "config": { "filters": "" } } },
+    { "id": "ep7", "type": "reconNode", "position": { "x": 880, "y": 80 }, "data": { "type": "unfurl", "label": "Unfurl Keys", "serverId": null, "config": { "mode": "keys", "unique": true } } },
+    { "id": "ep8", "type": "reconNode", "position": { "x": 880, "y": 210 }, "data": { "type": "gf", "label": "GF Classify", "serverId": null, "config": { "pattern": "ssrf" } } },
+    { "id": "ep9", "type": "reconNode", "position": { "x": 880, "y": 340 }, "data": { "type": "arjun", "label": "Arjun Params", "serverId": null, "config": { "method": "GET", "threads": 5 } } },
+    { "id": "ep10", "type": "reconNode", "position": { "x": 1180, "y": 210 }, "data": { "type": "export", "label": "Export Parameters", "serverId": null, "config": { "format": "attack_surface_map", "filename": "endpoint-parameter-map" } } }
+  ],
+  "edges": [
+    { "id": "eep-1", "source": "ep1", "sourceHandle": "out", "target": "ep2", "targetHandle": "in" },
+    { "id": "eep-2", "source": "ep1", "sourceHandle": "out", "target": "ep3", "targetHandle": "in" },
+    { "id": "eep-3", "source": "ep1", "sourceHandle": "out", "target": "ep4", "targetHandle": "in" },
+    { "id": "eep-4", "source": "ep1", "sourceHandle": "out", "target": "ep5", "targetHandle": "in" },
+    { "id": "eep-5", "source": "ep2", "sourceHandle": "out", "target": "ep6", "targetHandle": "in" },
+    { "id": "eep-6", "source": "ep3", "sourceHandle": "out", "target": "ep6", "targetHandle": "in" },
+    { "id": "eep-7", "source": "ep4", "sourceHandle": "out", "target": "ep6", "targetHandle": "in" },
+    { "id": "eep-8", "source": "ep5", "sourceHandle": "out", "target": "ep6", "targetHandle": "in" },
+    { "id": "eep-9", "source": "ep6", "sourceHandle": "out", "target": "ep7", "targetHandle": "in" },
+    { "id": "eep-10", "source": "ep6", "sourceHandle": "out", "target": "ep8", "targetHandle": "in" },
+    { "id": "eep-11", "source": "ep6", "sourceHandle": "out", "target": "ep9", "targetHandle": "in" },
+    { "id": "eep-12", "source": "ep7", "sourceHandle": "out", "target": "ep10", "targetHandle": "in" },
+    { "id": "eep-13", "source": "ep8", "sourceHandle": "out", "target": "ep10", "targetHandle": "in" },
+    { "id": "eep-14", "source": "ep9", "sourceHandle": "out", "target": "ep10", "targetHandle": "in" }
+  ]
+}

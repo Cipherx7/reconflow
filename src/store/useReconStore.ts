@@ -14,6 +14,14 @@ import {
   saveLocalWorkspaceSession,
 } from '../client/cryptoVault';
 import {
+  decryptWorkspaceApiKeys,
+  deleteWorkspaceApiKey,
+  loadApiKeyMeta,
+  reencryptWorkspaceApiKeys,
+  saveWorkspaceApiKey,
+  type StoredApiKeyMeta,
+} from '../client/apiKeyVault';
+import {
   enqueueOfflineMutation,
   listOfflineMutations,
   removeOfflineMutation,
@@ -270,6 +278,8 @@ interface ReconStoreState {
   runs: RunRecord[];
   activeRun: RunRecord | null;
   templates: WorkflowTemplate[];
+  customTemplates: WorkflowTemplate[];
+  workspaceApiKeyMeta: StoredApiKeyMeta[];
   auditLogs: AuditEntry[];
   transportMode: 'mock' | 'ssh';
   rateLimits: RateLimitDefaults;
@@ -429,6 +439,7 @@ interface ReconStoreState {
   setNodesAndEdges: (nodes: WorkflowNodeInstance[], edges: WorkflowEdgeInstance[], pushHistory?: boolean) => void;
   addNode: (type: string, position?: { x: number; y: number }) => void;
   updateNodeConfig: (nodeId: string, patch: Record<string, unknown>) => void;
+  resetNodeConfig: (nodeId: string) => void;
   updateNodeServer: (nodeId: string, serverId: string | null) => void;
   updateNodeLabel: (nodeId: string, label: string) => void;
   deleteNode: (nodeId: string) => void;
@@ -439,8 +450,26 @@ interface ReconStoreState {
   redo: () => void;
   autoLayout: () => void;
   updateScope: (patch: Partial<ScopeConfig>) => void;
+  toggleWorkflowPassiveOnly: () => void;
   acknowledgeAuthorization: () => Promise<void>;
   flushWorkflowAutosaveNow: () => Promise<void>;
+
+  // Encrypted Workspace Provider API Keys & Custom Templates
+  setWorkspaceApiKey: (keyId: string, rawValue: string) => Promise<void>;
+  removeWorkspaceApiKey: (keyId: string) => Promise<void>;
+  saveWorkflowAsCustomTemplate: (tpl: WorkflowTemplate) => void;
+  deleteCustomTemplate: (templateId: string) => void;
+  createWorkflowFromTemplate: (
+    tpl: WorkflowTemplate,
+    options: {
+      name: string;
+      targets: string;
+      inScope: string[];
+      outOfScope: string[];
+      serverId: string | null;
+      passiveOnly?: boolean;
+    },
+  ) => Promise<WorkflowGraph>;
 
   // Execution
   runWorkflow: (opts?: { mode?: 'all' | 'from_node' | 'single_node'; targetNodeId?: string; pinnedInput?: ReconItem[] }) => Promise<void>;
@@ -1207,6 +1236,8 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
     runs: [],
     activeRun: null,
     templates: [],
+    customTemplates: [],
+    workspaceApiKeyMeta: [],
     auditLogs: [],
     transportMode: 'ssh',
     rateLimits: {
@@ -1703,6 +1734,15 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
           runs: bootstrapData.runs,
           activeRun: wf ? (bootstrapData.runs.find((r) => r.workflowId === wf.id) ?? null) : (bootstrapData.runs[0] ?? null),
           templates: bootstrapData.templates,
+          customTemplates: (() => {
+            try {
+              const raw = window.localStorage.getItem(`reconflow.custom-templates.v1:${ensuredWsId}`);
+              return raw ? (JSON.parse(raw) as WorkflowTemplate[]) : [];
+            } catch {
+              return [];
+            }
+          })(),
+          workspaceApiKeyMeta: loadApiKeyMeta(ensuredWsId),
           auditLogs: bootstrapData.auditLogs,
           transportMode: bootstrapData.settings.transportMode,
           rateLimits: bootstrapData.settings.rateLimits,
@@ -1751,6 +1791,15 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
           runs: localBlob.runs,
           activeRun: wf ? (localBlob.runs.find((r) => r.workflowId === wf.id) ?? null) : null,
           templates: buildTemplates(),
+          customTemplates: (() => {
+            try {
+              const raw = window.localStorage.getItem(`reconflow.custom-templates.v1:${ensuredWsId}`);
+              return raw ? (JSON.parse(raw) as WorkflowTemplate[]) : [];
+            } catch {
+              return [];
+            }
+          })(),
+          workspaceApiKeyMeta: loadApiKeyMeta(ensuredWsId),
           auditLogs: localBlob.auditLogs,
           transportMode: 'ssh',
           rateLimits: localBlob.rateLimits,
@@ -1820,6 +1869,14 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
         },
         getAuth(),
       );
+
+      if (oldKey) {
+        try {
+          await reencryptWorkspaceApiKeys(wsId, oldKey, newKey);
+        } catch {
+          // Ignore if no API keys were stored
+        }
+      }
 
       saveLocalWorkspaceSession({
         workspaceId: wsId,
@@ -2503,12 +2560,18 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
           return !srv || srv.connectionType !== 'agent';
         });
         const ephemeralServerSecrets = sshServerIds.length > 0 ? await decryptEphemeralSecretsForServers(sshServerIds) : {};
+        const ephemeralApiKeys = await decryptWorkspaceApiKeys(get().workspaceId, get().recoveryKey);
         const skipNextScheduledRun = Boolean(opts?.skipNextScheduledRun);
         const res = await apiFetch<{ run: RunRecord; summary: WorkflowSummary; skippedScheduledAt?: string | null }>(
           `/api/workflows/${encodeURIComponent(workflowId)}/run`,
           {
             method: 'POST',
-            body: JSON.stringify({ ephemeralServerSecrets, skipNextScheduledRun }),
+            body: JSON.stringify({
+              ephemeralServerSecrets,
+              ephemeralApiKeys: Object.keys(ephemeralApiKeys).length > 0 ? ephemeralApiKeys : undefined,
+              passiveOnly: wf?.settings?.passiveOnly ?? false,
+              skipNextScheduledRun,
+            }),
           },
           getAuth(),
         );
@@ -2687,6 +2750,20 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
       get().setNodesAndEdges(nodes, wf.edges, false);
     },
 
+    resetNodeConfig: (nodeId) => {
+      const wf = get().workflow;
+      if (!wf) return;
+      const target = wf.nodes.find((n) => n.id === nodeId);
+      if (!target) return;
+      const plugin = getNodePlugin(target.data.type);
+      if (!plugin) return;
+      const nodes = wf.nodes.map((n) =>
+        n.id === nodeId ? { ...n, data: { ...n.data, config: structuredClone(plugin.defaultConfig) } } : n,
+      );
+      get().setNodesAndEdges(nodes, wf.edges, true);
+      showToast('info', `Reset "${target.data.label}" options to defaults`);
+    },
+
     updateNodeServer: (nodeId, serverId) => {
       const wf = get().workflow;
       if (!wf) return;
@@ -2798,6 +2875,136 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
       scheduleWorkflowAutosave();
     },
 
+    toggleWorkflowPassiveOnly: () => {
+      const wf = get().workflow;
+      if (!wf) return;
+      const baseSettings = wf.settings ?? createDefaultWorkflowSettings(wf.targetLabel ?? wf.scope.inScope[0] ?? '');
+      const nextPassive = !Boolean(baseSettings.passiveOnly);
+      const nextSettings: WorkflowSettings = {
+        ...baseSettings,
+        passiveOnly: nextPassive,
+      };
+      set({
+        workflow: { ...wf, settings: nextSettings, updatedAt: new Date().toISOString() },
+      });
+      scheduleWorkflowAutosave();
+      showToast(
+        'info',
+        nextPassive
+          ? 'Passive-only mode enabled — active-light and third-party nodes will be skipped on run.'
+          : 'Passive-only mode disabled — all enabled nodes in the workflow will run.',
+      );
+    },
+
+    setWorkspaceApiKey: async (keyId, rawValue) => {
+      const wsId = get().workspaceId;
+      const recKey = get().recoveryKey;
+      if (!wsId || !recKey) {
+        showToast('err', 'Workspace encryption key not initialized.');
+        return;
+      }
+      const nextMeta = await saveWorkspaceApiKey(wsId, recKey, keyId, rawValue);
+      set({ workspaceApiKeyMeta: nextMeta });
+      showToast('ok', rawValue.trim() ? `Encrypted API key "${keyId}" saved in browser vault.` : `Removed API key "${keyId}".`);
+    },
+
+    removeWorkspaceApiKey: async (keyId) => {
+      const wsId = get().workspaceId;
+      const recKey = get().recoveryKey;
+      if (!wsId || !recKey) return;
+      const nextMeta = await deleteWorkspaceApiKey(wsId, recKey, keyId);
+      set({ workspaceApiKeyMeta: nextMeta });
+      showToast('info', `Removed API key "${keyId}".`);
+    },
+
+    saveWorkflowAsCustomTemplate: (tpl) => {
+      const wsId = get().workspaceId ?? 'local';
+      const next = [tpl, ...get().customTemplates.filter((t) => t.id !== tpl.id)];
+      set({ customTemplates: next });
+      try {
+        window.localStorage.setItem(`reconflow.custom-templates.v1:${wsId}`, JSON.stringify(next));
+      } catch {
+        // Ignore storage errors
+      }
+      showToast('ok', `Saved template "${tpl.name}" (targets, servers, and API keys stripped).`);
+    },
+
+    deleteCustomTemplate: (templateId) => {
+      const wsId = get().workspaceId ?? 'local';
+      const next = get().customTemplates.filter((t) => t.id !== templateId);
+      set({ customTemplates: next });
+      try {
+        window.localStorage.setItem(`reconflow.custom-templates.v1:${wsId}`, JSON.stringify(next));
+      } catch {
+        // Ignore storage errors
+      }
+      showToast('info', 'Removed custom template.');
+    },
+
+    createWorkflowFromTemplate: async (tpl, options) => {
+      const created = await get().createWorkflow({
+        name: options.name.trim() || tpl.name,
+        description: tpl.description,
+        targetLabel: options.targets.split(/[\n,;]+/)[0]?.trim() || '',
+        templateId: undefined,
+      });
+      const clonedNodes: WorkflowNodeInstance[] = structuredClone(tpl.nodes).map((n) => {
+        const plugin = getNodePlugin(n.data.type);
+        const nextConfig = { ...(n.data.config ?? {}) };
+        if (n.data.type === 'target' && options.targets.trim()) {
+          nextConfig.targets = options.targets.trim();
+        }
+        return {
+          ...n,
+          data: {
+            ...n.data,
+            serverId: plugin?.requiresServer ? (options.serverId ?? null) : null,
+            config: nextConfig,
+          },
+        };
+      });
+      const clonedEdges = structuredClone(tpl.edges);
+      const nextScope: ScopeConfig = {
+        inScope: options.inScope.length > 0 ? options.inScope : tpl.scope.inScope,
+        outOfScope: options.outOfScope,
+        notes: tpl.scope.notes,
+        authorized: false,
+        authorizedAt: null,
+        authorizedBy: null,
+      };
+      const baseSettings = created.settings ?? createDefaultWorkflowSettings(nextScope.inScope[0] ?? '');
+      const updatedWf: WorkflowGraph = {
+        ...created,
+        name: options.name.trim() || tpl.name,
+        description: tpl.description,
+        targetLabel: options.targets.split(/[\n,;]+/)[0]?.trim() || '',
+        nodes: clonedNodes,
+        edges: clonedEdges,
+        scope: nextScope,
+        stageGroups: tpl.stageGroups ? structuredClone(tpl.stageGroups) : undefined,
+        sourceTemplateId: tpl.id,
+        sourceTemplateVersion: tpl.templateVersion ?? '1.0.0',
+        settings: {
+          ...baseSettings,
+          scopeIn: nextScope.inScope,
+          scopeOut: nextScope.outOfScope,
+          defaultServerId: options.serverId,
+          passiveOnly: Boolean(options.passiveOnly),
+        },
+        updatedAt: new Date().toISOString(),
+      };
+      set({
+        workflow: updatedWf,
+        workflows: [updatedWf, ...get().workflows.filter((w) => w.id !== updatedWf.id)],
+        selectedNodeId: null,
+        past: [],
+        future: [],
+      });
+      scheduleWorkflowAutosave();
+      await get().flushWorkflowAutosaveNow();
+      return updatedWf;
+    },
+
     acknowledgeAuthorization: async () => {
       const wf = get().workflow;
       if (!wf) return;
@@ -2875,6 +3082,7 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
           return !srv || srv.connectionType !== 'agent';
         });
         const ephemeralServerSecrets = sshServerIds.length > 0 ? await decryptEphemeralSecretsForServers(sshServerIds) : {};
+        const ephemeralApiKeys = await decryptWorkspaceApiKeys(get().workspaceId, get().recoveryKey);
         const res = await apiFetch<{ run: RunRecord }>(
           '/api/runs',
           {
@@ -2885,6 +3093,8 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
               targetNodeId: opts?.targetNodeId,
               pinnedInput: opts?.pinnedInput,
               ephemeralServerSecrets,
+              ephemeralApiKeys: Object.keys(ephemeralApiKeys).length > 0 ? ephemeralApiKeys : undefined,
+              passiveOnly: latestWf.settings?.passiveOnly ?? false,
             }),
           },
           getAuth(),

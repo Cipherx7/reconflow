@@ -8,9 +8,10 @@
  *   3. DirectTransport (experimental, feature-flagged off — browser-to-agent direct HTTPS/WSS with auto-detect)
  */
 
-import type {
-  AllowlistedTool,
-  SignedAgentJob,
+import {
+  ALLOWLISTED_TOOLS,
+  type AllowlistedTool,
+  type SignedAgentJob,
 } from '../../packages/core/agentProtocol';
 import type {
   ConnectionProbeReport,
@@ -299,14 +300,5 @@ export async function probeDirectAgentEndpoint(
 }
 
 export function mapToolBinaryToAllowlisted(binary: string): AllowlistedTool | null {
-  const allowed: Record<string, AllowlistedTool> = {
-    subfinder: 'subfinder',
-    amass: 'amass',
-    gau: 'gau',
-    nuclei: 'nuclei',
-    dnsrecon: 'dnsrecon',
-    httpx: 'httpx',
-    theHarvester: 'theHarvester',
-  };
-  return allowed[binary] ?? null;
+  return (ALLOWLISTED_TOOLS as readonly string[]).includes(binary) ? (binary as AllowlistedTool) : null;
 }

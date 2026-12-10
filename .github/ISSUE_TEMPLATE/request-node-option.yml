@@ -1,0 +1,51 @@
+name: Request a Recon Node Option
+description: Request adding a safe, recon-only CLI flag or option to an existing ReconFlow node manifest.
+title: "[Node Option] <tool>: <option name>"
+labels: ["enhancement", "node-manifest"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ReconFlow never accepts free-form shell flags for safety. Use this form to request a typed, allowlisted option in a node manifest (`packages/nodes/<tool>.ts`).
+  - type: input
+    id: node_id
+    attributes:
+      label: Node ID
+      description: The ReconFlow node ID (e.g. `httpx`, `subfinder`, `naabu`, `katana`).
+      placeholder: httpx
+    validations:
+      required: true
+  - type: input
+    id: flag
+    attributes:
+      label: Official CLI Flag
+      description: Exact flag name from the tool's official README or `--help` output.
+      placeholder: "-tls-grab"
+    validations:
+      required: true
+  - type: input
+    id: doc_link
+    attributes:
+      label: Official Documentation Link
+      description: Link to the upstream tool README or release notes documenting this flag.
+      placeholder: "https://github.com/projectdiscovery/httpx"
+    validations:
+      required: true
+  - type: dropdown
+    id: risk_class
+    attributes:
+      label: Risk Classification
+      description: Does enabling this flag send passive, active-light, or third-party traffic?
+      options:
+        - Passive
+        - Active-light
+        - Third-party (requires opt-in)
+    validations:
+      required: true
+  - type: textarea
+    id: rationale
+    attributes:
+      label: Recon Use Case & Validation Bounds
+      description: Describe how this option helps authorized recon and what safe min/max bounds or enum values should apply.
+    validations:
+      required: true

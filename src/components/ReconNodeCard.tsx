@@ -5,11 +5,13 @@ import { isJsNodeValidated } from '../shared/dag';
 import { getNodePlugin } from '../shared/nodes';
 import type { WorkflowNodeData } from '../shared/types';
 import { useReconStore } from '../store/useReconStore';
+import { RiskBadge } from './RiskBadge';
 
 function ReconNodeCardInner({ id, data, selected }: NodeProps) {
   const nodeData = data as unknown as WorkflowNodeData;
   const plugin = getNodePlugin(nodeData.type);
   const runNode = useReconStore((s) => s.activeRun?.nodeResults[id]);
+  const passiveOnly = useReconStore((s) => Boolean(s.workflow?.settings?.passiveOnly));
   const server = useReconStore((s) =>
     nodeData.serverId ? (s.servers.find((srv) => srv.id === nodeData.serverId) ?? null) : null,
   );
@@ -30,6 +32,8 @@ function ReconNodeCardInner({ id, data, selected }: NodeProps) {
   const jsValid = !isJsNode || jsValidation?.status === 'valid';
   const jsState = jsValidation ? jsValidation.status : 'valid';
   const malformedCount = runNode?.malformedLines ?? 0;
+  const riskClass = plugin?.riskClass ?? 'passive';
+  const willBeSkippedByPassive = passiveOnly && riskClass !== 'passive';
 
   const statusDotClass =
     status === 'running' || status === 'installing'
@@ -38,9 +42,11 @@ function ReconNodeCardInner({ id, data, selected }: NodeProps) {
         ? 'bg-[var(--rf-ok)]'
         : status === 'failed'
           ? 'bg-[var(--rf-bad)]'
-          : status === 'stopped'
+          : status === 'skipped'
             ? 'bg-[var(--rf-mut)]'
-            : 'bg-[var(--rf-line)]';
+            : status === 'stopped'
+              ? 'bg-[var(--rf-mut)]'
+              : 'bg-[var(--rf-line)]';
 
   const statusText =
     status === 'installing'
@@ -49,9 +55,11 @@ function ReconNodeCardInner({ id, data, selected }: NodeProps) {
         ? 'running'
         : status === 'done'
           ? `${runNode?.itemCount ?? 0} items`
-          : status === 'failed'
-            ? 'failed'
-            : null;
+          : status === 'skipped'
+            ? 'skipped'
+            : status === 'failed'
+              ? 'failed'
+              : null;
 
   const inputs = plugin?.inputs ?? [];
   const outputs = plugin?.outputs ?? [];
@@ -59,7 +67,9 @@ function ReconNodeCardInner({ id, data, selected }: NodeProps) {
   return (
     <div
       data-testid={`recon-node-${id}`}
-      className={`w-[214px] rounded-lg border bg-[var(--rf-panel)] transition-shadow select-none ${
+      className={`w-[224px] rounded-lg border bg-[var(--rf-panel)] transition-shadow select-none ${
+        willBeSkippedByPassive ? 'opacity-65 border-dashed' : ''
+      } ${
         selected
           ? 'border-[var(--rf-accent)] ring-2 ring-[var(--rf-accent)]/30'
           : isJsNode && !jsValid
@@ -92,11 +102,14 @@ function ReconNodeCardInner({ id, data, selected }: NodeProps) {
       ))}
 
       {/* Header Row */}
-      <div className="px-2.5 pt-2 pb-1 flex items-center justify-between gap-2">
-        <span className="font-mono text-[10px] tracking-wider uppercase text-[var(--rf-mut)]">
-          {plugin?.category ?? 'Node'}
-        </span>
-        <div className="flex items-center gap-1.5">
+      <div className="px-2.5 pt-2 pb-1 flex items-center justify-between gap-1.5">
+        <div className="flex items-center gap-1.5 min-w-0">
+          <span className="font-mono text-[9.5px] tracking-wider uppercase text-[var(--rf-mut)] truncate">
+            {plugin?.paletteCategory ?? plugin?.category ?? 'Node'}
+          </span>
+          <RiskBadge riskClass={riskClass} compact />
+        </div>
+        <div className="flex items-center gap-1.5 shrink-0">
           {statusText && (
             <span
               className={`font-mono text-[10px] tabular-nums ${
@@ -104,7 +117,9 @@ function ReconNodeCardInner({ id, data, selected }: NodeProps) {
                   ? 'text-[var(--rf-bad)]'
                   : status === 'done'
                     ? 'text-[var(--rf-ok)]'
-                    : 'text-[var(--rf-warn)]'
+                    : status === 'skipped'
+                      ? 'text-[var(--rf-mut)]'
+                      : 'text-[var(--rf-warn)]'
               }`}
             >
               {statusText}
@@ -123,6 +138,15 @@ function ReconNodeCardInner({ id, data, selected }: NodeProps) {
       <div className="px-2.5 pt-0.5 pb-2 text-[11.5px] text-[var(--rf-mut)] truncate" title={summary}>
         {summary}
       </div>
+
+      {/* Passive-only skip notice */}
+      {(runNode?.skippedReason || willBeSkippedByPassive) && (
+        <div className="px-2.5 pb-2">
+          <div className="inline-flex items-center gap-1 max-w-full font-mono text-[10px] px-1.5 py-0.5 rounded border border-[var(--rf-line)] text-[var(--rf-mut)] bg-[var(--rf-bg)] truncate">
+            {runNode?.skippedReason ?? 'Skipped in Passive-only mode'}
+          </div>
+        </div>
+      )}
 
       {/* JavaScript Validation Warning Badge */}
       {isJsNode && !jsValid && (
@@ -145,7 +169,7 @@ function ReconNodeCardInner({ id, data, selected }: NodeProps) {
       {malformedCount > 0 && (
         <div className="px-2.5 pb-2">
           <div className="inline-flex items-center gap-1 font-mono text-[10.5px] px-1.5 py-0.5 rounded border border-[var(--rf-warn)]/60 text-[var(--rf-warn)] bg-[var(--rf-warn)]/10">
-            {malformedCount} malformed skipped
+            {malformedCount} parse error{malformedCount === 1 ? '' : 's'}
           </div>
         </div>
       )}

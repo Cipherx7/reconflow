@@ -25,12 +25,20 @@ const KNOWN_NODE_META: Record<string, { label: string; toolBinary?: string }> = 
  * by JavaScript transform nodes.
  */
 export const ItemEnvelopeTypeSchema = z.enum([
+  'domain',
   'subdomain',
   'url',
+  'endpoint',
+  'param',
+  'port',
+  'tech',
   'dns_record',
   'email',
   'host',
   'finding',
+  'secret',
+  'screenshot',
+  'asn',
 ]);
 
 export type ItemEnvelopeType = z.infer<typeof ItemEnvelopeTypeSchema>;

@@ -1,0 +1,94 @@
+name: ReconFlow Tool Recipes & Safety CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'packages/nodes/**'
+      - 'templates/**'
+      - 'apps/agent/**'
+      - 'src/shared/**'
+      - '.github/workflows/tool-recipes-ci.yml'
+  pull_request:
+    paths:
+      - 'packages/nodes/**'
+      - 'templates/**'
+      - 'apps/agent/**'
+      - 'src/shared/**'
+
+jobs:
+  unit-and-safety-checks:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+      - run: npm ci
+      - name: TypeScript typecheck & build
+        run: npm run lint && npm run build
+      - name: Run full test suite (manifests, parsers, safety, templates)
+        run: npm test
+      - name: Secret leakage static check
+        run: npm run check:secrets
+      - name: Verify generated docs are up to date
+        run: |
+          npx tsx scripts/generate-docs.mjs
+          git diff --exit-code docs/ apps/landing/src/generatedCatalog.ts
+
+  go-agent-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+      - name: Go agent allowlist & unit tests
+        working-directory: apps/agent
+        run: go test -v ./...
+
+  install-recipes-matrix:
+    needs: [unit-and-safety-checks, go-agent-tests]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+        arch: [amd64, arm64]
+        exclude:
+          # Standard GitHub-hosted ARM runners use ubuntu-24.04-arm
+          - os: ubuntu-22.04
+            arch: arm64
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+      - name: Install system build prerequisites
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libpcap-dev perl nmap git curl unzip
+      - name: Verify Go tool install recipes & probe --help flags
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/go/bin:$PATH"
+          for spec in \
+            "subfinder:github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest" \
+            "dnsx:github.com/projectdiscovery/dnsx/cmd/dnsx@latest" \
+            "httpx:github.com/projectdiscovery/httpx/cmd/httpx@latest" \
+            "assetfinder:github.com/tomnomnom/assetfinder@latest" \
+            "waybackurls:github.com/tomnomnom/waybackurls@latest" \
+            "gf:github.com/tomnomnom/gf@latest" \
+            "unfurl:github.com/tomnomnom/unfurl@latest" \
+            "subjs:github.com/lc/subjs@latest" \
+            "naabu:github.com/projectdiscovery/naabu/v2/cmd/naabu@latest" \
+            "s3scanner:github.com/sa7mon/s3scanner@latest"; do
+            name="${spec%%:*}"
+            pkg="${spec#*:}"
+            echo "::group::Install & probe ${name}"
+            go install -v "$pkg"
+            command -v "$name"
+            ("$name" --help 2>&1 || "$name" -h 2>&1 || true) | head -n 20
+            echo "::endgroup::"
+          done

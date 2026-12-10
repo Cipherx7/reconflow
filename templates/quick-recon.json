@@ -1,0 +1,42 @@
+{
+  "schemaVersion": 1,
+  "templateVersion": "1.0.0",
+  "id": "quick-recon",
+  "name": "Quick Recon",
+  "description": "Fast first-pass asset discovery and live web probing: subfinder + crt.sh merged, probed with httpx, and exported as an Attack Surface Map.",
+  "category": "Starter",
+  "difficulty": "beginner",
+  "estimatedTime": "1–3 min",
+  "riskSummary": "active-light",
+  "stages": ["Asset Discovery", "Probing & Fingerprinting", "Attack Surface Map"],
+  "requiredTools": ["subfinder", "httpx"],
+  "requiredApiKeys": [],
+  "parameters": [
+    { "key": "targets", "label": "Target domain(s)", "description": "Root domain(s) to enumerate.", "required": true, "defaultValue": "example.com" }
+  ],
+  "notes": "Ideal for rapid triage. crt.sh runs via built-in HTTPS without requiring a binary.",
+  "scope": {
+    "inScope": ["*.example.com", "example.com"],
+    "outOfScope": [],
+    "notes": "Authorized reconnaissance only.",
+    "authorized": false,
+    "authorizedAt": null,
+    "authorizedBy": null
+  },
+  "nodes": [
+    { "id": "q1", "type": "reconNode", "position": { "x": 40, "y": 140 }, "data": { "type": "target", "label": "Target", "serverId": null, "config": { "targets": "example.com", "deduplicate": true } } },
+    { "id": "q2", "type": "reconNode", "position": { "x": 300, "y": 60 }, "data": { "type": "subfinder", "label": "Subfinder", "serverId": null, "config": { "rateLimit": 50, "timeoutSec": 120 } } },
+    { "id": "q3", "type": "reconNode", "position": { "x": 300, "y": 220 }, "data": { "type": "crtsh", "label": "crt.sh CT Logs", "serverId": null, "config": { "stripWildcards": true, "timeoutSec": 45 } } },
+    { "id": "q4", "type": "reconNode", "position": { "x": 580, "y": 140 }, "data": { "type": "merge", "label": "Merge & Dedupe", "serverId": null, "config": { "dedupeBy": "key", "normalizeLowercase": true, "stripTrailingDot": true, "stripWildcardPrefix": true, "trackSources": true } } },
+    { "id": "q5", "type": "reconNode", "position": { "x": 860, "y": 140 }, "data": { "type": "httpx", "label": "HTTPX Probe", "serverId": null, "config": { "threads": 30, "statusCode": true, "title": true, "techDetect": true, "followRedirects": true } } },
+    { "id": "q6", "type": "reconNode", "position": { "x": 1140, "y": 140 }, "data": { "type": "export", "label": "Attack Surface Map", "serverId": null, "config": { "format": "attack_surface_map", "filename": "quick-recon-map" } } }
+  ],
+  "edges": [
+    { "id": "eq-1", "source": "q1", "sourceHandle": "out", "target": "q2", "targetHandle": "in" },
+    { "id": "eq-2", "source": "q1", "sourceHandle": "out", "target": "q3", "targetHandle": "in" },
+    { "id": "eq-3", "source": "q2", "sourceHandle": "out", "target": "q4", "targetHandle": "in" },
+    { "id": "eq-4", "source": "q3", "sourceHandle": "out", "target": "q4", "targetHandle": "in" },
+    { "id": "eq-5", "source": "q4", "sourceHandle": "out", "target": "q5", "targetHandle": "in" },
+    { "id": "eq-6", "source": "q5", "sourceHandle": "out", "target": "q6", "targetHandle": "in" }
+  ]
+}

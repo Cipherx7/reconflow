@@ -24,13 +24,14 @@ import (
 )
 
 type ToolStatus struct {
-	Installed          bool   `json:"installed"`
-	Version            string `json:"version,omitempty"`
-	Path               string `json:"path,omitempty"`
-	Scope              string `json:"scope,omitempty"`
-	ManagedByReconFlow bool   `json:"managedByReconFlow,omitempty"`
-	InstalledAt        string `json:"installedAt,omitempty"`
-	CheckedAt          string `json:"checkedAt"`
+	Installed          bool     `json:"installed"`
+	Version            string   `json:"version,omitempty"`
+	Path               string   `json:"path,omitempty"`
+	Scope              string   `json:"scope,omitempty"`
+	ManagedByReconFlow bool     `json:"managedByReconFlow,omitempty"`
+	InstalledAt        string   `json:"installedAt,omitempty"`
+	CheckedAt          string   `json:"checkedAt"`
+	SupportedFlags     []string `json:"supportedFlags,omitempty"`
 }
 
 type manifestEntry struct {
@@ -46,13 +47,42 @@ type agentManifest struct {
 	Tools         map[string]manifestEntry `json:"tools"`
 }
 
-// Official 2026 install recipes (no shell injection; fixed allowlisted Go/uv commands only).
+// Official verified install recipes (no shell injection; fixed allowlisted Go/uv/apt commands only).
+// Verified against official upstream READMEs on 2026-12-09.
 var GoToolPackages = map[string]string{
-	"subfinder": "github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest",
-	"nuclei":    "github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest",
-	"httpx":     "github.com/projectdiscovery/httpx/cmd/httpx@latest",
-	"gau":       "github.com/lc/gau/v2/cmd/gau@latest",
-	"amass":     "github.com/owasp-amass/amass/v5/cmd/amass@main",
+	"subfinder":    "github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest",
+	"nuclei":       "github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest",
+	"httpx":        "github.com/projectdiscovery/httpx/cmd/httpx@latest",
+	"gau":          "github.com/lc/gau/v2/cmd/gau@latest",
+	"amass":        "github.com/owasp-amass/amass/v5/cmd/amass@main",
+	"dnsx":         "github.com/projectdiscovery/dnsx/cmd/dnsx@latest",
+	"assetfinder":  "github.com/tomnomnom/assetfinder@latest",
+	"chaos":        "github.com/projectdiscovery/chaos-client/cmd/chaos@latest",
+	"waybackurls":  "github.com/tomnomnom/waybackurls@latest",
+	"katana":       "github.com/projectdiscovery/katana/cmd/katana@latest",
+	"gf":           "github.com/tomnomnom/gf@latest",
+	"unfurl":       "github.com/tomnomnom/unfurl@latest",
+	"subjs":        "github.com/lc/subjs@latest",
+	"getJS":        "github.com/003random/getJS/v2@latest",
+	"webanalyze":   "github.com/rverton/webanalyze/cmd/webanalyze@latest",
+	"naabu":        "github.com/projectdiscovery/naabu/v2/cmd/naabu@latest",
+	"gowitness":    "github.com/sensepost/gowitness@latest",
+	"subzy":        "github.com/PentestPad/subzy@latest",
+	"socialhunter": "github.com/utkusen/socialhunter@latest",
+	"s3scanner":    "github.com/sa7mon/s3scanner@latest",
+}
+
+// Python PyPI tools installed cleanly in isolated per-tool uv virtualenvs.
+var UvPipTools = map[string]struct {
+	Package string
+	Entry   string
+}{
+	"bbot":        {Package: "bbot", Entry: "bbot"},
+	"waymore":     {Package: "waymore", Entry: "waymore"},
+	"uro":         {Package: "uro", Entry: "uro"},
+	"arjun":       {Package: "arjun", Entry: "arjun"},
+	"wafw00f":     {Package: "wafw00f", Entry: "wafw00f"},
+	"paramspider": {Package: "git+https://github.com/devanshbatham/ParamSpider.git", Entry: "paramspider"},
 }
 
 var UvRepoTools = map[string]struct {
@@ -61,6 +91,26 @@ var UvRepoTools = map[string]struct {
 }{
 	"dnsrecon":     {Repo: "https://github.com/darkoperator/dnsrecon.git", Entry: "dnsrecon"},
 	"theHarvester": {Repo: "https://github.com/laramies/theHarvester.git", Entry: "theHarvester"},
+}
+
+// Script-based git repositories wrapped in isolated venv/perl launchers.
+var ScriptRepoTools = map[string]struct {
+	Repo       string
+	ScriptPath string
+	Runtime    string // "python" or "perl"
+}{
+	"linkfinder":   {Repo: "https://github.com/GerbenJavado/LinkFinder.git", ScriptPath: "linkfinder.py", Runtime: "python"},
+	"secretfinder": {Repo: "https://github.com/m4ll0k/SecretFinder.git", ScriptPath: "SecretFinder.py", Runtime: "python"},
+	"cloud_enum":   {Repo: "https://github.com/initstring/cloud_enum.git", ScriptPath: "cloud_enum.py", Runtime: "python"},
+	"nikto":        {Repo: "https://github.com/sullo/nikto.git", ScriptPath: "program/nikto.pl", Runtime: "perl"},
+}
+
+var AllDetectableTools = []string{
+	"subfinder", "amass", "gau", "nuclei", "dnsrecon", "httpx", "theHarvester",
+	"dnsx", "assetfinder", "chaos", "bbot", "waybackurls", "waymore", "paramspider",
+	"katana", "uro", "gf", "unfurl", "arjun", "subjs", "getJS", "linkfinder",
+	"secretfinder", "webanalyze", "wafw00f", "naabu", "nmap", "gowitness",
+	"subzy", "socialhunter", "nikto", "cloud_enum", "s3scanner",
 }
 
 // ClassifyToolScope classifies a tool binary path into "system", "user", or "legacy".
@@ -104,10 +154,42 @@ func saveManifest(stateDir string, m agentManifest) {
 	}
 }
 
-// DetectTools checks all allowlisted recon tools on standard PATH (with legacy fallback)
-// and verifies httpx is ProjectDiscovery's (not Python's).
+var helpFlagTokenRe = regexp.MustCompile(`(?:^|[\s,(])(--?[a-zA-Z][a-zA-Z0-9_-]{0,40})\b`)
+
+func probeSupportedFlags(binPath string) []string {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, binPath, "--help")
+	cmd.Env = append(os.Environ(), "NO_COLOR=1")
+	out, _ := cmd.CombinedOutput()
+	if len(out) < 32 {
+		ctx2, cancel2 := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel2()
+		cmd2 := exec.CommandContext(ctx2, binPath, "-h")
+		cmd2.Env = append(os.Environ(), "NO_COLOR=1")
+		out2, _ := cmd2.CombinedOutput()
+		if len(out2) > len(out) {
+			out = out2
+		}
+	}
+	seen := map[string]bool{}
+	var flags []string
+	for _, m := range helpFlagTokenRe.FindAllStringSubmatch(string(out), -1) {
+		if len(m) > 1 && !seen[m[1]] {
+			seen[m[1]] = true
+			flags = append(flags, m[1])
+			if len(flags) >= 200 {
+				break
+			}
+		}
+	}
+	return flags
+}
+
+// DetectTools checks all allowlisted recon tools on standard PATH (with legacy fallback),
+// verifies httpx is ProjectDiscovery's (not Python's), and collects B3 supported flags.
 func DetectTools(execMgr *executor.Executor, stateDir string) map[string]ToolStatus {
-	tools := []string{"subfinder", "amass", "gau", "nuclei", "dnsrecon", "httpx", "theHarvester"}
+	tools := AllDetectableTools
 	out := make(map[string]ToolStatus, len(tools))
 	now := time.Now().UTC().Format(time.RFC3339)
 	manifest := loadManifest(stateDir)
@@ -144,6 +226,7 @@ func DetectTools(execMgr *executor.Executor, stateDir string) map[string]ToolSta
 			ManagedByReconFlow: meta.ManagedByReconFlow,
 			InstalledAt:        meta.InstalledAt,
 			CheckedAt:          now,
+			SupportedFlags:     probeSupportedFlags(binPath),
 		}
 	}
 	return out
@@ -385,6 +468,90 @@ func InstallTool(ctx context.Context, cfg *config.Config, tool string, forceRein
 		verifyPostInstallEnvironment(ctx, tool, launcherPath, "user", home, onLog)
 		recordManagedTool(stateDir, tool, launcherPath, "user")
 		return nil
+	}
+
+	if spec, ok := UvPipTools[tool]; ok {
+		uvBin := findUvBinary(home)
+		if uvBin == "" {
+			if onLog != nil {
+				onLog("stdout", "uv not found — installing official uv binary into "+localBinDir+"...")
+			}
+			installedUv, err := installUvToUserLocal(ctx, localBinDir, onLog)
+			if err != nil {
+				return fmt.Errorf("uv install into ~/.local/bin failed: %w", err)
+			}
+			uvBin = installedUv
+		}
+		toolDir := filepath.Join(localShareDir, tool)
+		venvDir := filepath.Join(toolDir, ".venv")
+		_ = os.MkdirAll(toolDir, 0o755)
+		venvCmd := exec.CommandContext(ctx, uvBin, "venv", "--clear", venvDir)
+		if err := runStreamingCommand(ctx, venvCmd, onLog); err != nil {
+			return fmt.Errorf("uv venv %s failed: %w", tool, err)
+		}
+		pipCmd := exec.CommandContext(ctx, uvBin, "pip", "install", "--python", filepath.Join(venvDir, "bin", "python"), spec.Package)
+		if err := runStreamingCommand(ctx, pipCmd, onLog); err != nil {
+			return fmt.Errorf("uv pip install %s failed: %w", tool, err)
+		}
+		launcherPath := filepath.Join(localBinDir, tool)
+		launcherScript := fmt.Sprintf("#!/bin/sh\nexec \"%s/bin/%s\" \"$@\"\n", venvDir, spec.Entry)
+		if err := os.WriteFile(launcherPath, []byte(launcherScript), 0o755); err != nil {
+			return fmt.Errorf("write launcher %s: %w", launcherPath, err)
+		}
+		verifyPostInstallEnvironment(ctx, tool, launcherPath, "user", home, onLog)
+		recordManagedTool(stateDir, tool, launcherPath, "user")
+		return nil
+	}
+
+	if spec, ok := ScriptRepoTools[tool]; ok {
+		repoDir := filepath.Join(localShareDir, tool)
+		if _, err := os.Stat(filepath.Join(repoDir, ".git")); err == nil {
+			gitCmd := exec.CommandContext(ctx, "git", "-C", repoDir, "pull", "--ff-only")
+			if err := runStreamingCommand(ctx, gitCmd, onLog); err != nil {
+				return fmt.Errorf("git pull %s failed: %w", tool, err)
+			}
+		} else {
+			_ = os.RemoveAll(repoDir)
+			gitCmd := exec.CommandContext(ctx, "git", "clone", "--depth", "1", spec.Repo, repoDir)
+			if err := runStreamingCommand(ctx, gitCmd, onLog); err != nil {
+				return fmt.Errorf("git clone %s failed: %w", tool, err)
+			}
+		}
+		launcherPath := filepath.Join(localBinDir, tool)
+		var launcherScript string
+		if spec.Runtime == "python" {
+			uvBin := findUvBinary(home)
+			if uvBin == "" {
+				installedUv, err := installUvToUserLocal(ctx, localBinDir, onLog)
+				if err != nil {
+					return fmt.Errorf("uv install into ~/.local/bin failed: %w", err)
+				}
+				uvBin = installedUv
+			}
+			venvDir := filepath.Join(repoDir, ".venv")
+			if err := runStreamingCommand(ctx, exec.CommandContext(ctx, uvBin, "venv", "--clear", venvDir), onLog); err != nil {
+				return fmt.Errorf("uv venv %s failed: %w", tool, err)
+			}
+			reqFile := filepath.Join(repoDir, "requirements.txt")
+			if _, err := os.Stat(reqFile); err == nil {
+				if err := runStreamingCommand(ctx, exec.CommandContext(ctx, uvBin, "pip", "install", "--python", filepath.Join(venvDir, "bin", "python"), "-r", reqFile), onLog); err != nil {
+					return fmt.Errorf("uv pip install requirements %s failed: %w", tool, err)
+				}
+			}
+			launcherScript = fmt.Sprintf("#!/bin/sh\nexec \"%s/bin/python\" \"%s/%s\" \"$@\"\n", venvDir, repoDir, spec.ScriptPath)
+		} else {
+			launcherScript = fmt.Sprintf("#!/bin/sh\nexec perl \"%s/%s\" \"$@\"\n", repoDir, spec.ScriptPath)
+		}
+		if err := os.WriteFile(launcherPath, []byte(launcherScript), 0o755); err != nil {
+			return fmt.Errorf("write launcher %s: %w", launcherPath, err)
+		}
+		verifyPostInstallEnvironment(ctx, tool, launcherPath, "user", home, onLog)
+		recordManagedTool(stateDir, tool, launcherPath, "user")
+		return nil
+	}
+
+	if tool == "nmap" {
+		return fmt.Errorf("nmap requires a system package install (e.g. sudo apt-get install -y nmap) or running the agent in allow-installs mode with install-helper")
 	}
 
 	return fmt.Errorf("no install recipe for tool %q", tool)
@@ -1015,6 +1182,31 @@ func runPreInstallDependencyCheck(stateDir, tool string, onLog func(stream, line
 		} else {
 			logLine("stderr", "  [FAIL] git: missing (required to clone "+tool+")")
 			return fmt.Errorf("dependency check failed for %s: git is not installed", tool)
+		}
+	} else if _, isUvPip := UvPipTools[tool]; isUvPip {
+		if uvBin := findUvBinary(home); uvBin != "" {
+			info := probeDepInfo(uvBin, "--version")
+			logLine("stdout", fmt.Sprintf("  [OK]   uv: %s (%s)", info["version"], uvBin))
+		} else if canUseSystemHelper() {
+			logLine("stdout", "  [AUTO] uv: not found — install-helper will install uv into /usr/local/bin")
+		} else {
+			logLine("stdout", "  [AUTO] uv: not found — will install uv into ~/.local/bin")
+		}
+	} else if spec, isScript := ScriptRepoTools[tool]; isScript {
+		if gitBin, err := exec.LookPath("git"); err == nil {
+			info := probeDepInfo(gitBin, "--version")
+			logLine("stdout", fmt.Sprintf("  [OK]   git: %s (%s)", info["version"], gitBin))
+		} else {
+			logLine("stderr", "  [FAIL] git: missing (required to clone "+tool+")")
+			return fmt.Errorf("dependency check failed for %s: git is not installed", tool)
+		}
+		if spec.Runtime == "perl" {
+			if perlBin, err := exec.LookPath("perl"); err == nil {
+				logLine("stdout", fmt.Sprintf("  [OK]   perl: %s", perlBin))
+			} else {
+				logLine("stderr", "  [FAIL] perl: missing (required for "+tool+")")
+				return fmt.Errorf("dependency check failed for %s: perl is not installed", tool)
+			}
 		}
 	}
 

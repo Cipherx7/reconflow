@@ -245,7 +245,21 @@ export const WorkflowSettingsSchema = z.object({
   authorizedAckAt: z.string().nullable().default(null),
   authorizedAckBy: z.string().nullable().default(null),
   defaultServerId: z.string().nullable().default(null),
+  passiveOnly: z.boolean().optional().default(false),
 });
+
+export const StageGroupSchema = z.object({
+  id: z.string().min(1).max(64),
+  label: z.string().min(1).max(120),
+  stageNumber: z.number().int().min(1).max(20),
+  color: z.string().min(1).max(32),
+  x: z.number(),
+  y: z.number(),
+  width: z.number().min(80),
+  height: z.number().min(80),
+});
+
+export const EphemeralApiKeysSchema = z.record(z.string().min(1).max(64), z.string().max(4096));
 
 export const CreateWorkflowSchema = z.object({
   name: z.string().min(1, 'Workflow name is required').max(120),
@@ -290,6 +304,9 @@ export const WorkflowGraphSchema = z.object({
   scope: ScopeConfigSchema,
   settings: WorkflowSettingsSchema.optional(),
   scheduleCron: z.string().nullable().optional(),
+  stageGroups: z.array(StageGroupSchema).max(20).optional(),
+  sourceTemplateId: z.string().max(120).nullable().optional(),
+  sourceTemplateVersion: z.string().max(32).nullable().optional(),
   createdAt: z.string().optional(),
   updatedAt: z.string(),
   archivedAt: z.string().nullable().optional(),

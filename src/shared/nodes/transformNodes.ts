@@ -161,40 +161,239 @@ function evaluateCondition(item: ReconItem, field: string, operator: string, pat
   }
 }
 
-export function applyFilterConfig(items: ReconItem[], cfg: FilterCfg): ReconItem[] {
-  return items.filter((item) => {
-    const first = evaluateCondition(item, cfg.field, cfg.operator, cfg.pattern);
-    let matched = first;
-    if (cfg.secondField !== 'none' && cfg.secondPattern.trim()) {
-      const second = evaluateCondition(item, cfg.secondField, cfg.secondOperator, cfg.secondPattern);
-      matched = cfg.combinator === 'AND' ? first && second : first || second;
+export function applyFilterConfig(
+  items: ReconItem[],
+  cfg: Partial<FilterCfg> & {
+    includeRegex?: string;
+    excludeRegex?: string;
+    keywords?: string;
+    statusCodes?: string;
+    cdnFilter?: string;
+    techContains?: string;
+    paramClassEquals?: string;
+    minSeverity?: string;
+    onlyJs?: boolean;
+    onlyWithParams?: boolean;
+  },
+): ReconItem[] {
+  const hasPartDPredicates = Boolean(
+    cfg.includeRegex ||
+      cfg.excludeRegex ||
+      cfg.keywords ||
+      cfg.statusCodes ||
+      (cfg.cdnFilter && cfg.cdnFilter !== 'any') ||
+      cfg.techContains ||
+      cfg.paramClassEquals ||
+      (cfg.minSeverity && cfg.minSeverity !== 'any') ||
+      cfg.onlyJs ||
+      cfg.onlyWithParams,
+  );
+
+  // Legacy mode when operator/pattern are explicitly supplied without Part D fields
+  if (!hasPartDPredicates && cfg.pattern && cfg.operator) {
+    return items.filter((item) => {
+      const first = evaluateCondition(item, cfg.field ?? 'value', cfg.operator!, cfg.pattern!);
+      let matched = first;
+      if (cfg.secondField && cfg.secondField !== 'none' && cfg.secondPattern?.trim()) {
+        const second = evaluateCondition(item, cfg.secondField, cfg.secondOperator ?? 'contains', cfg.secondPattern);
+        matched = (cfg.combinator ?? 'AND') === 'AND' ? first && second : first || second;
+      }
+      return (cfg.action ?? 'keep') === 'keep' ? matched : !matched;
+    });
+  }
+
+  let incRe: RegExp | null = null;
+  let excRe: RegExp | null = null;
+  if (cfg.includeRegex?.trim()) {
+    try {
+      incRe = new RegExp(cfg.includeRegex.trim(), 'i');
+    } catch {
+      incRe = null;
     }
-    return cfg.action === 'keep' ? matched : !matched;
+  }
+  if (cfg.excludeRegex?.trim()) {
+    try {
+      excRe = new RegExp(cfg.excludeRegex.trim(), 'i');
+    } catch {
+      excRe = null;
+    }
+  }
+
+  const keywords = String(cfg.keywords ?? '')
+    .split(',')
+    .map((k) => k.trim().toLowerCase())
+    .filter(Boolean);
+  const statusSet = new Set(
+    String(cfg.statusCodes ?? '')
+      .split(',')
+      .map((s) => Number(s.trim()))
+      .filter((n) => Number.isFinite(n) && n > 0),
+  );
+  const techTerms = String(cfg.techContains ?? '')
+    .split(',')
+    .map((t) => t.trim().toLowerCase())
+    .filter(Boolean);
+  const paramClasses = new Set(
+    String(cfg.paramClassEquals ?? '')
+      .split(',')
+      .map((p) => p.trim().toLowerCase())
+      .filter(Boolean),
+  );
+
+  const extractFieldText = (item: ReconItem, f: string): string => {
+    switch (f) {
+      case 'title':
+        return String(item.metadata?.title ?? item.meta?.title ?? '');
+      case 'tech':
+        return [...(item.metadata?.tech ?? []), ...((item.meta?.technologies as string[] | undefined) ?? [])].join(' ');
+      case 'path':
+        return String(item.meta?.path ?? item.value);
+      case 'source':
+        return item.sources.join(' ');
+      case 'any':
+        return `${item.value} ${String(item.metadata?.title ?? '')} ${(item.metadata?.tech ?? []).join(' ')} ${JSON.stringify(item.meta ?? {})}`;
+      case 'url':
+      case 'value':
+      default:
+        return item.value;
+    }
+  };
+
+  return items.filter((item) => {
+    const targetText = extractFieldText(item, cfg.field ?? 'value');
+    if (incRe && !incRe.test(targetText)) return false;
+    if (excRe && excRe.test(targetText)) return false;
+    if (keywords.length > 0) {
+      const hay = `${item.value} ${String(item.metadata?.title ?? '')}`.toLowerCase();
+      if (!keywords.some((kw) => hay.includes(kw))) return false;
+    }
+    if (statusSet.size > 0) {
+      const sc = Number(item.metadata?.statusCode ?? item.meta?.statusCode ?? 0);
+      if (!statusSet.has(sc)) return false;
+    }
+    if (cfg.cdnFilter && cfg.cdnFilter !== 'any') {
+      const isCdn = Boolean(item.metadata?.httpx?.cdn ?? item.meta?.cdn);
+      if (cfg.cdnFilter === 'cdn_only' && !isCdn) return false;
+      if (cfg.cdnFilter === 'non_cdn_only' && isCdn) return false;
+    }
+    if (techTerms.length > 0) {
+      const techHay = [
+        ...(item.metadata?.tech ?? []),
+        ...(item.metadata?.httpx?.tech ?? []),
+        ...((item.meta?.technologies as string[] | undefined) ?? []),
+        String(item.meta?.waf ?? ''),
+      ]
+        .join(' ')
+        .toLowerCase();
+      if (!techTerms.some((t) => techHay.includes(t))) return false;
+    }
+    if (paramClasses.size > 0) {
+      const pc = String(item.meta?.paramClass ?? '').toLowerCase();
+      if (!paramClasses.has(pc)) return false;
+    }
+    if (cfg.minSeverity && cfg.minSeverity !== 'any') {
+      const sev = (item.metadata?.severity ?? (item.meta?.severity as FindingSeverity | undefined) ?? 'info');
+      const a = SEVERITY_RANK[sev] ?? 0;
+      const b = SEVERITY_RANK[cfg.minSeverity as FindingSeverity] ?? 0;
+      if (a < b) return false;
+    }
+    if (cfg.onlyJs) {
+      const isJs = Boolean(item.metadata?.isJs ?? item.meta?.isJs) || /\.m?js(\?|$)/i.test(item.value);
+      if (!isJs) return false;
+    }
+    if (cfg.onlyWithParams) {
+      const params = item.metadata?.params ?? (item.meta?.params as string[] | undefined) ?? [];
+      if (params.length === 0 && !item.value.includes('?')) return false;
+    }
+    return true;
   });
 }
 
-export function applyMergeAndDedupe(items: ReconItem[], cfg: MergeCfg): ReconItem[] {
+function normalizeMergeValue(
+  raw: string,
+  opts: {
+    normalizeLowercase?: boolean;
+    stripTrailingDot?: boolean;
+    stripWildcardPrefix?: boolean;
+    canonicalizeUrls?: boolean;
+  },
+): string {
+  let val = raw.trim();
+  if (/^https?:\/\//i.test(val)) {
+    if (opts.canonicalizeUrls !== false) {
+      try {
+        const u = new URL(val);
+        if (opts.normalizeLowercase !== false) u.hostname = u.hostname.toLowerCase();
+        if (opts.stripTrailingDot !== false) u.hostname = u.hostname.replace(/\.+$/, '');
+        if ((u.protocol === 'http:' && u.port === '80') || (u.protocol === 'https:' && u.port === '443')) {
+          u.port = '';
+        }
+        const entries = Array.from(u.searchParams.entries()).sort(([a], [b]) => a.localeCompare(b));
+        u.search = '';
+        for (const [k, v] of entries) u.searchParams.append(k, v);
+        u.hash = '';
+        return u.toString();
+      } catch {
+        // fall through
+      }
+    }
+    return opts.normalizeLowercase !== false ? val.toLowerCase() : val;
+  }
+  if (opts.normalizeLowercase !== false) val = val.toLowerCase();
+  if (opts.stripWildcardPrefix !== false) val = val.replace(/^\*\./, '');
+  if (opts.stripTrailingDot !== false) val = val.replace(/\.+$/, '');
+  return val;
+}
+
+export function applyMergeAndDedupe(
+  items: ReconItem[],
+  cfg: Omit<Partial<MergeCfg>, 'dedupeBy'> & {
+    dedupeBy?: string;
+    normalizeLowercase?: boolean;
+    stripTrailingDot?: boolean;
+    stripWildcardPrefix?: boolean;
+    canonicalizeUrls?: boolean;
+  },
+): ReconItem[] {
   const map = new Map<string, ReconItem>();
+  const sourceCountMaps = new Map<string, Record<string, number>>();
+  const trackSources = cfg.trackSources !== false;
+
   for (const item of items) {
+    const normalizedValue = normalizeMergeValue(item.value, cfg);
     const dedupeKey =
       cfg.dedupeBy === 'value'
-        ? item.value.toLowerCase()
-        : cfg.dedupeBy === 'rootDomain'
-          ? (item.rootDomain ?? extractRootDomain(item.value)).toLowerCase()
-          : item.key;
+        ? normalizedValue
+        : cfg.dedupeBy === 'host'
+          ? extractHostFromValue(normalizedValue).toLowerCase()
+          : cfg.dedupeBy === 'rootDomain'
+            ? (item.rootDomain ?? extractRootDomain(normalizedValue)).toLowerCase()
+            : item.key;
 
+    const itemSources = item.sources.length > 0 ? item.sources : [item.source];
     const existing = map.get(dedupeKey);
     if (!existing) {
+      const counts: Record<string, number> = {};
+      for (const s of itemSources) counts[s] = (counts[s] ?? 0) + 1;
+      sourceCountMaps.set(dedupeKey, counts);
       map.set(dedupeKey, {
         ...item,
-        sources: Array.from(new Set(item.sources.length > 0 ? item.sources : [item.source])),
+        value: normalizedValue,
+        sources: Array.from(new Set(itemSources)),
+        meta: trackSources ? { ...(item.meta ?? {}), sourceCounts: counts } : item.meta,
       });
-    } else if (cfg.trackSources) {
-      const mergedSources = Array.from(new Set([...existing.sources, ...item.sources, item.source]));
+    } else if (trackSources) {
+      const counts = sourceCountMaps.get(dedupeKey) ?? {};
+      for (const s of itemSources) counts[s] = (counts[s] ?? 0) + 1;
+      sourceCountMaps.set(dedupeKey, counts);
+
+      const mergedSources = Array.from(new Set([...existing.sources, ...itemSources]));
       const mergedMeta: Record<string, unknown> = { ...(existing.meta ?? {}) };
       for (const [k, v] of Object.entries(item.meta ?? {})) {
         if (v !== undefined) mergedMeta[k] = v;
       }
+      mergedMeta.sourceCounts = { ...counts };
+
       const mergedMetadata: NonNullable<ReconItem['metadata']> = { ...(existing.metadata ?? {}) };
       for (const [k, v] of Object.entries(item.metadata ?? {})) {
         if (v !== undefined) mergedMetadata[k] = v;

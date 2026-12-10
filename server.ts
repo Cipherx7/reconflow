@@ -9,6 +9,7 @@ import {
   AuthRegisterSchema,
   CreateServerSchema,
   CreateWorkflowSchema,
+  EphemeralApiKeysSchema,
   ReplaceServerSecretSchema,
   UpdateServerSchema,
   WorkflowGraphSchema,
@@ -1203,6 +1204,9 @@ async function bootstrap() {
     const ephemeralServerSecrets: Record<string, StoredServerSecrets> | undefined = ephParsed.success
       ? ephParsed.data
       : undefined;
+    const apiKeysParsed = EphemeralApiKeysSchema.safeParse(req.body?.ephemeralApiKeys);
+    const ephemeralApiKeys = apiKeysParsed.success ? apiKeysParsed.data : undefined;
+    const passiveOnly = typeof req.body?.passiveOnly === 'boolean' ? req.body.passiveOnly : undefined;
     try {
       let skippedScheduledAt: string | null = null;
       if (skipNextScheduledRun && wf.settings?.schedule && wf.settings.schedule !== 'manual') {
@@ -1227,6 +1231,8 @@ async function bootstrap() {
         graph: wf,
         trigger: 'manual',
         ephemeralServerSecrets,
+        ephemeralApiKeys,
+        passiveOnly,
       });
       res.status(202).json({
         run,
@@ -2243,7 +2249,25 @@ async function bootstrap() {
   // ---- Runs & Live Streaming ----
   const ReconItemPayloadSchema = z.object({
     key: z.string().min(1),
-    kind: z.enum(['domain', 'subdomain', 'host', 'ip', 'url', 'dns_record', 'email', 'finding', 'graph_edge']),
+    kind: z.enum([
+      'domain',
+      'subdomain',
+      'host',
+      'ip',
+      'port',
+      'url',
+      'endpoint',
+      'js_file',
+      'param',
+      'secret',
+      'tech',
+      'dns_record',
+      'email',
+      'screenshot',
+      'cloud_asset',
+      'finding',
+      'graph_edge',
+    ]),
     value: z.string().min(1),
     rootDomain: z.string().optional(),
     source: z.string(),
@@ -2280,6 +2304,8 @@ async function bootstrap() {
       pinnedInput: z.array(ReconItemPayloadSchema).optional(),
       trigger: z.enum(['manual', 'schedule', 'api']).optional().default('manual'),
       ephemeralServerSecrets: EphemeralSecretMapSchema.optional(),
+      ephemeralApiKeys: EphemeralApiKeysSchema.optional(),
+      passiveOnly: z.boolean().optional(),
     });
     const parsed = bodySchema.safeParse(req.body);
     if (!parsed.success) {
@@ -2303,6 +2329,8 @@ async function bootstrap() {
         pinnedInput: parsed.data.pinnedInput,
         trigger: parsed.data.trigger,
         ephemeralServerSecrets: parsed.data.ephemeralServerSecrets,
+        ephemeralApiKeys: parsed.data.ephemeralApiKeys,
+        passiveOnly: parsed.data.passiveOnly,
       });
       res.status(202).json({ run });
     } catch (err) {

@@ -1,0 +1,116 @@
+{
+  "schemaVersion": 1,
+  "templateVersion": "1.0.0",
+  "id": "full-methodology-flow",
+  "name": "Full Methodology Flow (9 Stages)",
+  "description": "Complete 9-stage recon pipeline modeled on Deep Recon Methodology: Asset Discovery, Probing, Tech Stack, Endpoint Harvesting, Params & Classification, JS Archeology, Infrastructure Intel, Safe Checks, and ranked Attack Surface Map.",
+  "category": "Comprehensive",
+  "difficulty": "advanced",
+  "estimatedTime": "15–35 min",
+  "riskSummary": "active-light",
+  "stages": [
+    "1. Asset Discovery",
+    "2. Probing & Fingerprinting",
+    "3. Tech Stack Analysis",
+    "4. Endpoint Harvesting",
+    "5. Params & Classification",
+    "6. JS Archeology",
+    "7. Infrastructure Intel",
+    "8. Automated Safe Checks",
+    "9. Attack Surface Map"
+  ],
+  "requiredTools": ["subfinder", "amass", "assetfinder", "dnsx", "httpx", "webanalyze", "wafw00f", "gau", "katana", "uro", "gf", "arjun", "subjs", "linkfinder", "secretfinder", "naabu", "subzy", "nuclei"],
+  "requiredApiKeys": [],
+  "parameters": [
+    { "key": "targets", "label": "Target domain(s)", "description": "Root domain(s) authorized for full reconnaissance.", "required": true, "defaultValue": "example.com" }
+  ],
+  "notes": "Recon-only end-to-end flow: excludes all exploitation/fuzzing tools. SecretFinder masks all detected secrets with SHA-256 hashes. Nuclei runs strictly in Safe Mode.",
+  "stageGroups": [
+    { "id": "sg-1", "stageNumber": 1, "label": "Asset Discovery", "color": "#22c55e", "x": 10, "y": 10, "width": 540, "height": 470 },
+    { "id": "sg-2", "stageNumber": 2, "label": "Probing & Fingerprinting", "color": "#0ea5e9", "x": 570, "y": 10, "width": 540, "height": 230 },
+    { "id": "sg-3", "stageNumber": 3, "label": "Tech Stack Analysis", "color": "#8b5cf6", "x": 570, "y": 260, "width": 540, "height": 220 },
+    { "id": "sg-4", "stageNumber": 4, "label": "Endpoint Harvesting", "color": "#f59e0b", "x": 1130, "y": 10, "width": 540, "height": 230 },
+    { "id": "sg-5", "stageNumber": 5, "label": "Params & Classification", "color": "#ec4899", "x": 1690, "y": 10, "width": 520, "height": 230 },
+    { "id": "sg-6", "stageNumber": 6, "label": "JS Archeology", "color": "#eab308", "x": 1130, "y": 260, "width": 820, "height": 220 },
+    { "id": "sg-7", "stageNumber": 7, "label": "Infrastructure Intel", "color": "#14b8a6", "x": 10, "y": 500, "width": 540, "height": 200 },
+    { "id": "sg-8", "stageNumber": 8, "label": "Safe Recon Checks", "color": "#f97316", "x": 570, "y": 500, "width": 540, "height": 200 },
+    { "id": "sg-9", "stageNumber": 9, "label": "Attack Surface Map", "color": "#38bdf8", "x": 1690, "y": 500, "width": 520, "height": 200 }
+  ],
+  "scope": {
+    "inScope": ["*.example.com", "example.com"],
+    "outOfScope": [],
+    "notes": "Authorized full reconnaissance methodology scope.",
+    "authorized": false,
+    "authorizedAt": null,
+    "authorizedBy": null
+  },
+  "nodes": [
+    { "id": "fm-target", "type": "reconNode", "position": { "x": 30, "y": 180 }, "data": { "type": "target", "label": "Target", "serverId": null, "config": { "targets": "example.com" } } },
+    { "id": "fm-subfinder", "type": "reconNode", "position": { "x": 290, "y": 55 }, "data": { "type": "subfinder", "label": "Subfinder", "serverId": null, "config": { "rateLimit": 50 } } },
+    { "id": "fm-amass", "type": "reconNode", "position": { "x": 290, "y": 165 }, "data": { "type": "amass", "label": "Amass Passive", "serverId": null, "config": { "subcommand": "enum", "mode": "passive" } } },
+    { "id": "fm-crtsh", "type": "reconNode", "position": { "x": 290, "y": 275 }, "data": { "type": "crtsh", "label": "crt.sh CT Logs", "serverId": null, "config": { "stripWildcards": true } } },
+    { "id": "fm-assetfinder", "type": "reconNode", "position": { "x": 290, "y": 385 }, "data": { "type": "assetfinder", "label": "Assetfinder", "serverId": null, "config": { "subsOnly": true } } },
+
+    { "id": "fm-merge", "type": "reconNode", "position": { "x": 590, "y": 55 }, "data": { "type": "merge", "label": "Merge Assets", "serverId": null, "config": { "dedupeBy": "key", "normalizeLowercase": true, "trackSources": true } } },
+    { "id": "fm-dnsx", "type": "reconNode", "position": { "x": 590, "y": 145 }, "data": { "type": "dnsx", "label": "DNSX Resolve", "serverId": null, "config": { "queryA": true, "queryAaaa": true, "queryCname": true } } },
+    { "id": "fm-httpx", "type": "reconNode", "position": { "x": 850, "y": 100 }, "data": { "type": "httpx", "label": "HTTPX Probe", "serverId": null, "config": { "threads": 30, "statusCode": true, "title": true, "techDetect": true, "includeCdn": true, "includeAsn": true } } },
+
+    { "id": "fm-webanalyze", "type": "reconNode", "position": { "x": 590, "y": 310 }, "data": { "type": "webanalyze", "label": "Webanalyze", "serverId": null, "config": { "workers": 4, "crawlDepth": 0 } } },
+    { "id": "fm-wafw00f", "type": "reconNode", "position": { "x": 850, "y": 310 }, "data": { "type": "wafw00f", "label": "WAFW00F", "serverId": null, "config": { "findAll": false } } },
+
+    { "id": "fm-gau", "type": "reconNode", "position": { "x": 1150, "y": 55 }, "data": { "type": "gau", "label": "GAU Archive", "serverId": null, "config": { "threads": 5, "includeSubs": true } } },
+    { "id": "fm-katana", "type": "reconNode", "position": { "x": 1150, "y": 145 }, "data": { "type": "katana", "label": "Katana Crawl", "serverId": null, "config": { "depth": 2, "jsCrawl": true, "rateLimit": 100 } } },
+    { "id": "fm-uro", "type": "reconNode", "position": { "x": 1410, "y": 100 }, "data": { "type": "uro", "label": "Uro Dedupe", "serverId": null, "config": { "filters": "" } } },
+
+    { "id": "fm-gf", "type": "reconNode", "position": { "x": 1710, "y": 55 }, "data": { "type": "gf", "label": "GF Classify", "serverId": null, "config": { "pattern": "xss" } } },
+    { "id": "fm-arjun", "type": "reconNode", "position": { "x": 1960, "y": 140 }, "data": { "type": "arjun", "label": "Arjun Params", "serverId": null, "config": { "method": "GET", "threads": 5 } } },
+
+    { "id": "fm-jsfinder", "type": "reconNode", "position": { "x": 1150, "y": 315 }, "data": { "type": "js_finder", "label": "JS Finder", "serverId": null, "config": { "engine": "subjs", "concurrency": 10 } } },
+    { "id": "fm-linkfinder", "type": "reconNode", "position": { "x": 1420, "y": 295 }, "data": { "type": "linkfinder", "label": "LinkFinder", "serverId": null, "config": { "timeoutSec": 45 } } },
+    { "id": "fm-secretfinder", "type": "reconNode", "position": { "x": 1690, "y": 355 }, "data": { "type": "secretfinder", "label": "SecretFinder (Masked)", "serverId": null, "config": { "timeoutSec": 45 } } },
+
+    { "id": "fm-naabu", "type": "reconNode", "position": { "x": 290, "y": 555 }, "data": { "type": "naabu", "label": "Naabu Ports", "serverId": null, "config": { "portPreset": "100", "rate": 1000, "excludeCdn": true } } },
+
+    { "id": "fm-subzy", "type": "reconNode", "position": { "x": 590, "y": 555 }, "data": { "type": "subzy", "label": "Subzy Takeover", "serverId": null, "config": { "concurrency": 15, "https": true } } },
+    { "id": "fm-nuclei", "type": "reconNode", "position": { "x": 850, "y": 555 }, "data": { "type": "nuclei", "label": "Nuclei (Safe)", "serverId": null, "config": { "safeMode": true, "tags": "exposure,misconfig,tech,cve", "severities": "low,medium,high,critical", "rateLimit": 75 } } },
+
+    { "id": "fm-final-merge", "type": "reconNode", "position": { "x": 1710, "y": 555 }, "data": { "type": "merge", "label": "Merge All Intel", "serverId": null, "config": { "dedupeBy": "key", "trackSources": true } } },
+    { "id": "fm-export", "type": "reconNode", "position": { "x": 1960, "y": 555 }, "data": { "type": "export", "label": "Attack Surface Map", "serverId": null, "config": { "format": "attack_surface_map", "filename": "full-methodology-attack-surface-map" } } }
+  ],
+  "edges": [
+    { "id": "efm-1", "source": "fm-target", "sourceHandle": "out", "target": "fm-subfinder", "targetHandle": "in" },
+    { "id": "efm-2", "source": "fm-target", "sourceHandle": "out", "target": "fm-amass", "targetHandle": "in" },
+    { "id": "efm-3", "source": "fm-target", "sourceHandle": "out", "target": "fm-crtsh", "targetHandle": "in" },
+    { "id": "efm-4", "source": "fm-target", "sourceHandle": "out", "target": "fm-assetfinder", "targetHandle": "in" },
+    { "id": "efm-5", "source": "fm-subfinder", "sourceHandle": "out", "target": "fm-merge", "targetHandle": "in" },
+    { "id": "efm-6", "source": "fm-amass", "sourceHandle": "out", "target": "fm-merge", "targetHandle": "in" },
+    { "id": "efm-7", "source": "fm-crtsh", "sourceHandle": "out", "target": "fm-merge", "targetHandle": "in" },
+    { "id": "efm-8", "source": "fm-assetfinder", "sourceHandle": "out", "target": "fm-merge", "targetHandle": "in" },
+    { "id": "efm-9", "source": "fm-merge", "sourceHandle": "out", "target": "fm-dnsx", "targetHandle": "in" },
+    { "id": "efm-10", "source": "fm-dnsx", "sourceHandle": "out", "target": "fm-httpx", "targetHandle": "in" },
+    { "id": "efm-11", "source": "fm-dnsx", "sourceHandle": "out", "target": "fm-naabu", "targetHandle": "in" },
+    { "id": "efm-12", "source": "fm-merge", "sourceHandle": "out", "target": "fm-subzy", "targetHandle": "in" },
+    { "id": "efm-13", "source": "fm-httpx", "sourceHandle": "out", "target": "fm-webanalyze", "targetHandle": "in" },
+    { "id": "efm-14", "source": "fm-httpx", "sourceHandle": "out", "target": "fm-wafw00f", "targetHandle": "in" },
+    { "id": "efm-15", "source": "fm-httpx", "sourceHandle": "out", "target": "fm-gau", "targetHandle": "in" },
+    { "id": "efm-16", "source": "fm-httpx", "sourceHandle": "out", "target": "fm-katana", "targetHandle": "in" },
+    { "id": "efm-17", "source": "fm-httpx", "sourceHandle": "out", "target": "fm-jsfinder", "targetHandle": "in" },
+    { "id": "efm-18", "source": "fm-httpx", "sourceHandle": "out", "target": "fm-nuclei", "targetHandle": "in" },
+    { "id": "efm-19", "source": "fm-gau", "sourceHandle": "out", "target": "fm-uro", "targetHandle": "in" },
+    { "id": "efm-20", "source": "fm-katana", "sourceHandle": "out", "target": "fm-uro", "targetHandle": "in" },
+    { "id": "efm-21", "source": "fm-uro", "sourceHandle": "out", "target": "fm-gf", "targetHandle": "in" },
+    { "id": "efm-22", "source": "fm-uro", "sourceHandle": "out", "target": "fm-arjun", "targetHandle": "in" },
+    { "id": "efm-23", "source": "fm-jsfinder", "sourceHandle": "out", "target": "fm-linkfinder", "targetHandle": "in" },
+    { "id": "efm-24", "source": "fm-jsfinder", "sourceHandle": "out", "target": "fm-secretfinder", "targetHandle": "in" },
+    { "id": "efm-25", "source": "fm-webanalyze", "sourceHandle": "out", "target": "fm-final-merge", "targetHandle": "in" },
+    { "id": "efm-26", "source": "fm-wafw00f", "sourceHandle": "out", "target": "fm-final-merge", "targetHandle": "in" },
+    { "id": "efm-27", "source": "fm-gf", "sourceHandle": "out", "target": "fm-final-merge", "targetHandle": "in" },
+    { "id": "efm-28", "source": "fm-arjun", "sourceHandle": "out", "target": "fm-final-merge", "targetHandle": "in" },
+    { "id": "efm-29", "source": "fm-linkfinder", "sourceHandle": "out", "target": "fm-final-merge", "targetHandle": "in" },
+    { "id": "efm-30", "source": "fm-secretfinder", "sourceHandle": "out", "target": "fm-final-merge", "targetHandle": "in" },
+    { "id": "efm-31", "source": "fm-naabu", "sourceHandle": "out", "target": "fm-final-merge", "targetHandle": "in" },
+    { "id": "efm-32", "source": "fm-subzy", "sourceHandle": "out", "target": "fm-final-merge", "targetHandle": "in" },
+    { "id": "efm-33", "source": "fm-nuclei", "sourceHandle": "out", "target": "fm-final-merge", "targetHandle": "in" },
+    { "id": "efm-34", "source": "fm-final-merge", "sourceHandle": "out", "target": "fm-export", "targetHandle": "in" }
+  ]
+}

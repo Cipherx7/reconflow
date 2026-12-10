@@ -1,0 +1,44 @@
+{
+  "schemaVersion": 1,
+  "templateVersion": "1.0.0",
+  "id": "takeover-hijack-check",
+  "name": "Takeover & Hijack Check",
+  "description": "Detect dangling CNAMEs, unclaimed SaaS subdomains, and broken social-media profile links using Subfinder, DNSX, Subzy (check-only), HTTPX, and SocialHunter (check-only).",
+  "category": "Checks",
+  "difficulty": "beginner",
+  "estimatedTime": "3–6 min",
+  "riskSummary": "active-light",
+  "stages": ["Asset Discovery", "Probing & Fingerprinting", "Takeover & Hijack Checks"],
+  "requiredTools": ["subfinder", "dnsx", "subzy", "httpx", "socialhunter"],
+  "requiredApiKeys": [],
+  "parameters": [
+    { "key": "targets", "label": "Target domain(s)", "description": "Root domain(s) to check for dangling subdomains and broken social links.", "required": true, "defaultValue": "example.com" }
+  ],
+  "notes": "Strictly check-only: reports potentially claimable records and broken social handles without registering or claiming any resource.",
+  "scope": {
+    "inScope": ["*.example.com", "example.com"],
+    "outOfScope": [],
+    "notes": "Authorized read-only takeover check.",
+    "authorized": false,
+    "authorizedAt": null,
+    "authorizedBy": null
+  },
+  "nodes": [
+    { "id": "tk1", "type": "reconNode", "position": { "x": 40, "y": 160 }, "data": { "type": "target", "label": "Target", "serverId": null, "config": { "targets": "example.com" } } },
+    { "id": "tk2", "type": "reconNode", "position": { "x": 290, "y": 160 }, "data": { "type": "subfinder", "label": "Subfinder", "serverId": null, "config": { "rateLimit": 50 } } },
+    { "id": "tk3", "type": "reconNode", "position": { "x": 550, "y": 80 }, "data": { "type": "dnsx", "label": "DNSX CNAMEs", "serverId": null, "config": { "queryA": true, "queryCname": true } } },
+    { "id": "tk4", "type": "reconNode", "position": { "x": 830, "y": 80 }, "data": { "type": "subzy", "label": "Subzy Check", "serverId": null, "config": { "concurrency": 15, "https": true } } },
+    { "id": "tk5", "type": "reconNode", "position": { "x": 550, "y": 240 }, "data": { "type": "httpx", "label": "HTTPX Probe", "serverId": null, "config": { "threads": 30, "statusCode": true } } },
+    { "id": "tk6", "type": "reconNode", "position": { "x": 830, "y": 240 }, "data": { "type": "socialhunter", "label": "SocialHunter", "serverId": null, "config": { "workers": 5 } } },
+    { "id": "tk7", "type": "reconNode", "position": { "x": 1120, "y": 160 }, "data": { "type": "export", "label": "Export Takeover Report", "serverId": null, "config": { "format": "attack_surface_map", "filename": "takeover-hijack-report" } } }
+  ],
+  "edges": [
+    { "id": "etk-1", "source": "tk1", "sourceHandle": "out", "target": "tk2", "targetHandle": "in" },
+    { "id": "etk-2", "source": "tk2", "sourceHandle": "out", "target": "tk3", "targetHandle": "in" },
+    { "id": "etk-3", "source": "tk3", "sourceHandle": "out", "target": "tk4", "targetHandle": "in" },
+    { "id": "etk-4", "source": "tk2", "sourceHandle": "out", "target": "tk5", "targetHandle": "in" },
+    { "id": "etk-5", "source": "tk5", "sourceHandle": "out", "target": "tk6", "targetHandle": "in" },
+    { "id": "etk-6", "source": "tk4", "sourceHandle": "out", "target": "tk7", "targetHandle": "in" },
+    { "id": "etk-7", "source": "tk6", "sourceHandle": "out", "target": "tk7", "targetHandle": "in" }
+  ]
+}

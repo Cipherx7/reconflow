@@ -169,14 +169,14 @@ export function RunConsole() {
     return Array.from(groups.entries());
   }, [mergedItems]);
 
-  const handleExport = (fmt: 'json' | 'csv' | 'txt' | 'markdown') => {
+  const handleExport = (fmt: 'json' | 'csv' | 'txt' | 'markdown' | 'attack_surface_map') => {
     const content = formatItemsExport(filteredTableItems, fmt, workflow?.name ?? 'ReconFlow');
-    const ext = fmt === 'markdown' ? 'md' : fmt;
+    const ext = fmt === 'markdown' || fmt === 'attack_surface_map' ? 'md' : fmt;
     const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `reconflow-results.${ext}`;
+    a.download = fmt === 'attack_surface_map' ? 'attack-surface-map.md' : `reconflow-results.${ext}`;
     a.click();
     URL.revokeObjectURL(url);
     setToast({ kind: 'ok', message: `Exported ${filteredTableItems.length} items as .${ext}` });
@@ -365,6 +365,39 @@ export function RunConsole() {
                     );
                   })}
               </div>
+              {activeRun && selectedLogNodeId !== 'all' && activeRun.nodeResults[selectedLogNodeId] && (() => {
+                const nr = activeRun.nodeResults[selectedLogNodeId]!;
+                return (
+                  <div
+                    data-testid="console-node-summary-bar"
+                    className="px-3 py-1.5 border-b border-white/10 bg-black/25 flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[11px] text-[#9fb3c3]"
+                  >
+                    <span>
+                      in <strong className="text-white">{nr.inputCount ?? 0}</strong> → out{' '}
+                      <strong className="text-[#5fd08f]">{nr.itemCount ?? nr.items.length}</strong>
+                    </span>
+                    <span>
+                      dropped <strong className="text-[#e6b457]">{nr.droppedOutOfScope ?? 0}</strong>
+                    </span>
+                    <span>
+                      parse_errors <strong className={nr.malformedLines ? 'text-[#f08a7d]' : 'text-white'}>{nr.malformedLines ?? 0}</strong>
+                    </span>
+                    {nr.durationMs != null && (
+                      <span>
+                        duration <strong className="text-white">{(nr.durationMs / 1000).toFixed(1)}s</strong>
+                      </span>
+                    )}
+                    {nr.toolVersion && (
+                      <span>
+                        ver <strong className="text-white">{nr.toolVersion}</strong>
+                      </span>
+                    )}
+                    {nr.skippedReason && (
+                      <span className="text-[#e6b457]">skipped: {nr.skippedReason}</span>
+                    )}
+                  </div>
+                );
+              })()}
               <div className="flex-1 overflow-y-auto px-3 py-2 font-mono text-[12px] leading-[1.55]">
                 {allLogs.length === 0 ? (
                   <div className="text-[#7f95a6]">
@@ -460,12 +493,21 @@ export function RunConsole() {
                       className="rounded border border-[var(--rf-line)] bg-[var(--rf-bg)] px-2 py-1 text-[12px] text-[var(--rf-fg)]"
                     >
                       <option value="all">All types</option>
+                      <option value="domain">Domains</option>
                       <option value="subdomain">Subdomains</option>
                       <option value="host">Live hosts</option>
-                      <option value="url">URLs</option>
                       <option value="ip">IPs</option>
+                      <option value="port">Ports</option>
+                      <option value="url">URLs</option>
+                      <option value="endpoint">Endpoints</option>
+                      <option value="js_file">JS files</option>
+                      <option value="param">Parameters</option>
+                      <option value="secret">Secrets (masked)</option>
+                      <option value="tech">Technologies</option>
                       <option value="dns_record">DNS records</option>
                       <option value="email">Emails</option>
+                      <option value="screenshot">Screenshots</option>
+                      <option value="cloud_asset">Cloud assets</option>
                       <option value="finding">Findings</option>
                     </select>
                 <div className="ml-auto flex items-center gap-1.5">
@@ -477,7 +519,7 @@ export function RunConsole() {
                     <Copy className="w-3 h-3" aria-hidden="true" />
                     Copy
                   </button>
-                  {(['json', 'csv', 'txt', 'markdown'] as const).map((fmt) => (
+                  {(['json', 'csv', 'txt', 'markdown', 'attack_surface_map'] as const).map((fmt) => (
                     <button
                       key={fmt}
                       type="button"
@@ -485,7 +527,7 @@ export function RunConsole() {
                       className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[var(--rf-line)] text-[11.5px] font-mono text-[var(--rf-fg)] hover:bg-[var(--rf-panel2)]"
                     >
                       <Download className="w-3 h-3" aria-hidden="true" />
-                      {fmt === 'markdown' ? 'md' : fmt}
+                      {fmt === 'markdown' ? 'md' : fmt === 'attack_surface_map' ? 'map.md' : fmt}
                     </button>
                   ))}
                 </div>

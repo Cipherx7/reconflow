@@ -1,0 +1,52 @@
+{
+  "schemaVersion": 1,
+  "templateVersion": "1.0.0",
+  "id": "passive-subdomain-fusion",
+  "name": "Passive Subdomain Fusion",
+  "description": "Zero-touch passive discovery combining Subfinder, Amass (passive), Assetfinder, crt.sh, Chaos, and Shodan DNS with source-provenance deduplication.",
+  "category": "Discovery",
+  "difficulty": "beginner",
+  "estimatedTime": "2–5 min",
+  "riskSummary": "passive",
+  "stages": ["Asset Discovery", "Attack Surface Map"],
+  "requiredTools": ["subfinder", "amass", "assetfinder", "chaos"],
+  "requiredApiKeys": ["pdcp_api_key", "shodan_api_key"],
+  "parameters": [
+    { "key": "targets", "label": "Target domain(s)", "description": "Root domain(s) to discover passively.", "required": true, "defaultValue": "example.com" }
+  ],
+  "notes": "100% passive: sends zero packets to target infrastructure. Chaos and Shodan nodes automatically skip if their optional workspace API keys are not set.",
+  "scope": {
+    "inScope": ["*.example.com", "example.com"],
+    "outOfScope": [],
+    "notes": "Passive-only enumeration scope.",
+    "authorized": false,
+    "authorizedAt": null,
+    "authorizedBy": null
+  },
+  "nodes": [
+    { "id": "ps1", "type": "reconNode", "position": { "x": 40, "y": 260 }, "data": { "type": "target", "label": "Target", "serverId": null, "config": { "targets": "example.com", "deduplicate": true } } },
+    { "id": "ps2", "type": "reconNode", "position": { "x": 320, "y": 20 }, "data": { "type": "subfinder", "label": "Subfinder", "serverId": null, "config": { "allSources": true, "rateLimit": 50 } } },
+    { "id": "ps3", "type": "reconNode", "position": { "x": 320, "y": 120 }, "data": { "type": "amass", "label": "Amass Passive", "serverId": null, "config": { "subcommand": "enum", "mode": "passive" } } },
+    { "id": "ps4", "type": "reconNode", "position": { "x": 320, "y": 220 }, "data": { "type": "assetfinder", "label": "Assetfinder", "serverId": null, "config": { "subsOnly": true } } },
+    { "id": "ps5", "type": "reconNode", "position": { "x": 320, "y": 320 }, "data": { "type": "crtsh", "label": "crt.sh CT Logs", "serverId": null, "config": { "stripWildcards": true } } },
+    { "id": "ps6", "type": "reconNode", "position": { "x": 320, "y": 420 }, "data": { "type": "chaos", "label": "Chaos (PDCP)", "serverId": null, "config": { "timeoutSec": 90 } } },
+    { "id": "ps7", "type": "reconNode", "position": { "x": 320, "y": 520 }, "data": { "type": "shodan_subdomains", "label": "Shodan DNS", "serverId": null, "config": { "maxPages": 3 } } },
+    { "id": "ps8", "type": "reconNode", "position": { "x": 640, "y": 260 }, "data": { "type": "merge", "label": "Merge & Dedupe", "serverId": null, "config": { "dedupeBy": "key", "normalizeLowercase": true, "stripTrailingDot": true, "stripWildcardPrefix": true, "trackSources": true } } },
+    { "id": "ps9", "type": "reconNode", "position": { "x": 920, "y": 260 }, "data": { "type": "export", "label": "Export Subdomains", "serverId": null, "config": { "format": "attack_surface_map", "filename": "passive-subdomain-fusion" } } }
+  ],
+  "edges": [
+    { "id": "eps-1", "source": "ps1", "sourceHandle": "out", "target": "ps2", "targetHandle": "in" },
+    { "id": "eps-2", "source": "ps1", "sourceHandle": "out", "target": "ps3", "targetHandle": "in" },
+    { "id": "eps-3", "source": "ps1", "sourceHandle": "out", "target": "ps4", "targetHandle": "in" },
+    { "id": "eps-4", "source": "ps1", "sourceHandle": "out", "target": "ps5", "targetHandle": "in" },
+    { "id": "eps-5", "source": "ps1", "sourceHandle": "out", "target": "ps6", "targetHandle": "in" },
+    { "id": "eps-6", "source": "ps1", "sourceHandle": "out", "target": "ps7", "targetHandle": "in" },
+    { "id": "eps-7", "source": "ps2", "sourceHandle": "out", "target": "ps8", "targetHandle": "in" },
+    { "id": "eps-8", "source": "ps3", "sourceHandle": "out", "target": "ps8", "targetHandle": "in" },
+    { "id": "eps-9", "source": "ps4", "sourceHandle": "out", "target": "ps8", "targetHandle": "in" },
+    { "id": "eps-10", "source": "ps5", "sourceHandle": "out", "target": "ps8", "targetHandle": "in" },
+    { "id": "eps-11", "source": "ps6", "sourceHandle": "out", "target": "ps8", "targetHandle": "in" },
+    { "id": "eps-12", "source": "ps7", "sourceHandle": "out", "target": "ps8", "targetHandle": "in" },
+    { "id": "eps-13", "source": "ps8", "sourceHandle": "out", "target": "ps9", "targetHandle": "in" }
+  ]
+}

@@ -58,6 +58,10 @@ WantedBy=multi-user.target
 
 var helperAllowlistedTools = []string{
 	"subfinder", "nuclei", "httpx", "gau", "amass", "dnsrecon", "theHarvester",
+	"dnsx", "assetfinder", "chaos", "bbot", "waybackurls", "waymore", "paramspider",
+	"katana", "uro", "gf", "unfurl", "arjun", "subjs", "getJS", "linkfinder",
+	"secretfinder", "webanalyze", "wafw00f", "naabu", "nmap", "gowitness",
+	"subzy", "socialhunter", "nikto", "cloud_enum", "s3scanner",
 }
 
 // RenderSudoersRule returns the narrow sudoers drop-in permitting ONLY explicit fixed-recipe
@@ -216,17 +220,102 @@ EOF_LAUNCH
   verify_tool_in_env "$NAME"
 }
 
+install_uv_pip_tool() {
+  NAME="$1"
+  PKG="$2"
+  ENTRY="$3"
+  ensure_uv
+  DEST="/opt/${NAME}"
+  UV_TMP="$(mktemp -d)"
+  trap 'rm -rf "$UV_TMP"' EXIT
+  mkdir -p /opt/uv-python /opt/uv-data "$DEST" "${UV_TMP}/cache" "${UV_TMP}/home"
+  env HOME="${UV_TMP}/home" XDG_CACHE_HOME="${UV_TMP}/cache" XDG_DATA_HOME="/opt/uv-data" \
+    UV_CACHE_DIR="${UV_TMP}/cache" UV_PYTHON_INSTALL_DIR="/opt/uv-python" \
+    /usr/local/bin/uv venv --clear "${DEST}/.venv"
+  env HOME="${UV_TMP}/home" XDG_CACHE_HOME="${UV_TMP}/cache" XDG_DATA_HOME="/opt/uv-data" \
+    UV_CACHE_DIR="${UV_TMP}/cache" UV_PYTHON_INSTALL_DIR="/opt/uv-python" \
+    /usr/local/bin/uv pip install --python "${DEST}/.venv/bin/python" "$PKG"
+  chmod -R a+rX /opt/uv-python /opt/uv-data "$DEST" 2>/dev/null || true
+  TARGET="/usr/local/bin/${NAME}"
+  cat > "${TARGET}.tmp.$$" <<EOF_LAUNCH
+#!/bin/sh
+exec "/opt/${NAME}/.venv/bin/${ENTRY}" "\$@"
+EOF_LAUNCH
+  chmod 0755 "${TARGET}.tmp.$$"
+  mv -f "${TARGET}.tmp.$$" "$TARGET"
+  verify_tool_in_env "$NAME"
+}
+
+install_script_repo_tool() {
+  NAME="$1"
+  REPO="$2"
+  SCRIPT="$3"
+  RUNTIME="$4"
+  DEST="/opt/${NAME}"
+  UV_TMP="$(mktemp -d)"
+  trap 'rm -rf "$UV_TMP"' EXIT
+  mkdir -p "${UV_TMP}/cache" "${UV_TMP}/home"
+  if [ -d "${DEST}/.git" ]; then
+    env HOME="${UV_TMP}/home" git -C "$DEST" pull --ff-only
+  else
+    rm -rf "$DEST"
+    env HOME="${UV_TMP}/home" git clone --depth 1 "$REPO" "$DEST"
+  fi
+  TARGET="/usr/local/bin/${NAME}"
+  if [ "$RUNTIME" = "python" ]; then
+    ensure_uv
+    mkdir -p /opt/uv-python /opt/uv-data
+    env HOME="${UV_TMP}/home" UV_CACHE_DIR="${UV_TMP}/cache" UV_PYTHON_INSTALL_DIR="/opt/uv-python" \
+      /usr/local/bin/uv venv --clear "${DEST}/.venv"
+    if [ -f "${DEST}/requirements.txt" ]; then
+      env HOME="${UV_TMP}/home" UV_CACHE_DIR="${UV_TMP}/cache" UV_PYTHON_INSTALL_DIR="/opt/uv-python" \
+        /usr/local/bin/uv pip install --python "${DEST}/.venv/bin/python" -r "${DEST}/requirements.txt"
+    fi
+    chmod -R a+rX /opt/uv-python /opt/uv-data "$DEST" 2>/dev/null || true
+    cat > "${TARGET}.tmp.$$" <<EOF_LAUNCH
+#!/bin/sh
+exec "/opt/${NAME}/.venv/bin/python" "/opt/${NAME}/${SCRIPT}" "\$@"
+EOF_LAUNCH
+  else
+    chmod -R a+rX "$DEST" 2>/dev/null || true
+    cat > "${TARGET}.tmp.$$" <<EOF_LAUNCH
+#!/bin/sh
+exec perl "/opt/${NAME}/${SCRIPT}" "\$@"
+EOF_LAUNCH
+  fi
+  chmod 0755 "${TARGET}.tmp.$$"
+  mv -f "${TARGET}.tmp.$$" "$TARGET"
+  verify_tool_in_env "$NAME"
+}
+
+install_system_pkg() {
+  PKG="$1"
+  if command -v apt-get >/dev/null 2>&1; then
+    DEBIAN_FRONTEND=noninteractive apt-get update -qq
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$PKG"
+  elif command -v dnf >/dev/null 2>&1; then
+    dnf install -y -q "$PKG"
+  elif command -v pacman >/dev/null 2>&1; then
+    pacman -Sy --noconfirm --needed "$PKG"
+  elif command -v apk >/dev/null 2>&1; then
+    apk add --no-cache "$PKG"
+  else
+    echo "Unsupported package manager for $PKG" >&2
+    exit 1
+  fi
+}
+
 case "$ACTION" in
   install-base)
     if command -v apt-get >/dev/null 2>&1; then
       DEBIAN_FRONTEND=noninteractive apt-get update -qq
-      DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ca-certificates curl git tar gzip unzip libpcap-dev
+      DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ca-certificates curl git tar gzip unzip libpcap-dev perl
     elif command -v dnf >/dev/null 2>&1; then
-      dnf install -y -q ca-certificates curl git tar gzip unzip libpcap-devel
+      dnf install -y -q ca-certificates curl git tar gzip unzip libpcap-devel perl
     elif command -v pacman >/dev/null 2>&1; then
-      pacman -Sy --noconfirm --needed ca-certificates curl git tar gzip unzip libpcap
+      pacman -Sy --noconfirm --needed ca-certificates curl git tar gzip unzip libpcap perl
     elif command -v apk >/dev/null 2>&1; then
-      apk add --no-cache ca-certificates curl git tar gzip unzip libpcap-dev
+      apk add --no-cache ca-certificates curl git tar gzip unzip libpcap-dev perl
     fi
     ;;
   install-go)
@@ -237,31 +326,60 @@ case "$ACTION" in
     ;;
   install-tool)
     case "$TOOL" in
-      subfinder) install_go_tool subfinder "github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest" "1" ;;
-      nuclei)    install_go_tool nuclei    "github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest"       "1" ;;
-      httpx)     install_go_tool httpx     "github.com/projectdiscovery/httpx/cmd/httpx@latest"            "1" ;;
-      gau)       install_go_tool gau       "github.com/lc/gau/v2/cmd/gau@latest"                           "1" ;;
-      amass)     install_go_tool amass     "github.com/owasp-amass/amass/v5/cmd/amass@main"                "0" ;;
+      subfinder)    install_go_tool subfinder    "github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest" "1" ;;
+      nuclei)       install_go_tool nuclei       "github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest"       "1" ;;
+      httpx)        install_go_tool httpx        "github.com/projectdiscovery/httpx/cmd/httpx@latest"            "1" ;;
+      gau)          install_go_tool gau          "github.com/lc/gau/v2/cmd/gau@latest"                           "1" ;;
+      amass)        install_go_tool amass        "github.com/owasp-amass/amass/v5/cmd/amass@main"                "0" ;;
+      dnsx)         install_go_tool dnsx         "github.com/projectdiscovery/dnsx/cmd/dnsx@latest"              "1" ;;
+      assetfinder)  install_go_tool assetfinder  "github.com/tomnomnom/assetfinder@latest"                       "0" ;;
+      chaos)        install_go_tool chaos        "github.com/projectdiscovery/chaos-client/cmd/chaos@latest"     "0" ;;
+      waybackurls)  install_go_tool waybackurls  "github.com/tomnomnom/waybackurls@latest"                       "0" ;;
+      katana)       install_go_tool katana       "github.com/projectdiscovery/katana/cmd/katana@latest"          "1" ;;
+      gf)           install_go_tool gf           "github.com/tomnomnom/gf@latest"                                "0" ;;
+      unfurl)       install_go_tool unfurl       "github.com/tomnomnom/unfurl@latest"                            "0" ;;
+      subjs)        install_go_tool subjs        "github.com/lc/subjs@latest"                                    "0" ;;
+      getJS)        install_go_tool getJS        "github.com/003random/getJS/v2@latest"                          "0" ;;
+      webanalyze)   install_go_tool webanalyze   "github.com/rverton/webanalyze/cmd/webanalyze@latest"           "0" ;;
+      naabu)        install_go_tool naabu        "github.com/projectdiscovery/naabu/v2/cmd/naabu@latest"         "1" ;;
+      gowitness)    install_go_tool gowitness    "github.com/sensepost/gowitness@latest"                         "1" ;;
+      subzy)        install_go_tool subzy        "github.com/PentestPad/subzy@latest"                            "0" ;;
+      socialhunter) install_go_tool socialhunter "github.com/utkusen/socialhunter@latest"                        "0" ;;
+      s3scanner)    install_go_tool s3scanner    "github.com/sa7mon/s3scanner@latest"                            "0" ;;
       dnsrecon)     install_uv_repo_tool dnsrecon     "https://github.com/darkoperator/dnsrecon.git"   "dnsrecon" ;;
       theHarvester) install_uv_repo_tool theHarvester "https://github.com/laramies/theHarvester.git"   "theHarvester" ;;
+      bbot)         install_uv_pip_tool bbot        "bbot"                                                    "bbot" ;;
+      waymore)      install_uv_pip_tool waymore     "waymore"                                                 "waymore" ;;
+      uro)          install_uv_pip_tool uro         "uro"                                                     "uro" ;;
+      arjun)        install_uv_pip_tool arjun       "arjun"                                                   "arjun" ;;
+      wafw00f)      install_uv_pip_tool wafw00f     "wafw00f"                                                 "wafw00f" ;;
+      paramspider)  install_uv_pip_tool paramspider "git+https://github.com/devanshbatham/ParamSpider.git"    "paramspider" ;;
+      linkfinder)   install_script_repo_tool linkfinder   "https://github.com/GerbenJavado/LinkFinder.git"    "linkfinder.py"   "python" ;;
+      secretfinder) install_script_repo_tool secretfinder "https://github.com/m4ll0k/SecretFinder.git"        "SecretFinder.py" "python" ;;
+      cloud_enum)   install_script_repo_tool cloud_enum   "https://github.com/initstring/cloud_enum.git"      "cloud_enum.py"   "python" ;;
+      nikto)        install_script_repo_tool nikto        "https://github.com/sullo/nikto.git"                "program/nikto.pl" "perl" ;;
+      nmap)         install_system_pkg nmap ;;
       *) echo "Tool $TOOL is not allowlisted" >&2; exit 2 ;;
     esac
     ;;
   uninstall-tool)
     case "$TOOL" in
-      subfinder|nuclei|httpx|gau|amass)
+      subfinder|nuclei|httpx|gau|amass|dnsx|assetfinder|chaos|waybackurls|katana|gf|unfurl|subjs|getJS|webanalyze|naabu|gowitness|subzy|socialhunter|s3scanner)
         rm -f "/usr/local/bin/${TOOL}"
         ;;
-      dnsrecon|theHarvester)
+      dnsrecon|theHarvester|bbot|waymore|uro|arjun|wafw00f|paramspider|linkfinder|secretfinder|cloud_enum|nikto)
         rm -f "/usr/local/bin/${TOOL}"
         rm -rf "/opt/${TOOL}"
+        ;;
+      nmap)
+        echo "nmap is a system package; remove it via your OS package manager (apt/dnf)." >&2
         ;;
       *) echo "Tool $TOOL is not allowlisted" >&2; exit 2 ;;
     esac
     ;;
   cleanup-legacy)
     case "$TOOL" in
-      subfinder|nuclei|httpx|gau|amass|dnsrecon|theHarvester)
+      subfinder|nuclei|httpx|gau|amass|dnsrecon|theHarvester|dnsx|assetfinder|chaos|bbot|waybackurls|waymore|paramspider|katana|uro|gf|unfurl|arjun|subjs|getJS|linkfinder|secretfinder|webanalyze|wafw00f|naabu|nmap|gowitness|subzy|socialhunter|nikto|cloud_enum|s3scanner)
         rm -f "/var/lib/reconflow-agent/bin/${TOOL}"
         rm -rf "/var/lib/reconflow-agent/uv-tools/${TOOL}"
         ;;
