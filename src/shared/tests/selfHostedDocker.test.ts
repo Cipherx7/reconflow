@@ -162,6 +162,10 @@ test('Docker configuration files enforce PostgreSQL default service, secret hygi
   assert.ok(dockerfile.includes('./node_modules/.bin/tsx'), 'Dockerfile must invoke local tsx binary directly');
   assert.ok(!dockerfile.includes('["npx", "tsx"'), 'Dockerfile must not rely on npx at runtime as non-root user');
   assert.ok(
+    dockerfile.includes('COPY --from=builder --chown=reconflow:reconflow /app/templates ./templates'),
+    'Dockerfile runner stage must copy /app/templates so server.ts can load bundled template JSON files at runtime',
+  );
+  assert.ok(
     dockerfile.includes('node scripts/check-no-google.mjs'),
     'Dockerfile must run clean bundle verification at build time',
   );
@@ -174,6 +178,42 @@ test('Docker configuration files enforce PostgreSQL default service, secret hygi
   assert.ok(!pkg.dependencies.vite, 'vite must be in devDependencies so Docker runner omits it');
   assert.ok(!pkg.dependencies.eslint, 'eslint must be in devDependencies so Docker runner omits it');
   assert.ok(!pkg.dependencies['pg-mem'], 'pg-mem must be in devDependencies so Docker runner omits it');
+
+  // Lockfile parity check: prevents `npm ci` EUSAGE failures inside Docker builds
+  const lockfile = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'package-lock.json'), 'utf8')) as {
+    packages: Record<string, { dependencies?: Record<string, string>; devDependencies?: Record<string, string>; version?: string }>;
+  };
+  const rootLock = lockfile.packages[''];
+  assert.ok(rootLock, 'package-lock.json must contain a root "" package entry');
+  assert.deepEqual(
+    rootLock.dependencies ?? {},
+    pkg.dependencies,
+    'package-lock.json root dependencies must match package.json for `npm ci`',
+  );
+  assert.deepEqual(
+    rootLock.devDependencies ?? {},
+    pkg.devDependencies,
+    'package-lock.json root devDependencies must match package.json for `npm ci`',
+  );
+  for (const depName of [...Object.keys(pkg.dependencies), ...Object.keys(pkg.devDependencies)]) {
+    assert.ok(
+      lockfile.packages[`node_modules/${depName}`]?.version,
+      `package-lock.json must include resolved entry for node_modules/${depName}`,
+    );
+  }
+  for (const nativeBinding of [
+    'node_modules/@esbuild/linux-x64',
+    'node_modules/@esbuild/linux-arm64',
+    'node_modules/@tailwindcss/oxide-linux-x64-gnu',
+    'node_modules/@tailwindcss/oxide-linux-arm64-gnu',
+    'node_modules/@rolldown/binding-linux-x64-gnu',
+    'node_modules/@rolldown/binding-linux-arm64-gnu',
+  ]) {
+    assert.ok(
+      lockfile.packages[nativeBinding],
+      `package-lock.json must include cross-platform Linux binding ${nativeBinding} for x64/arm64 Docker builds`,
+    );
+  }
 
   const compose = fs.readFileSync(path.join(ROOT_DIR, 'docker-compose.yml'), 'utf8');
   assert.ok(compose.includes('postgres:16.8-alpine'), 'docker-compose.yml must include PostgreSQL service by default');

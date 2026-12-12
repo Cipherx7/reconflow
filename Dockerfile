@@ -81,6 +81,7 @@ COPY --from=prod-deps --chown=reconflow:reconflow /app/node_modules ./node_modul
 COPY --from=builder --chown=reconflow:reconflow /app/dist ./dist
 COPY --from=agent-builder --chown=reconflow:reconflow /out ./dist/agent-releases
 COPY --from=builder --chown=reconflow:reconflow /app/packages ./packages
+COPY --from=builder --chown=reconflow:reconflow /app/templates ./templates
 COPY --from=builder --chown=reconflow:reconflow /app/scripts/install.sh ./scripts/install.sh
 COPY --from=builder --chown=reconflow:reconflow /app/scripts/check.sh ./scripts/check.sh
 COPY --from=builder --chown=reconflow:reconflow /app/server.ts ./server.ts
