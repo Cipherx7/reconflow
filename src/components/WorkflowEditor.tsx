@@ -45,8 +45,6 @@ import {
   Hash,
   GitBranch,
   Info,
-  Sun,
-  Moon,
 } from 'lucide-react';
 import { effectiveRisk } from '../../packages/nodes/risk';
 import { HIDE_REACT_FLOW_ATTRIBUTION } from '../shared/canvasConfig';
@@ -63,6 +61,7 @@ import type { ReconNodePlugin, WorkflowEdgeInstance, WorkflowNodeInstance } from
 import { useReconStore, type QuickAddAnchor } from '../store/useReconStore';
 import { DeletableEdge } from './DeletableEdge';
 import { ReconNodeCard } from './ReconNodeCard';
+import { ThemeToggleButton } from './ThemeToggleButton';
 import { RiskBadge } from './RiskBadge';
 import { NodeInspector } from './NodeInspector';
 import { RunConsole } from './RunConsole';
@@ -1757,20 +1756,11 @@ export function WorkflowEditor() {
           )}
 
           {/* Sun/Moon Theme Toggle (Section G1) */}
-          <button
-            type="button"
-            onClick={toggleTheme}
-            data-testid="theme-toggle-btn"
-            aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
-            title={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+          <ThemeToggleButton
+            theme={theme}
+            onToggle={toggleTheme}
             className="p-1.5 rounded text-[var(--rf-mut)] hover:text-[var(--rf-fg)] hover:bg-[var(--rf-panel2)] transition-colors"
-          >
-            {theme === 'dark' ? (
-              <Sun className="w-3.5 h-3.5" aria-hidden="true" />
-            ) : (
-              <Moon className="w-3.5 h-3.5" aria-hidden="true" />
-            )}
-          </button>
+          />
 
           <button
             type="button"

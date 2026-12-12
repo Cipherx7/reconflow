@@ -1,5 +1,7 @@
+import { flushSync } from 'react-dom';
 import { create } from 'zustand';
 import { apiUrl, detectWorkingApiBase } from '../client/apiBase';
+import { runAnimatedThemeChange, type ThemeTransitionOrigin } from '../utils/themeTransition';
 import {
   buildRecoveryLink,
   computeClientFingerprint,
@@ -357,8 +359,8 @@ interface ReconStoreState {
   setView: (v: AppView) => void;
   setWorkflowTab: (tab: WorkflowEditorTab) => void;
   setFocusedVersionId: (versionId: string | null) => void;
-  setTheme: (t: 'dark' | 'light') => void;
-  toggleTheme: () => void;
+  setTheme: (t: 'dark' | 'light', origin?: ThemeTransitionOrigin) => void;
+  toggleTheme: (origin?: ThemeTransitionOrigin) => void;
   setEdgeStyle: (style: EdgeLineStyle) => void;
   setDotIntensity: (intensity: number) => void;
   setCommandPaletteOpen: (open: boolean) => void;
@@ -1384,18 +1386,41 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
       }
     },
     setFocusedVersionId: (focusedVersionId) => set({ focusedVersionId }),
-    setTheme: (theme) => {
-      applyThemeToDom(theme);
-      try {
-        window.localStorage.setItem('reconflow-theme', theme);
-      } catch {
-        // ignore
+    setTheme: (theme, origin) => {
+      const prevTheme = get().theme;
+      if (prevTheme === theme) {
+        applyThemeToDom(theme);
+        try {
+          window.localStorage.setItem('reconflow-theme', theme);
+        } catch {
+          // ignore
+        }
+        return;
       }
-      set({ theme });
+      runAnimatedThemeChange({
+        fromTheme: prevTheme,
+        toTheme: theme,
+        origin,
+        commitTheme: () => {
+          applyThemeToDom(theme);
+          try {
+            window.localStorage.setItem('reconflow-theme', theme);
+          } catch {
+            // ignore
+          }
+          try {
+            flushSync(() => {
+              set({ theme });
+            });
+          } catch {
+            set({ theme });
+          }
+        },
+      });
     },
-    toggleTheme: () => {
+    toggleTheme: (origin) => {
       const next = get().theme === 'dark' ? 'light' : 'dark';
-      get().setTheme(next);
+      get().setTheme(next, origin);
     },
     setEdgeStyle: (edgeStyle) => {
       try {

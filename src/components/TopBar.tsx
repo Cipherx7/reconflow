@@ -11,15 +11,14 @@ import {
   LayoutGrid,
   Loader2,
   Menu,
-  Moon,
   Play,
   Server,
   Settings,
   Square,
-  Sun,
   X,
 } from 'lucide-react';
 import { useReconStore, type AppView, type WorkflowEditorTab } from '../store/useReconStore';
+import { ThemeToggleButton } from './ThemeToggleButton';
 
 const NAV_ITEMS: Array<{ id: AppView; label: string; icon: typeof LayoutGrid }> = [
   { id: 'workspace', label: 'Workspace', icon: LayoutGrid },
@@ -323,20 +322,11 @@ export function TopBar() {
           )
         ) : (
           <div className="flex items-center gap-1.5 shrink-0">
-            <button
-              type="button"
-              onClick={toggleTheme}
-              data-testid="theme-toggle-btn"
-              title={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
-              aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+            <ThemeToggleButton
+              theme={theme}
+              onToggle={toggleTheme}
               className="p-1.5 rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] text-[var(--rf-mut)] hover:text-[var(--rf-fg)] hover:border-[var(--rf-accent)]/60 transition-colors"
-            >
-              {theme === 'dark' ? (
-                <Sun className="w-3.5 h-3.5" aria-hidden="true" />
-              ) : (
-                <Moon className="w-3.5 h-3.5" aria-hidden="true" />
-              )}
-            </button>
+            />
             <button
               type="button"
               onClick={() => setCommandPaletteOpen(true)}

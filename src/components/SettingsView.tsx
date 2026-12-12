@@ -19,6 +19,7 @@ import { WORKSPACE_API_KEY_CATALOG } from '../../packages/nodes/registry';
 import { OPEN_SOURCE_CREDITS } from '../shared/canvasConfig';
 import type { GlobalRetentionSettings, RateLimitDefaults, RetentionDryRunResult } from '../shared/types';
 import { useReconStore } from '../store/useReconStore';
+import { extractOriginFromEvent } from '../utils/themeTransition';
 
 export function SettingsView() {
   const theme = useReconStore((s) => s.theme);
@@ -185,9 +186,11 @@ export function SettingsView() {
           <div className="flex items-center gap-1 p-1 rounded-md border border-[var(--rf-line)] bg-[var(--rf-panel)]">
             <button
               type="button"
-              onClick={() => setTheme('dark')}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-[12px] font-medium ${
-                theme === 'dark' ? 'bg-[var(--rf-panel2)] text-[var(--rf-fg)]' : 'text-[var(--rf-mut)]'
+              data-testid="settings-theme-dark"
+              aria-pressed={theme === 'dark'}
+              onClick={(e) => setTheme('dark', extractOriginFromEvent(e))}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-[12px] font-medium transition-colors ${
+                theme === 'dark' ? 'bg-[var(--rf-panel2)] text-[var(--rf-fg)]' : 'text-[var(--rf-mut)] hover:text-[var(--rf-fg)]'
               }`}
             >
               <Moon className="w-3.5 h-3.5" aria-hidden="true" />
@@ -195,9 +198,11 @@ export function SettingsView() {
             </button>
             <button
               type="button"
-              onClick={() => setTheme('light')}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-[12px] font-medium ${
-                theme === 'light' ? 'bg-[var(--rf-panel2)] text-[var(--rf-fg)]' : 'text-[var(--rf-mut)]'
+              data-testid="settings-theme-light"
+              aria-pressed={theme === 'light'}
+              onClick={(e) => setTheme('light', extractOriginFromEvent(e))}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-[12px] font-medium transition-colors ${
+                theme === 'light' ? 'bg-[var(--rf-panel2)] text-[var(--rf-fg)]' : 'text-[var(--rf-mut)] hover:text-[var(--rf-fg)]'
               }`}
             >
               <Sun className="w-3.5 h-3.5" aria-hidden="true" />
