@@ -681,12 +681,18 @@ export function ServerOnboardingWizard({
   return (
     <div
       className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-3 sm:p-5"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
       role="dialog"
       aria-modal="true"
       aria-label={`Server setup wizard — ${server.name}`}
       data-testid="server-onboarding-wizard"
     >
-      <div className="w-full max-w-5xl h-[88vh] max-h-[820px] flex flex-col rounded-lg border border-[var(--rf-line)] bg-[var(--rf-panel)] shadow-2xl overflow-hidden">
+      <div
+        className="w-full max-w-5xl h-[88vh] max-h-[820px] flex flex-col rounded-lg border border-[var(--rf-line)] bg-[var(--rf-panel)] shadow-2xl overflow-hidden"
+        onClick={(e) => e.stopPropagation()}
+      >
         {/* Top Wizard Bar */}
         <div className="shrink-0 px-5 py-3.5 border-b border-[var(--rf-line)] flex items-center justify-between gap-3 bg-[var(--rf-bg)]">
           <div className="min-w-0">

@@ -18,11 +18,17 @@ export function OnboardingWizard() {
   return (
     <div
       className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) setOnboardingModalServerId(null);
+      }}
       role="dialog"
       aria-modal="true"
       aria-label="Server onboarding wizard"
     >
-      <div className="w-full max-w-2xl max-h-[86vh] flex flex-col rounded-lg border border-[var(--rf-line)] bg-[var(--rf-panel)] overflow-hidden">
+      <div
+        className="w-full max-w-2xl max-h-[86vh] flex flex-col rounded-lg border border-[var(--rf-line)] bg-[var(--rf-panel)] overflow-hidden"
+        onClick={(e) => e.stopPropagation()}
+      >
         {/* Header */}
         <div className="px-5 py-3.5 border-b border-[var(--rf-line)] flex items-center justify-between gap-3">
           <div>

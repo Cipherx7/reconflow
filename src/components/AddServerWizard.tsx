@@ -52,6 +52,7 @@ import {
 import { cleanToolVersion } from '../shared/toolVersion';
 import type { ServerRecord, ServerSystemFamily } from '../shared/types';
 import { useReconStore, type AgentEnrollResponse } from '../store/useReconStore';
+import { AgentConnectionFlow } from './AgentConnectionFlow';
 import { LiveInstallTerminal, type LiveTerminalEntry } from './LiveInstallTerminal';
 import { ServerReachabilityPanel } from './ServerReachabilityPanel';
 
@@ -491,10 +492,16 @@ export function AddServerWizard({
     }
   }, [serverId, enrollData]);
 
+  const autoRegeneratingServerRef = useRef<string | null>(null);
+
   // When resuming on Step 2 or Step 4 without an active enroll token, generate one automatically
+  // Note: do NOT put `busy` in the dependency array — doing so triggers cleanup on setBusy(true)
+  // and leaves `busy` stuck true forever!
   useEffect(() => {
-    if (!serverId || enrollData || busy || agentAuthenticated) return;
+    if (!serverId || enrollData || agentAuthenticated) return;
     if (step !== 2 && step !== 4) return;
+    if (autoRegeneratingServerRef.current === serverId) return;
+    autoRegeneratingServerRef.current = serverId;
     let cancelled = false;
     setBusy(true);
     void regenerateAgentEnrollToken(serverId, agentMode)
@@ -507,12 +514,15 @@ export function AddServerWizard({
         }
       })
       .finally(() => {
+        autoRegeneratingServerRef.current = null;
         if (!cancelled) setBusy(false);
       });
     return () => {
       cancelled = true;
+      autoRegeneratingServerRef.current = null;
+      setBusy(false);
     };
-  }, [serverId, enrollData, busy, agentAuthenticated, step, agentMode, regenerateAgentEnrollToken]);
+  }, [serverId, enrollData, agentAuthenticated, step, agentMode, regenerateAgentEnrollToken]);
 
   const handleClosePaused = () => {
     if (serverId && step < TOTAL_WIZARD_STEPS) {
@@ -536,14 +546,20 @@ export function AddServerWizard({
     onClose();
   };
 
-  // Escape key closes modal cleanly and keeps draft resumable
+  const handleClosePausedRef = useRef(handleClosePaused);
+  handleClosePausedRef.current = handleClosePaused;
+
+  // Escape key always closes modal cleanly and keeps draft resumable
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !busy) handleClosePaused();
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        handleClosePausedRef.current();
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [busy, serverId, step, installingTools]);
+  }, []);
 
   // Live SSE subscription once a server record exists
   useEffect(() => {
@@ -952,8 +968,8 @@ export function AddServerWizard({
   return (
     <div
       className="fixed inset-0 z-[60] bg-black/75 flex items-center justify-center p-2 sm:p-5"
-      onClick={() => {
-        if (!busy) handleClosePaused();
+      onClick={(e) => {
+        if (e.target === e.currentTarget) handleClosePaused();
       }}
       role="dialog"
       aria-modal="true"
@@ -988,11 +1004,10 @@ export function AddServerWizard({
           <button
             type="button"
             onClick={handleClosePaused}
-            disabled={busy}
             data-testid="close-add-server-wizard-btn"
             title={serverId ? 'Close and continue setup later' : 'Close'}
             aria-label="Close Add server wizard"
-            className="p-1.5 rounded-md text-[var(--rf-mut)] hover:text-[var(--rf-fg)] hover:bg-[var(--rf-bg)] disabled:opacity-40 transition-colors focus-visible:outline-2 focus-visible:outline-[var(--rf-accent)]"
+            className="p-2 rounded-md text-[var(--rf-mut)] hover:text-[var(--rf-fg)] hover:bg-[var(--rf-bg)] cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-[var(--rf-accent)]"
           >
             <X className="w-4 h-4" />
           </button>
@@ -1381,7 +1396,7 @@ docker run -d --name reconflow-agent --restart unless-stopped \\
                     <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0 text-[var(--rf-accent)]" aria-hidden="true" />
                     <span>
                       Waiting for preflight report from <strong className="text-[var(--rf-fg)]">{name}</strong>. You can also click{' '}
-                      <strong className="text-[var(--rf-fg)]">Skip check</strong> below (Step 2 will stay marked Skipped, not Completed).
+                      <strong className="text-[var(--rf-fg)]">Skip check</strong> below.
                     </span>
                   </div>
                 )}
@@ -1688,78 +1703,28 @@ docker run -d --name reconflow-agent --restart unless-stopped \\
                   </div>
                 )}
 
-                {/* Merged Live Connection Status */}
-                <div className="rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)]/80 p-4 space-y-3" data-testid="merged-connect-status">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="text-[13px] font-semibold text-[var(--rf-fg)]">Live agent connection</div>
-                    <span
-                      data-testid="agent-live-state-badge"
-                      className={`font-mono text-[11.5px] font-medium ${
-                        agentAuthenticated
-                          ? 'text-[var(--rf-ok)]'
-                          : liveState === 'connected'
-                            ? 'text-[var(--rf-accent)]'
-                            : 'text-[var(--rf-warn)]'
-                      }`}
-                    >
-                      {agentAuthenticated
-                        ? 'Authenticated'
-                        : liveState === 'connected'
-                          ? 'Tunnel connected · verifying key'
-                          : 'Listening for agent'}
-                    </span>
-                  </div>
-
-                  {/* 3-stage live indicator */}
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 font-mono text-[11.5px]">
-                    {[
-                      {
-                        id: 'waiting',
-                        label: '1. Listening for enroll',
-                        reached: true,
-                      },
-                      {
-                        id: 'connected',
-                        label: '2. Tunnel connected',
-                        reached: liveState === 'connected' || agentAuthenticated,
-                      },
-                      {
-                        id: 'authenticated',
-                        label: '3. Ed25519 authenticated',
-                        reached: agentAuthenticated,
-                      },
-                    ].map((stage) => (
-                      <div
-                        key={stage.id}
-                        className={`rounded-md border p-2.5 flex items-center gap-2 ${
-                          stage.reached
-                            ? 'border-[var(--rf-ok)]/45 bg-[var(--rf-ok)]/[0.06] text-[var(--rf-fg)]'
-                            : 'border-[var(--rf-line)] bg-[var(--rf-panel)]/50 text-[var(--rf-mut)]'
-                        }`}
-                      >
-                        {stage.reached ? (
-                          <CheckCircle2 className="w-3.5 h-3.5 text-[var(--rf-ok)] shrink-0" aria-hidden="true" />
-                        ) : (
-                          <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0 text-[var(--rf-mut)]" aria-hidden="true" />
-                        )}
-                        <span className="truncate">{stage.label}</span>
-                      </div>
-                    ))}
-                  </div>
+                {/* Merged Live Connection Status — 3-Step Visual Flow */}
+                <div className="rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)]/80 p-4 space-y-4" data-testid="merged-connect-status">
+                  <AgentConnectionFlow
+                    liveState={liveState}
+                    agentAuthenticated={agentAuthenticated}
+                    serverName={currentServer?.name ?? name}
+                    agentHostname={currentServer?.agentHostname ?? null}
+                  />
 
                   {agentAuthenticated && currentServer ? (
-                    <div className="rounded-md border border-[var(--rf-ok)]/45 bg-[var(--rf-ok)]/[0.08] p-3 text-[12px] text-[var(--rf-fg)] space-y-1">
+                    <div className="pt-3 border-t border-[var(--rf-line)]/60 text-[12px] text-[var(--rf-fg)] space-y-1">
                       <div className="font-semibold text-[var(--rf-ok)] flex items-center gap-2">
                         <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
                         Agent authenticated and online
                       </div>
                       <p className="text-[var(--rf-mut)]">
                         Connected as <code className="font-mono font-semibold text-[var(--rf-fg)]">agent@{currentServer.agentHostname ?? currentServer.host}</code>{' '}
-                        ({currentServer.osInfo ?? 'Linux'} {currentServer.arch ?? ''}). Continue to Step 5 to verify signed execution.
+                        ({currentServer.osInfo ?? 'Linux'} {currentServer.arch ?? ''}). Ready to verify signed execution.
                       </p>
                     </div>
                   ) : (
-                    <div className="text-[11.5px] text-[var(--rf-mut)] space-y-1 pt-1">
+                    <div className="pt-3 border-t border-[var(--rf-line)]/60 text-[11.5px] text-[var(--rf-mut)] space-y-1">
                       <div className="font-medium text-[var(--rf-fg)]">Troubleshooting if it does not connect after 30s:</div>
                       <ul className="list-disc list-inside space-y-1">
                         <li>
@@ -2084,7 +2049,6 @@ docker run -d --name reconflow-agent --restart unless-stopped \\
                   disabled={!preflight}
                   onClick={handleStep2Next}
                   data-testid="wizard-step2-next"
-                  title={!preflight ? 'Run the preflight check or click Skip check to continue.' : undefined}
                   className="px-4 py-2 rounded-md bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] text-[12.5px] font-medium hover:brightness-105 disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap transition-colors"
                 >
                   Next: Permissions
@@ -2105,26 +2069,15 @@ docker run -d --name reconflow-agent --restart unless-stopped \\
             )}
 
             {step === 4 && (
-              <>
-                {!agentAuthenticated && (
-                  <span
-                    data-testid="wizard-step4-gate-hint"
-                    className="text-[11.5px] text-[var(--rf-mut)]"
-                  >
-                    Connect the agent to unlock Step 5
-                  </span>
-                )}
-                <button
-                  type="button"
-                  disabled={!agentAuthenticated}
-                  onClick={() => setStep(5)}
-                  data-testid="wizard-step4-next"
-                  title={!agentAuthenticated ? 'Run the install command and wait for agent authentication before continuing.' : undefined}
-                  className="px-4 py-2 rounded-md bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] text-[12.5px] font-medium hover:brightness-105 disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap transition-colors"
-                >
-                  Next: Test connection
-                </button>
-              </>
+              <button
+                type="button"
+                disabled={!agentAuthenticated}
+                onClick={() => setStep(5)}
+                data-testid="wizard-step4-next"
+                className="px-4 py-2 rounded-md bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] text-[12.5px] font-medium hover:brightness-105 disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap transition-colors"
+              >
+                Next: Test connection
+              </button>
             )}
 
             {step === 5 && (
@@ -2147,7 +2100,6 @@ docker run -d --name reconflow-agent --restart unless-stopped \\
                   disabled={!testResult?.ok}
                   onClick={() => setStep(6)}
                   data-testid="wizard-step5-next"
-                  title={!testResult?.ok ? 'Run the connection test or click Skip test to continue.' : undefined}
                   className="px-4 py-2 rounded-md bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] text-[12.5px] font-medium hover:brightness-105 disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap transition-colors"
                 >
                   Next: Install tools

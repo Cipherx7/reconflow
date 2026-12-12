@@ -229,8 +229,61 @@ html.rf-theme-transitioning *::after {
   opacity: 0;
 }
 
+/* Live agent connection flow animations */
+@keyframes rf-flow-dash-move {
+  from {
+    stroke-dashoffset: 24;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes rf-signal-pulse {
+  0%, 100% {
+    opacity: 0.25;
+  }
+  50% {
+    opacity: 0.95;
+  }
+}
+
+@keyframes rf-cursor-fade {
+  0%, 49% {
+    opacity: 0.95;
+  }
+  50%, 100% {
+    opacity: 0.2;
+  }
+}
+
+.rf-flow-dash {
+  animation: rf-flow-dash-move 1.15s linear infinite;
+}
+
+.rf-flow-dash-slow {
+  animation: rf-flow-dash-move 1.7s linear infinite;
+}
+
+.rf-signal-arc-1 {
+  animation: rf-signal-pulse 1.5s ease-in-out infinite;
+}
+
+.rf-signal-arc-2 {
+  animation: rf-signal-pulse 1.5s ease-in-out 0.35s infinite;
+}
+
+.rf-cursor-blink {
+  animation: rf-cursor-fade 1.1s steps(1, end) infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .react-flow__edge.animated .react-flow__edge-path {
+  .react-flow__edge.animated .react-flow__edge-path,
+  .rf-flow-dash,
+  .rf-flow-dash-slow,
+  .rf-signal-arc-1,
+  .rf-signal-arc-2,
+  .rf-cursor-blink {
     animation: none !important;
   }
 

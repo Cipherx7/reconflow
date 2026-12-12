@@ -745,105 +745,107 @@ export function ServersView() {
         </div>
       </div>
 
-      {/* Telemetry & Host Metadata Grid */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 font-mono text-[11.5px]">
-        <div className="rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] p-3">
-          <div className="text-[10px] uppercase text-[var(--rf-mut)]">OS / Arch</div>
-          <div className="mt-1 text-[var(--rf-fg)] truncate" title={selectedServer.osInfo ?? ''}>
-            {selectedServer.osInfo ?? 'not detected'}
+      {/* Telemetry & Host Metadata Grid (unboxed, clean structured layout) */}
+      <div className="space-y-4 py-1" data-testid="server-metadata-summary">
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-x-6 gap-y-4 font-mono text-[11.5px]">
+          <div className="min-w-0">
+            <div className="text-[10.5px] uppercase tracking-wider text-[var(--rf-mut)]">OS / Arch</div>
+            <div className="mt-1 text-[12.5px] text-[var(--rf-fg)] truncate" title={selectedServer.osInfo ?? ''}>
+              {selectedServer.osInfo ?? 'not detected'}
+            </div>
+            <div className="mt-0.5 text-[var(--rf-mut)]">{selectedServer.arch ?? '—'}</div>
           </div>
-          <div className="text-[var(--rf-mut)]">{selectedServer.arch ?? '—'}</div>
+          <div className="min-w-0">
+            <div className="text-[10.5px] uppercase tracking-wider text-[var(--rf-mut)]">Latency &amp; Last seen</div>
+            <div className="mt-1 text-[12.5px] text-[var(--rf-fg)] tabular-nums">
+              {selectedServer.latencyMs !== null ? `${selectedServer.latencyMs} ms` : 'unverified'}
+            </div>
+            <div className="mt-0.5 text-[var(--rf-mut)] tabular-nums">
+              {selectedServer.lastSeenAt ? new Date(selectedServer.lastSeenAt).toLocaleTimeString() : 'never'}
+            </div>
+          </div>
+          <div className="min-w-0">
+            <div className="text-[10.5px] uppercase tracking-wider text-[var(--rf-mut)]">Load &amp; Jobs</div>
+            <div className="mt-1 text-[12.5px] text-[var(--rf-fg)] tabular-nums">
+              {selectedHealth ? `${selectedHealth.runningJobs} running` : '0 running'}
+            </div>
+            <div className="mt-0.5 text-[var(--rf-mut)] tabular-nums">max {selectedServer.maxConcurrency} concurrent</div>
+          </div>
+          <div className="min-w-0">
+            <div className="text-[10.5px] uppercase tracking-wider text-[var(--rf-mut)]">
+              {isAgent ? 'Agent Mode / User' : 'Tags'}
+            </div>
+            <div className="mt-1 text-[12.5px] text-[var(--rf-fg)] truncate">
+              {isAgent
+                ? selectedServer.agentMode ?? 'recon-only'
+                : selectedServer.tags.length > 0
+                  ? selectedServer.tags.join(', ')
+                  : 'none'}
+            </div>
+            <div className="mt-0.5 text-[var(--rf-mut)] truncate">
+              {isAgent ? `user: ${selectedServer.agentRunAsUser ?? 'reconflow-agent'}` : `PM: ${selectedServer.packageManager ?? '—'}`}
+            </div>
+          </div>
         </div>
-        <div className="rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] p-3">
-          <div className="text-[10px] uppercase text-[var(--rf-mut)]">Latency &amp; Last seen</div>
-          <div className="mt-1 text-[var(--rf-fg)]">
-            {selectedServer.latencyMs !== null ? `${selectedServer.latencyMs} ms` : 'unverified'}
-          </div>
-          <div className="text-[var(--rf-mut)]">
-            {selectedServer.lastSeenAt ? new Date(selectedServer.lastSeenAt).toLocaleTimeString() : 'never'}
-          </div>
-        </div>
-        <div className="rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] p-3">
-          <div className="text-[10px] uppercase text-[var(--rf-mut)]">Load &amp; Jobs</div>
-          <div className="mt-1 text-[var(--rf-fg)]">
-            {selectedHealth ? `${selectedHealth.runningJobs} running` : '0 running'}
-          </div>
-          <div className="text-[var(--rf-mut)]">max {selectedServer.maxConcurrency} concurrent</div>
-        </div>
-        <div className="rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] p-3">
-          <div className="text-[10px] uppercase text-[var(--rf-mut)]">
-            {isAgent ? 'Agent Mode / User' : 'Tags'}
-          </div>
-          <div className="mt-1 text-[var(--rf-fg)] truncate">
-            {isAgent
-              ? selectedServer.agentMode ?? 'recon-only'
-              : selectedServer.tags.length > 0
-                ? selectedServer.tags.join(', ')
-                : 'none'}
-          </div>
-          <div className="text-[var(--rf-mut)]">
-            {isAgent ? `user: ${selectedServer.agentRunAsUser ?? 'reconflow-agent'}` : `PM: ${selectedServer.packageManager ?? '—'}`}
-          </div>
-        </div>
-      </div>
 
-      {/* Cryptographic Trust & Credential Summary */}
-      {isAgent ? (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-[12px]">
-          <div className="rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] p-3 space-y-1">
-            <div className="font-mono text-[10.5px] uppercase text-[var(--rf-mut)] flex items-center gap-1.5">
-              <KeyRound className="w-3.5 h-3.5" aria-hidden="true" />
-              Agent Ed25519 Identity
+        {/* Cryptographic Trust & Credential Summary */}
+        {isAgent ? (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-x-8 gap-y-4 pt-4 border-t border-[var(--rf-line)]/60 text-[12px]">
+            <div className="min-w-0 space-y-1">
+              <div className="font-mono text-[10.5px] uppercase tracking-wider text-[var(--rf-mut)] flex items-center gap-1.5">
+                <KeyRound className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                Agent Ed25519 Identity
+              </div>
+              <div className="font-mono text-[12.5px] text-[var(--rf-fg)] truncate" title={selectedServer.agentKeyFingerprint ?? ''}>
+                {selectedServer.agentKeyFingerprint ?? 'Pending one-time enrollment'}
+              </div>
+              <div className="text-[var(--rf-mut)]">
+                Outbound WSS challenge-response · zero SSH keys stored.
+              </div>
             </div>
-            <div className="font-mono text-[var(--rf-fg)] truncate">
-              {selectedServer.agentKeyFingerprint ?? 'Pending one-time enrollment'}
-            </div>
-            <div className="text-[var(--rf-mut)]">
-              Outbound WSS challenge-response · zero SSH keys stored.
-            </div>
-          </div>
-          <div className="rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] p-3 space-y-1">
-            <div className="font-mono text-[10.5px] uppercase text-[var(--rf-mut)] flex items-center gap-1.5">
-              <Shield className="w-3.5 h-3.5" aria-hidden="true" />
-              Workspace Signing Trust (ECDSA P-256)
-            </div>
-            <div className="font-mono text-[var(--rf-fg)] truncate">
-              {workspaceSigningKey?.fingerprint ?? 'Browser signing key active'}
-            </div>
-            <div className="text-[var(--rf-mut)]">
-              Every job is signed in your browser and verified by the agent before execution.
-            </div>
-          </div>
-        </div>
-      ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-[12px]">
-          <div className="rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] p-3 space-y-1">
-            <div className="font-mono text-[10.5px] uppercase text-[var(--rf-mut)] flex items-center gap-1.5">
-              <KeyRound className="w-3.5 h-3.5" aria-hidden="true" />
-              Browser-encrypted credential
-            </div>
-            <div className="font-mono text-[var(--rf-fg)]">{selectedServer.credentialFingerprint}</div>
-            <div className="text-[var(--rf-mut)]">
-              PBKDF2 + AES-256-GCM ciphertext · {selectedServer.authType.replace('_', ' ')}
-              {selectedServer.hasProviderConfig ? ' · provider YAML stored' : ''}
+            <div className="min-w-0 space-y-1">
+              <div className="font-mono text-[10.5px] uppercase tracking-wider text-[var(--rf-mut)] flex items-center gap-1.5">
+                <Shield className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                Workspace Signing Trust (ECDSA P-256)
+              </div>
+              <div className="font-mono text-[12.5px] text-[var(--rf-fg)] truncate" title={workspaceSigningKey?.fingerprint ?? ''}>
+                {workspaceSigningKey?.fingerprint ?? 'Browser signing key active'}
+              </div>
+              <div className="text-[var(--rf-mut)]">
+                Every job is signed in your browser and verified by the agent before execution.
+              </div>
             </div>
           </div>
-          <div className="rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] p-3 space-y-1">
-            <div className="font-mono text-[10.5px] uppercase text-[var(--rf-mut)] flex items-center gap-1.5">
-              <Shield className="w-3.5 h-3.5" aria-hidden="true" />
-              SSH Host Key (TOFU)
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-x-8 gap-y-4 pt-4 border-t border-[var(--rf-line)]/60 text-[12px]">
+            <div className="min-w-0 space-y-1">
+              <div className="font-mono text-[10.5px] uppercase tracking-wider text-[var(--rf-mut)] flex items-center gap-1.5">
+                <KeyRound className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                Browser-encrypted credential
+              </div>
+              <div className="font-mono text-[12.5px] text-[var(--rf-fg)] truncate">{selectedServer.credentialFingerprint}</div>
+              <div className="text-[var(--rf-mut)]">
+                PBKDF2 + AES-256-GCM ciphertext · {selectedServer.authType.replace('_', ' ')}
+                {selectedServer.hasProviderConfig ? ' · provider YAML stored' : ''}
+              </div>
             </div>
-            <div className="font-mono text-[var(--rf-fg)] truncate">
-              {selectedServer.hostKeyFingerprint ?? 'Pending first SSH verification'}
-            </div>
-            <div className="text-[var(--rf-mut)]">
-              {selectedServer.hostKeyTrusted
-                ? 'Pinned fingerprint active — unexpected host key changes are refused.'
-                : 'Will pin on first successful SSH handshake.'}
+            <div className="min-w-0 space-y-1">
+              <div className="font-mono text-[10.5px] uppercase tracking-wider text-[var(--rf-mut)] flex items-center gap-1.5">
+                <Shield className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                SSH Host Key (TOFU)
+              </div>
+              <div className="font-mono text-[12.5px] text-[var(--rf-fg)] truncate">
+                {selectedServer.hostKeyFingerprint ?? 'Pending first SSH verification'}
+              </div>
+              <div className="text-[var(--rf-mut)]">
+                {selectedServer.hostKeyTrusted
+                  ? 'Pinned fingerprint active — unexpected host key changes are refused.'
+                  : 'Will pin on first successful SSH handshake.'}
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        )}
+      </div>
 
       {/* Guided Setup Status Summary Card (SSH mode) */}
       {!isAgent && (activeOnboarding || activeConnectionReport) && (
