@@ -14,6 +14,8 @@ Queries ProjectDiscovery Chaos public subdomain dataset via PDCP API key (env-in
 - **Input item types:** `domain`, `host`
 - **Output item type:** `host`
 - **Default rate limit:** 10
+- **Base risk:** Passive
+- **Options that raise risk:** None (risk does not change with options).
 
 ## API Keys
 

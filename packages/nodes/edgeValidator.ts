@@ -9,6 +9,7 @@ import type { CanonicalItemType } from './schema';
  */
 export const PORT_TYPE_TO_CANONICAL: Record<PortType, CanonicalItemType | 'any'> = {
   any: 'any',
+  trigger: 'trigger',
   domains: 'domain',
   hosts: 'host',
   urls: 'url',
@@ -27,6 +28,7 @@ export const PORT_TYPE_TO_CANONICAL: Record<PortType, CanonicalItemType | 'any'>
 };
 
 export const CANONICAL_TO_PORT_TYPE: Record<CanonicalItemType, PortType> = {
+  trigger: 'trigger',
   domain: 'domains',
   host: 'hosts',
   url: 'urls',
@@ -72,6 +74,7 @@ const EXPLICIT_ADAPTERS: Record<string, { label: string; allowedTargets?: Set<st
  * converts `domain`/`host`/`port` -> `url`, `unfurl` extracts `domain`/`host`/`param` from `url`).
  */
 const ADAPTER_NODE_INPUTS: Record<string, Set<CanonicalItemType>> = {
+  target: new Set(['trigger']),
   httpx: new Set(['domain', 'host', 'url', 'port']),
   dnsx: new Set(['domain', 'host']),
   naabu: new Set(['domain', 'host', 'asn']),
@@ -110,6 +113,25 @@ export function validateTypedEdge(params: {
   targetLabel?: string;
 }): EdgeCompatibilityResult {
   const { sourcePortType, targetPortType, targetNodeType, sourceLabel, targetLabel } = params;
+
+  // Trigger ports strictly feed Target nodes (or trigger-accepting ports) so targets always pass scope validation
+  if (sourcePortType === 'trigger') {
+    if (targetPortType === 'trigger' || targetNodeType === 'target') {
+      return { compatible: true };
+    }
+    return {
+      compatible: false,
+      reason: `Trigger "${sourceLabel ?? 'Trigger'}" cannot connect directly to "${targetLabel ?? targetPortType}".`,
+      suggestion: 'Connect triggers into a Target node first so targets are validated against workflow Scope.',
+    };
+  }
+  if (targetPortType === 'trigger') {
+    return {
+      compatible: false,
+      reason: `Cannot connect: "${targetLabel ?? 'Target'}" input port expects a Trigger event, not "${sourcePortType}".`,
+      suggestion: 'Connect a Trigger node (Manual, Schedule, Webhook, or Telegram) to this input.',
+    };
+  }
 
   // Utility / generic nodes (`any`) accept or forward any canonical item type
   if (sourcePortType === 'any' || targetPortType === 'any') {

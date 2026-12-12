@@ -48,8 +48,19 @@ import {
   loadLocalWorkspaceBlob,
   saveLocalWorkspaceBlob,
 } from '../client/localWorkspaceFallback';
-import { computeAutoLayout, getDownstreamSubgraph, validateAndPlanDag } from '../shared/dag';
-import { getNodePlugin } from '../shared/nodes';
+import {
+  applyDefaultServerToWorkflowNodes,
+  getDownstreamSubgraph,
+  isServerRequiringNode,
+  validateAndPlanDag,
+} from '../shared/dag';
+import {
+  computeLayeredLayout,
+  type ChainLayoutLabel,
+  type EdgeRoute,
+  type NodeDimensions,
+} from '../shared/layout';
+import { checkEdgeCompatibility, getNodePlugin } from '../shared/nodes';
 import { buildTemplates } from '../shared/templates';
 import { buildFullManualSetupScript, DEFAULT_SELECTED_TOOL_IDS, type SelectableToolInfo } from '../shared/onboardingLogic';
 import { SingleFlightWorkflowSaver, type SaveExecutionResult } from '../shared/workflowSync';
@@ -59,12 +70,14 @@ import type {
   AuditEntry,
   ConnectionProbeReport,
   DeploymentMode,
+  GlobalRetentionSettings,
   LogEntry,
   OnboardingMode,
   OnboardingSession,
   PreflightReport,
   RateLimitDefaults,
   ReconItem,
+  RetentionDryRunResult,
   RunRecord,
   ScheduleGrantSummary,
   ScopeConfig,
@@ -72,6 +85,7 @@ import type {
   ServerInstallLogEntry,
   ServerRecord,
   ServerSystemFamily,
+  StageGroup,
   StorageDiagnostics,
   WorkflowEdgeInstance,
   WorkflowGraph,
@@ -127,7 +141,7 @@ function loadInitialEdgeStyle(): EdgeLineStyle {
   } catch {
     // Ignore storage unavailability
   }
-  return 'straight';
+  return 'curved';
 }
 
 function loadInitialDotIntensity(): number {
@@ -144,11 +158,19 @@ function loadInitialDotIntensity(): number {
 }
 
 function loadInitialTheme(): 'dark' | 'light' {
+  if (typeof window === 'undefined') return 'dark';
   try {
     const saved = window.localStorage.getItem('reconflow-theme');
     if (saved === 'light' || saved === 'dark') return saved;
   } catch {
     // Ignore storage unavailability
+  }
+  try {
+    if (typeof window.matchMedia === 'function') {
+      return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+    }
+  } catch {
+    // Ignore matchMedia failure
   }
   return 'dark';
 }
@@ -172,6 +194,17 @@ function updateUrlHash(hash: string): void {
 interface HistoryEntry {
   nodes: WorkflowNodeInstance[];
   edges: WorkflowEdgeInstance[];
+  stageGroups?: StageGroup[];
+  edgeRoutes?: Record<string, EdgeRoute>;
+}
+
+export interface QuickAddAnchor {
+  sourceNodeId: string;
+  sourceHandle: string;
+  clientX: number;
+  clientY: number;
+  flowX: number;
+  flowY: number;
 }
 
 interface WorkspaceSnapshotResponse {
@@ -283,6 +316,7 @@ interface ReconStoreState {
   auditLogs: AuditEntry[];
   transportMode: 'mock' | 'ssh';
   rateLimits: RateLimitDefaults;
+  retentionSettings: GlobalRetentionSettings;
 
   // Undo / Redo & Immutable Version History
   past: HistoryEntry[];
@@ -292,6 +326,17 @@ interface ReconStoreState {
   focusedVersionId: string | null;
   workflowVersions: WorkflowVersionRecord[];
   workflowVersionsLoading: boolean;
+
+  // Canvas Interaction & Layout UI State
+  quickAddAnchor: QuickAddAnchor | null;
+  triggerMigrationNotice: string | null;
+  layoutChainLabels: ChainLayoutLabel[];
+  layoutAnimating: boolean;
+  edgeRoutes: Record<string, EdgeRoute>;
+  hoveredNodeId: string | null;
+  fitViewNonce: number;
+  lastChosenServerIdByWorkflow: Record<string, string>;
+  assignServerModalOpen: boolean;
 
   // Onboarding live session & guided wizard
   onboardingSessions: Record<string, OnboardingSession>;
@@ -313,12 +358,16 @@ interface ReconStoreState {
   setWorkflowTab: (tab: WorkflowEditorTab) => void;
   setFocusedVersionId: (versionId: string | null) => void;
   setTheme: (t: 'dark' | 'light') => void;
+  toggleTheme: () => void;
   setEdgeStyle: (style: EdgeLineStyle) => void;
   setDotIntensity: (intensity: number) => void;
   setCommandPaletteOpen: (open: boolean) => void;
   setNewWorkflowModalOpen: (open: boolean) => void;
   setImportWorkflowModalOpen: (open: boolean) => void;
   setJsEditorNodeId: (nodeId: string | null) => void;
+  setHoveredNodeId: (nodeId: string | null) => void;
+  setAssignServerModalOpen: (open: boolean) => void;
+  clearEdgeRoutes: () => void;
   setCloudHistoryOpen: (open: boolean) => void;
   dismissRecoveryBanner: () => void;
   dismissConflictBanner: () => void;
@@ -418,7 +467,7 @@ interface ReconStoreState {
       description?: string;
       targetLabel?: string;
       settings: WorkflowSettings;
-      applyDefaultServerToNodes?: boolean;
+      applyDefaultServerToAllNodes?: boolean;
     },
     opts?: { silent?: boolean },
   ) => Promise<void>;
@@ -437,18 +486,33 @@ interface ReconStoreState {
 
   // Workflow mutations (all trigger debounced cloud autosave)
   setNodesAndEdges: (nodes: WorkflowNodeInstance[], edges: WorkflowEdgeInstance[], pushHistory?: boolean) => void;
-  addNode: (type: string, position?: { x: number; y: number }) => void;
+  addNode: (type: string, position?: { x: number; y: number }) => string | null;
+  addNodeAndConnect: (params: {
+    type: string;
+    position: { x: number; y: number };
+    sourceNodeId: string;
+    sourceHandle?: string;
+  }) => string | null;
+  insertNodeOnEdge: (params: {
+    type: string;
+    edgeId: string;
+    position: { x: number; y: number };
+  }) => { ok: boolean; nodeId?: string; reason?: string };
   updateNodeConfig: (nodeId: string, patch: Record<string, unknown>) => void;
   resetNodeConfig: (nodeId: string) => void;
   updateNodeServer: (nodeId: string, serverId: string | null) => void;
+  bulkAssignServerToUnassignedNodes: (serverId: string) => void;
   updateNodeLabel: (nodeId: string, label: string) => void;
+  setQuickAddAnchor: (anchor: QuickAddAnchor | null) => void;
+  dismissTriggerMigrationNotice: () => void;
+  ensureManualTriggerIfLegacy: () => void;
   deleteNode: (nodeId: string) => void;
   deleteEdge: (edgeId: string) => void;
   copySelectedNode: () => void;
   pasteNode: () => void;
   undo: () => void;
   redo: () => void;
-  autoLayout: () => void;
+  autoLayout: (nodeSizes?: Record<string, NodeDimensions>) => Promise<void>;
   updateScope: (patch: Partial<ScopeConfig>) => void;
   toggleWorkflowPassiveOnly: () => void;
   acknowledgeAuthorization: () => Promise<void>;
@@ -554,7 +618,14 @@ interface ReconStoreState {
   fetchToolHelp: (serverId: string, binary: string) => Promise<{ binary: string; exitCode: number; output: string }>;
 
   // Settings (autosaved)
-  updateWorkspaceSettings: (patch: Partial<{ transportMode: 'mock' | 'ssh'; rateLimits: RateLimitDefaults }>) => Promise<void>;
+  updateWorkspaceSettings: (
+    patch: Partial<{
+      transportMode: 'mock' | 'ssh';
+      rateLimits: RateLimitDefaults;
+      retention: GlobalRetentionSettings;
+    }>,
+  ) => Promise<void>;
+  previewRetentionDryRun: (next: GlobalRetentionSettings) => Promise<RetentionDryRunResult>;
   refreshAuditLogs: () => Promise<void>;
 }
 
@@ -1250,6 +1321,10 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
       maxOutputMb: 25,
       perServerConcurrency: 3,
     },
+    retentionSettings: {
+      maxRunsPerWorkflow: 200,
+      maxRunAgeDays: 90,
+    },
 
     past: [],
     future: [],
@@ -1258,6 +1333,16 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
     focusedVersionId: null,
     workflowVersions: [],
     workflowVersionsLoading: false,
+
+    quickAddAnchor: null,
+    triggerMigrationNotice: null,
+    layoutChainLabels: [],
+    layoutAnimating: false,
+    edgeRoutes: {},
+    hoveredNodeId: null,
+    fitViewNonce: 0,
+    lastChosenServerIdByWorkflow: {},
+    assignServerModalOpen: false,
 
     onboardingSessions: {},
     connectionReports: {},
@@ -1308,6 +1393,10 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
       }
       set({ theme });
     },
+    toggleTheme: () => {
+      const next = get().theme === 'dark' ? 'light' : 'dark';
+      get().setTheme(next);
+    },
     setEdgeStyle: (edgeStyle) => {
       try {
         window.localStorage.setItem('reconflow-edge-style', edgeStyle);
@@ -1315,7 +1404,6 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
         // Ignore storage unavailability
       }
       set({ edgeStyle });
-      showToast('info', `Connector style switched to ${edgeStyle === 'curved' ? 'curved' : 'straight'} lines`);
     },
     setDotIntensity: (intensity) => {
       const clamped = Math.max(0, Math.min(100, Math.round(intensity)));
@@ -1330,6 +1418,9 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
     setNewWorkflowModalOpen: (newWorkflowModalOpen) => set({ newWorkflowModalOpen }),
     setImportWorkflowModalOpen: (importWorkflowModalOpen) => set({ importWorkflowModalOpen }),
     setJsEditorNodeId: (jsEditorNodeId) => set({ jsEditorNodeId }),
+    setHoveredNodeId: (hoveredNodeId) => set({ hoveredNodeId }),
+    setAssignServerModalOpen: (assignServerModalOpen) => set({ assignServerModalOpen }),
+    clearEdgeRoutes: () => set({ edgeRoutes: {} }),
     setCloudHistoryOpen: (cloudHistoryOpen) => {
       // Legacy trigger now navigates directly to the dedicated Versions tab
       if (cloudHistoryOpen && get().workflow) {
@@ -1566,7 +1657,11 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
           servers: ServerRecord[];
           workflows: WorkflowGraph[];
           runs: RunRecord[];
-          settings: { transportMode: 'mock' | 'ssh'; rateLimits: RateLimitDefaults };
+          settings: {
+            transportMode: 'mock' | 'ssh';
+            rateLimits: RateLimitDefaults;
+            retention?: GlobalRetentionSettings;
+          };
           auditLogs: AuditEntry[];
           templates: WorkflowTemplate[];
           signingKey?: { publicKeyPem: string; fingerprint: string; encryptedPrivateKey: string } | null;
@@ -1746,6 +1841,10 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
           auditLogs: bootstrapData.auditLogs,
           transportMode: bootstrapData.settings.transportMode,
           rateLimits: bootstrapData.settings.rateLimits,
+          retentionSettings: bootstrapData.settings.retention ?? {
+            maxRunsPerWorkflow: 200,
+            maxRunAgeDays: 90,
+          },
           syncStatus: 'saved',
           lastSavedAt: new Date().toISOString(),
           loading: false,
@@ -1941,6 +2040,9 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
           past: [],
           future: [],
           conflictBanner: null,
+          triggerMigrationNotice: null,
+          layoutChainLabels: [],
+          quickAddAnchor: null,
           activeRun: wfRuns[0] ?? null,
           view: 'workflow',
           workflowTab: targetTab,
@@ -1970,6 +2072,9 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
           past: [],
           future: [],
           conflictBanner: null,
+          triggerMigrationNotice: null,
+          layoutChainLabels: [],
+          quickAddAnchor: null,
           activeRun: latest,
           runs: [
             ...res.runs,
@@ -2033,17 +2138,28 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
     importWorkflowFromJson: async (rawJson) => {
       if (!get().backendAvailable) {
         const wsId = get().workspaceId ?? generateWorkspaceId();
-        const { workflow, unknownNodeTypes } = importLocalWorkflowRecord(wsId, rawJson);
+        const { workflow: rawImported, unknownNodeTypes } = importLocalWorkflowRecord(wsId, rawJson);
+        const laid = await computeLayeredLayout(rawImported.nodes, rawImported.edges, {
+          stageGroups: rawImported.stageGroups,
+        });
+        const workflow: WorkflowGraph = {
+          ...rawImported,
+          nodes: laid.nodes,
+          stageGroups: laid.stageGroups ?? rawImported.stageGroups,
+        };
         const nextWorkflows = [workflow, ...get().workflows];
         const computed = buildLocalWorkspaceSummary(nextWorkflows, get().servers, get().runs);
-        set({
+        set((state) => ({
           workflows: nextWorkflows,
           workspaceSummary: computed.summary,
           workflowSummaries: computed.workflowSummaries,
+          edgeRoutes: laid.edgeRoutes,
+          layoutChainLabels: laid.chains,
+          fitViewNonce: state.fitViewNonce + 1,
           importWorkflowModalOpen: false,
           syncStatus: 'saved',
           lastSavedAt: new Date().toISOString(),
-        });
+        }));
         syncCurrentStateToLocalStorage();
         showToast('ok', `Imported workflow "${workflow.name}" (server bindings reset)`);
         return { workflow, unknownNodeTypes };
@@ -2057,15 +2173,35 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
         { method: 'POST', body: JSON.stringify({ rawJson }) },
         getAuth(),
       );
-      set({
-        workflows: [res.workflow, ...get().workflows],
-        workflowSummaries: [res.summary, ...get().workflowSummaries.filter((w) => w.id !== res.summary.id)],
+      const laid = await computeLayeredLayout(res.workflow.nodes, res.workflow.edges, {
+        stageGroups: res.workflow.stageGroups,
+      });
+      const laidWorkflow: WorkflowGraph = {
+        ...res.workflow,
+        nodes: laid.nodes,
+        stageGroups: laid.stageGroups ?? res.workflow.stageGroups,
+      };
+      set((state) => ({
+        workflows: [laidWorkflow, ...state.workflows.filter((w) => w.id !== laidWorkflow.id)],
+        workflowSummaries: [res.summary, ...state.workflowSummaries.filter((w) => w.id !== res.summary.id)],
+        edgeRoutes: laid.edgeRoutes,
+        layoutChainLabels: laid.chains,
+        fitViewNonce: state.fitViewNonce + 1,
         importWorkflowModalOpen: false,
         syncStatus: 'saved',
         lastSavedAt: new Date().toISOString(),
-      });
-      showToast('ok', `Imported workflow "${res.workflow.name}" (server bindings reset)`);
-      return { workflow: res.workflow, unknownNodeTypes: res.unknownNodeTypes };
+      }));
+      // Persist the auto-laid-out coordinates back to the server cleanly
+      try {
+        await apiFetch(`/api/workflows/${encodeURIComponent(laidWorkflow.id)}`, {
+          method: 'PUT',
+          body: JSON.stringify(laidWorkflow),
+        }, getAuth());
+      } catch {
+        // Non-fatal: layout is already applied in memory
+      }
+      showToast('ok', `Imported workflow "${laidWorkflow.name}" (server bindings reset)`);
+      return { workflow: laidWorkflow, unknownNodeTypes: res.unknownNodeTypes };
     },
 
     duplicateWorkflow: async (workflowId) => {
@@ -2217,17 +2353,12 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
           ...(existing.settings ?? createDefaultWorkflowSettings(existing.targetLabel ?? '')),
           ...(payload.settings ?? {}),
         };
-        const nextDefaultServerId = nextSettings.defaultServerId || null;
-        const overwriteAllNodes = Boolean(
-          nextDefaultServerId && (payload.applyDefaultServerToNodes || nextDefaultServerId !== prevDefaultServerId),
-        );
-        const nextNodes = nextDefaultServerId
-          ? existing.nodes.map((n) => {
-              const plugin = getNodePlugin(n.data.type);
-              if (!plugin?.requiresServer) return n;
-              if (!overwriteAllNodes && n.data.serverId) return n;
-              return { ...n, data: { ...n.data, serverId: nextDefaultServerId } };
-            })
+        const nextDefaultServerId = nextSettings.defaultServerId ?? null;
+        const shouldPropagate =
+          payload.applyDefaultServerToAllNodes === true ||
+          nextDefaultServerId !== prevDefaultServerId;
+        const nextNodes = shouldPropagate
+          ? applyDefaultServerToWorkflowNodes(existing.nodes, nextDefaultServerId, prevDefaultServerId)
           : existing.nodes;
         const updatedWf: WorkflowGraph = {
           ...existing,
@@ -2235,7 +2366,7 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
           description: payload.description ?? existing.description,
           targetLabel: payload.targetLabel ?? existing.targetLabel,
           nodes: nextNodes,
-          settings: { ...nextSettings, defaultServerId: nextDefaultServerId },
+          settings: nextSettings,
           scope: {
             ...existing.scope,
             inScope: nextSettings.scopeIn,
@@ -2263,6 +2394,43 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
           showToast('ok', `Saved settings for "${updatedWf.name}"`);
         }
         return;
+      }
+
+      // Optimistically reflect workflow settings (and default server propagation) in UI immediately
+      const currentExisting = get().workflows.find((w) => w.id === workflowId) ?? (get().workflow?.id === workflowId ? get().workflow : null);
+      if (currentExisting) {
+        const prevDefaultSrv = currentExisting.settings?.defaultServerId ?? null;
+        const nextDefaultSrv = payload.settings?.defaultServerId ?? null;
+        const shouldProp =
+          payload.applyDefaultServerToAllNodes === true ||
+          nextDefaultSrv !== prevDefaultSrv;
+        const optimisticWf: WorkflowGraph = {
+          ...currentExisting,
+          name: payload.name ?? currentExisting.name,
+          description: payload.description ?? currentExisting.description,
+          targetLabel: payload.targetLabel ?? currentExisting.targetLabel,
+          nodes: shouldProp
+            ? applyDefaultServerToWorkflowNodes(currentExisting.nodes, nextDefaultSrv, prevDefaultSrv)
+            : currentExisting.nodes,
+          settings: {
+            ...(currentExisting.settings ?? createDefaultWorkflowSettings(currentExisting.targetLabel ?? '')),
+            ...payload.settings,
+            defaultServerId: nextDefaultSrv,
+          },
+          scope: {
+            ...currentExisting.scope,
+            inScope: payload.settings.scopeIn,
+            outOfScope: payload.settings.scopeOut,
+            authorized: Boolean(payload.settings.authorizedAckAt),
+            authorizedAt: payload.settings.authorizedAckAt,
+            authorizedBy: payload.settings.authorizedAckBy,
+          },
+        };
+        const isCurrent = get().workflow?.id === workflowId;
+        set({
+          workflow: isCurrent ? optimisticWf : get().workflow,
+          workflows: [optimisticWf, ...get().workflows.filter((w) => w.id !== workflowId)],
+        });
       }
 
       try {
@@ -2707,38 +2875,250 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
       const wf = get().workflow;
       if (!wf) return;
       const past = pushHistory
-        ? [...get().past.slice(-24), { nodes: wf.nodes, edges: wf.edges }]
+        ? [
+            ...get().past.slice(-24),
+            {
+              nodes: wf.nodes,
+              edges: wf.edges,
+              stageGroups: wf.stageGroups,
+              edgeRoutes: get().edgeRoutes,
+            },
+          ]
         : get().past;
+      // Clear cached layout routes for edges whose endpoints moved or changed
+      const curRoutes = get().edgeRoutes;
+      let nextRoutes = curRoutes;
+      if (Object.keys(curRoutes).length > 0) {
+        const oldPos = new Map(wf.nodes.map((n) => [n.id, n.position]));
+        const movedIds = new Set<string>();
+        for (const n of nodes) {
+          const prev = oldPos.get(n.id);
+          if (!prev || prev.x !== n.position.x || prev.y !== n.position.y) {
+            movedIds.add(n.id);
+          }
+        }
+        const edgeIds = new Set(edges.map((e) => e.id));
+        const filtered: Record<string, EdgeRoute> = {};
+        for (const [eid, route] of Object.entries(curRoutes)) {
+          if (!edgeIds.has(eid)) continue;
+          const e = edges.find((x) => x.id === eid);
+          if (e && !movedIds.has(e.source) && !movedIds.has(e.target)) {
+            filtered[eid] = route;
+          }
+        }
+        nextRoutes = filtered;
+      }
       set({
         workflow: { ...wf, nodes, edges, updatedAt: new Date().toISOString() },
+        edgeRoutes: nextRoutes,
         past,
         future: pushHistory ? [] : get().future,
       });
       scheduleWorkflowAutosave();
     },
 
+    setQuickAddAnchor: (anchor) => set({ quickAddAnchor: anchor }),
+    dismissTriggerMigrationNotice: () => set({ triggerMigrationNotice: null }),
+
     addNode: (type, position) => {
       const wf = get().workflow;
       const plugin = getNodePlugin(type);
-      if (!wf || !plugin) return;
+      if (!wf || !plugin) return null;
       const id = `n-${Date.now().toString(36).slice(-4)}-${Math.floor(Math.random() * 90 + 10)}`;
-      const defaultSrv = plugin.requiresServer
-        ? (wf.settings?.defaultServerId || get().servers[0]?.id || null)
-        : null;
+      // E2: Copy the most recently chosen server in this workflow (or from any existing tool node)
+      const fallbackSrv =
+        get().lastChosenServerIdByWorkflow[wf.id] ??
+        wf.nodes.find((n) => Boolean(n.data.serverId))?.data.serverId ??
+        null;
+      const inheritedSrv = plugin.requiresServer ? fallbackSrv : null;
       const idx = wf.nodes.length;
+      const pos = position ?? { x: 140 + (idx % 5) * 60, y: 110 + (idx % 4) * 55 };
+      const snappedPos = { x: Math.round(pos.x / 20) * 20, y: Math.round(pos.y / 20) * 20 };
       const node: WorkflowNodeInstance = {
         id,
         type: 'reconNode',
-        position: position ?? { x: 140 + (idx % 5) * 60, y: 110 + (idx % 4) * 55 },
+        position: snappedPos,
         data: {
           type,
           label: plugin.label,
-          serverId: defaultSrv,
+          serverId: inheritedSrv,
           config: structuredClone(plugin.defaultConfig),
         },
       };
       get().setNodesAndEdges([...wf.nodes, node], wf.edges, true);
       set({ selectedNodeId: id });
+      return id;
+    },
+
+    addNodeAndConnect: ({ type, position, sourceNodeId, sourceHandle }) => {
+      const wf = get().workflow;
+      const plugin = getNodePlugin(type);
+      const srcNode = wf?.nodes.find((n) => n.id === sourceNodeId);
+      const srcPlugin = srcNode ? getNodePlugin(srcNode.data.type) : undefined;
+      if (!wf || !plugin || !srcNode || !srcPlugin) return null;
+
+      const srcPort = srcPlugin.outputs.find((p) => p.id === (sourceHandle ?? 'out')) ?? srcPlugin.outputs[0];
+      const dstPort = plugin.inputs[0];
+      if (!srcPort || !dstPort) {
+        showToast('err', `Cannot connect "${srcNode.data.label}" to "${plugin.label}".`);
+        return null;
+      }
+      const compat = checkEdgeCompatibility(srcPort.type, dstPort.type, {
+        sourceNodeType: srcNode.data.type,
+        targetNodeType: plugin.type,
+        sourceLabel: srcNode.data.label,
+        targetLabel: plugin.label,
+      });
+      if (!compat.compatible) {
+        showToast('err', compat.reason ?? 'Incompatible node connection.');
+        return null;
+      }
+
+      const id = `n-${Date.now().toString(36).slice(-4)}-${Math.floor(Math.random() * 90 + 10)}`;
+      // E2: Copy server from the node it follows, or most recently chosen server in workflow
+      const copiedSrv = plugin.requiresServer
+        ? (srcNode.data.serverId ||
+            get().lastChosenServerIdByWorkflow[wf.id] ||
+            wf.nodes.find((n) => Boolean(n.data.serverId))?.data.serverId ||
+            null)
+        : null;
+      const snappedPos = { x: Math.round(position.x / 20) * 20, y: Math.round(position.y / 20) * 20 };
+      const node: WorkflowNodeInstance = {
+        id,
+        type: 'reconNode',
+        position: snappedPos,
+        data: {
+          type,
+          label: plugin.label,
+          serverId: copiedSrv,
+          config: structuredClone(plugin.defaultConfig),
+        },
+      };
+      const edge: WorkflowEdgeInstance = {
+        id: `e-${sourceNodeId}-${id}-${Date.now().toString(36).slice(-3)}`,
+        source: sourceNodeId,
+        sourceHandle: srcPort.id,
+        target: id,
+        targetHandle: dstPort.id,
+      };
+      get().setNodesAndEdges([...wf.nodes, node], [...wf.edges, edge], true);
+      set({ selectedNodeId: id, quickAddAnchor: null });
+      return id;
+    },
+
+    insertNodeOnEdge: ({ type, edgeId, position }) => {
+      const wf = get().workflow;
+      const plugin = getNodePlugin(type);
+      const targetEdge = wf?.edges.find((e) => e.id === edgeId);
+      if (!wf || !plugin || !targetEdge) return { ok: false, reason: 'Edge not found' };
+
+      const srcNode = wf.nodes.find((n) => n.id === targetEdge.source);
+      const dstNode = wf.nodes.find((n) => n.id === targetEdge.target);
+      const srcPlugin = srcNode ? getNodePlugin(srcNode.data.type) : undefined;
+      const dstPlugin = dstNode ? getNodePlugin(dstNode.data.type) : undefined;
+      if (!srcNode || !dstNode || !srcPlugin || !dstPlugin) return { ok: false, reason: 'Connected nodes missing' };
+
+      const srcPort = srcPlugin.outputs.find((p) => p.id === (targetEdge.sourceHandle ?? 'out')) ?? srcPlugin.outputs[0];
+      const newInPort = plugin.inputs[0];
+      const newOutPort = plugin.outputs[0];
+      const dstPort = dstPlugin.inputs.find((p) => p.id === (targetEdge.targetHandle ?? 'in')) ?? dstPlugin.inputs[0];
+
+      if (!srcPort || !newInPort || !newOutPort || !dstPort) {
+        const reason = `"${plugin.label}" cannot be inserted between "${srcNode.data.label}" and "${dstNode.data.label}" because it lacks matching input/output ports.`;
+        showToast('err', reason);
+        return { ok: false, reason };
+      }
+
+      const inCheck = checkEdgeCompatibility(srcPort.type, newInPort.type, {
+        sourceNodeType: srcNode.data.type,
+        targetNodeType: plugin.type,
+        sourceLabel: srcNode.data.label,
+        targetLabel: plugin.label,
+      });
+      if (!inCheck.compatible) {
+        const reason = inCheck.reason ?? `Cannot connect "${srcNode.data.label}" into "${plugin.label}".`;
+        showToast('err', reason);
+        return { ok: false, reason };
+      }
+
+      const outCheck = checkEdgeCompatibility(newOutPort.type, dstPort.type, {
+        sourceNodeType: plugin.type,
+        targetNodeType: dstNode.data.type,
+        sourceLabel: plugin.label,
+        targetLabel: dstNode.data.label,
+      });
+      if (!outCheck.compatible) {
+        const reason = outCheck.reason ?? `Cannot connect "${plugin.label}" into "${dstNode.data.label}".`;
+        showToast('err', reason);
+        return { ok: false, reason };
+      }
+
+      const id = `n-${Date.now().toString(36).slice(-4)}-${Math.floor(Math.random() * 90 + 10)}`;
+      // E2: Copy server from preceding node, downstream node, or most recently chosen server
+      const copiedSrv = plugin.requiresServer
+        ? (srcNode.data.serverId ||
+            dstNode.data.serverId ||
+            get().lastChosenServerIdByWorkflow[wf.id] ||
+            null)
+        : null;
+      const MIN_GAP = 280;
+      const horizontalSpan = dstNode.position.x - srcNode.position.x;
+      let nextNodes = wf.nodes;
+      let insertPos: { x: number; y: number };
+
+      if (horizontalSpan >= MIN_GAP * 2) {
+        const clampedX = Math.max(
+          srcNode.position.x + MIN_GAP,
+          Math.min(dstNode.position.x - MIN_GAP, position.x),
+        );
+        insertPos = {
+          x: Math.round(clampedX / 20) * 20,
+          y: Math.round(position.y / 20) * 20,
+        };
+      } else {
+        const shiftX = Math.ceil((srcNode.position.x + MIN_GAP * 2 - dstNode.position.x) / 20) * 20;
+        const thresholdX = dstNode.position.x - 10;
+        nextNodes = wf.nodes.map((n) =>
+          n.id !== srcNode.id && n.position.x >= thresholdX
+            ? { ...n, position: { x: n.position.x + shiftX, y: n.position.y } }
+            : n,
+        );
+        insertPos = {
+          x: Math.round((srcNode.position.x + MIN_GAP) / 20) * 20,
+          y: Math.round(((srcNode.position.y + dstNode.position.y) / 2) / 20) * 20,
+        };
+      }
+
+      const node: WorkflowNodeInstance = {
+        id,
+        type: 'reconNode',
+        position: insertPos,
+        data: {
+          type,
+          label: plugin.label,
+          serverId: copiedSrv,
+          config: structuredClone(plugin.defaultConfig),
+        },
+      };
+      const remainingEdges = wf.edges.filter((e) => e.id !== edgeId);
+      const edgeA: WorkflowEdgeInstance = {
+        id: `e-${srcNode.id}-${id}`,
+        source: srcNode.id,
+        sourceHandle: srcPort.id,
+        target: id,
+        targetHandle: newInPort.id,
+      };
+      const edgeB: WorkflowEdgeInstance = {
+        id: `e-${id}-${dstNode.id}`,
+        source: id,
+        sourceHandle: newOutPort.id,
+        target: dstNode.id,
+        targetHandle: dstPort.id,
+      };
+      get().setNodesAndEdges([...nextNodes, node], [...remainingEdges, edgeA, edgeB], true);
+      set({ selectedNodeId: id });
+      showToast('ok', `Inserted "${plugin.label}" between "${srcNode.data.label}" and "${dstNode.data.label}".`);
+      return { ok: true, nodeId: id };
     },
 
     updateNodeConfig: (nodeId, patch) => {
@@ -2770,7 +3150,53 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
       const nodes = wf.nodes.map((n) =>
         n.id === nodeId ? { ...n, data: { ...n.data, serverId } } : n,
       );
+      if (serverId) {
+        set((state) => ({
+          lastChosenServerIdByWorkflow: {
+            ...state.lastChosenServerIdByWorkflow,
+            [wf.id]: serverId,
+          },
+        }));
+      }
       get().setNodesAndEdges(nodes, wf.edges, true);
+    },
+
+    bulkAssignServerToUnassignedNodes: (serverId) => {
+      const wf = get().workflow;
+      if (!wf || !serverId) return;
+      const knownIds = new Set(get().servers.map((s) => s.id));
+      let updatedCount = 0;
+      const nodes = wf.nodes.map((n) => {
+        const plugin = getNodePlugin(n.data.type);
+        if (!plugin?.requiresServer) return n;
+        const hasValid = Boolean(n.data.serverId && (knownIds.size === 0 || knownIds.has(n.data.serverId)));
+        if (hasValid) return n;
+        updatedCount += 1;
+        return {
+          ...n,
+          data: {
+            ...n.data,
+            serverId,
+          },
+        };
+      });
+      if (updatedCount === 0) {
+        set({ assignServerModalOpen: false });
+        return;
+      }
+      set((state) => ({
+        assignServerModalOpen: false,
+        lastChosenServerIdByWorkflow: {
+          ...state.lastChosenServerIdByWorkflow,
+          [wf.id]: serverId,
+        },
+      }));
+      get().setNodesAndEdges(nodes, wf.edges, true);
+      const srv = get().servers.find((s) => s.id === serverId);
+      showToast(
+        'ok',
+        `Assigned "${srv?.name ?? serverId}" to ${updatedCount} unassigned node${updatedCount === 1 ? '' : 's'}.`,
+      );
     },
 
     updateNodeLabel: (nodeId, label) => {
@@ -2780,6 +3206,61 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
         n.id === nodeId ? { ...n, data: { ...n.data, label } } : n,
       );
       get().setNodesAndEdges(nodes, wf.edges, false);
+    },
+
+    ensureManualTriggerIfLegacy: () => {
+      const wf = get().workflow;
+      if (!wf || wf.nodes.length === 0) return;
+      const hasTrigger = wf.nodes.some((n) => n.data.type.startsWith('trigger_'));
+      if (hasTrigger) return;
+
+      const plugin = getNodePlugin('trigger_manual');
+      if (!plugin) return;
+
+      const targetNode = wf.nodes.find((n) => n.data.type === 'target');
+      const anchorNode =
+        targetNode ??
+        [...wf.nodes].sort((a, b) => a.position.x - b.position.x || a.position.y - b.position.y)[0]!;
+
+      const trigId = `n-trig-${Date.now().toString(36).slice(-4)}`;
+      const triggerNode: WorkflowNodeInstance = {
+        id: trigId,
+        type: 'reconNode',
+        position: {
+          x: Math.round((anchorNode.position.x - 310) / 20) * 20,
+          y: Math.round(anchorNode.position.y / 20) * 20,
+        },
+        data: {
+          type: 'trigger_manual',
+          label: 'Manual trigger',
+          serverId: null,
+          config: structuredClone(plugin.defaultConfig),
+        },
+      };
+
+      const nextEdges = targetNode
+        ? [
+            {
+              id: `e-${trigId}-${targetNode.id}`,
+              source: trigId,
+              sourceHandle: 'out',
+              target: targetNode.id,
+              targetHandle: 'in',
+            },
+            ...wf.edges,
+          ]
+        : wf.edges;
+
+      set({
+        workflow: {
+          ...wf,
+          nodes: [triggerNode, ...wf.nodes],
+          edges: nextEdges,
+          updatedAt: new Date().toISOString(),
+        },
+        triggerMigrationNotice: 'Added a Manual trigger to start this existing workflow.',
+      });
+      scheduleWorkflowAutosave();
     },
 
     deleteNode: (nodeId) => {
@@ -2825,35 +3306,90 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
     },
 
     undo: () => {
-      const { past, workflow } = get();
+      const { past, workflow, edgeRoutes } = get();
       if (!workflow || past.length === 0) return;
       const prev = past[past.length - 1]!;
       set({
-        workflow: { ...workflow, nodes: prev.nodes, edges: prev.edges, updatedAt: new Date().toISOString() },
+        workflow: {
+          ...workflow,
+          nodes: prev.nodes,
+          edges: prev.edges,
+          stageGroups: prev.stageGroups ?? workflow.stageGroups,
+          updatedAt: new Date().toISOString(),
+        },
+        edgeRoutes: prev.edgeRoutes ?? {},
         past: past.slice(0, -1),
-        future: [{ nodes: workflow.nodes, edges: workflow.edges }, ...get().future.slice(0, 24)],
+        future: [
+          { nodes: workflow.nodes, edges: workflow.edges, stageGroups: workflow.stageGroups, edgeRoutes },
+          ...get().future.slice(0, 24),
+        ],
       });
       scheduleWorkflowAutosave();
     },
 
     redo: () => {
-      const { future, workflow } = get();
+      const { future, workflow, edgeRoutes } = get();
       if (!workflow || future.length === 0) return;
       const next = future[0]!;
       set({
-        workflow: { ...workflow, nodes: next.nodes, edges: next.edges, updatedAt: new Date().toISOString() },
-        past: [...get().past.slice(-24), { nodes: workflow.nodes, edges: workflow.edges }],
+        workflow: {
+          ...workflow,
+          nodes: next.nodes,
+          edges: next.edges,
+          stageGroups: next.stageGroups ?? workflow.stageGroups,
+          updatedAt: new Date().toISOString(),
+        },
+        edgeRoutes: next.edgeRoutes ?? {},
+        past: [
+          ...get().past.slice(-24),
+          { nodes: workflow.nodes, edges: workflow.edges, stageGroups: workflow.stageGroups, edgeRoutes },
+        ],
         future: future.slice(1),
       });
       scheduleWorkflowAutosave();
     },
 
-    autoLayout: () => {
+    autoLayout: async (nodeSizes) => {
       const wf = get().workflow;
       if (!wf) return;
-      const laidOut = computeAutoLayout(wf.nodes, wf.edges);
-      get().setNodesAndEdges(laidOut, wf.edges, true);
-      showToast('info', 'Auto-laid out workflow graph');
+      const result = await computeLayeredLayout(wf.nodes, wf.edges, {
+        nodeSizes,
+        stageGroups: wf.stageGroups,
+      });
+      // Re-fetch current workflow in case user switched workflows while async layout computed
+      const latestWf = get().workflow;
+      if (!latestWf || latestWf.id !== wf.id) return;
+      const past = [
+        ...get().past.slice(-24),
+        {
+          nodes: latestWf.nodes,
+          edges: latestWf.edges,
+          stageGroups: latestWf.stageGroups,
+          edgeRoutes: get().edgeRoutes,
+        },
+      ];
+      set((state) => ({
+        workflow: {
+          ...latestWf,
+          nodes: result.nodes,
+          stageGroups: result.stageGroups ?? latestWf.stageGroups,
+          updatedAt: new Date().toISOString(),
+        },
+        edgeRoutes: result.edgeRoutes,
+        past,
+        future: [],
+        layoutChainLabels: result.chains,
+        layoutAnimating: true,
+        fitViewNonce: state.fitViewNonce + 1,
+      }));
+      setTimeout(() => {
+        set({ layoutAnimating: false });
+      }, 320);
+      scheduleWorkflowAutosave();
+      showToast(
+        'info',
+        `Auto layout complete (${result.crossingCount} crossing${result.crossingCount === 1 ? '' : 's'})`,
+      );
     },
 
     updateScope: (patch) => {
@@ -2949,7 +3485,6 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
         templateId: undefined,
       });
       const clonedNodes: WorkflowNodeInstance[] = structuredClone(tpl.nodes).map((n) => {
-        const plugin = getNodePlugin(n.data.type);
         const nextConfig = { ...(n.data.config ?? {}) };
         if (n.data.type === 'target' && options.targets.trim()) {
           nextConfig.targets = options.targets.trim();
@@ -2958,12 +3493,16 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
           ...n,
           data: {
             ...n.data,
-            serverId: plugin?.requiresServer ? (options.serverId ?? null) : null,
+            serverId: isServerRequiringNode(n.data.type) ? (options.serverId ?? null) : null,
             config: nextConfig,
           },
         };
       });
       const clonedEdges = structuredClone(tpl.edges);
+      const clonedGroups = tpl.stageGroups ? structuredClone(tpl.stageGroups) : undefined;
+      const laid = await computeLayeredLayout(clonedNodes, clonedEdges, {
+        stageGroups: clonedGroups,
+      });
       const nextScope: ScopeConfig = {
         inScope: options.inScope.length > 0 ? options.inScope : tpl.scope.inScope,
         outOfScope: options.outOfScope,
@@ -2978,28 +3517,34 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
         name: options.name.trim() || tpl.name,
         description: tpl.description,
         targetLabel: options.targets.split(/[\n,;]+/)[0]?.trim() || '',
-        nodes: clonedNodes,
+        nodes: laid.nodes,
         edges: clonedEdges,
         scope: nextScope,
-        stageGroups: tpl.stageGroups ? structuredClone(tpl.stageGroups) : undefined,
+        stageGroups: laid.stageGroups ?? clonedGroups,
         sourceTemplateId: tpl.id,
         sourceTemplateVersion: tpl.templateVersion ?? '1.0.0',
         settings: {
           ...baseSettings,
+          defaultServerId: options.serverId ?? null,
           scopeIn: nextScope.inScope,
           scopeOut: nextScope.outOfScope,
-          defaultServerId: options.serverId,
           passiveOnly: Boolean(options.passiveOnly),
         },
         updatedAt: new Date().toISOString(),
       };
-      set({
+      set((state) => ({
         workflow: updatedWf,
-        workflows: [updatedWf, ...get().workflows.filter((w) => w.id !== updatedWf.id)],
+        workflows: [updatedWf, ...state.workflows.filter((w) => w.id !== updatedWf.id)],
+        edgeRoutes: laid.edgeRoutes,
+        layoutChainLabels: laid.chains,
+        fitViewNonce: state.fitViewNonce + 1,
         selectedNodeId: null,
         past: [],
         future: [],
-      });
+        lastChosenServerIdByWorkflow: options.serverId
+          ? { ...state.lastChosenServerIdByWorkflow, [updatedWf.id]: options.serverId }
+          : state.lastChosenServerIdByWorkflow,
+      }));
       scheduleWorkflowAutosave();
       await get().flushWorkflowAutosaveNow();
       return updatedWf;
@@ -3048,6 +3593,11 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
         targetNodeIds,
       });
       if (!plan.valid) {
+        const hasMissingServer = plan.issueGroups.some((g) => g.cause === 'no_server');
+        if (hasMissingServer) {
+          set({ assignServerModalOpen: true });
+          return;
+        }
         const first = plan.errors[0]!;
         if (first.nodeId) set({ selectedNodeId: first.nodeId });
         showToast('err', `Workflow logic error: ${first.message} ${first.fixHint}`);
@@ -3076,7 +3626,11 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
         // Flush any pending local graph edits cleanly via the single-flight saver before launching the run
         await workflowSaver.flushNow();
         const latestWf = get().workflow ?? wf;
-        const allServerIds = latestWf.nodes.map((n) => n.data.serverId).filter((id): id is string => Boolean(id));
+        const allServerIds = Array.from(
+          new Set(
+            latestWf.nodes.map((n) => n.data.serverId).filter((id): id is string => Boolean(id)),
+          ),
+        );
         const sshServerIds = allServerIds.filter((id) => {
           const srv = get().servers.find((s) => s.id === id);
           return !srv || srv.connectionType !== 'agent';
@@ -3761,9 +4315,14 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
           ...get().rateLimits,
           ...(patch.rateLimits ?? {}),
         };
+        const nextRetention: GlobalRetentionSettings = {
+          ...get().retentionSettings,
+          ...(patch.retention ?? {}),
+        };
         set({
           transportMode: patch.transportMode ?? get().transportMode,
           rateLimits: nextRates,
+          retentionSettings: nextRetention,
           syncStatus: 'saved',
           lastSavedAt: new Date().toISOString(),
         });
@@ -3771,7 +4330,13 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
         return;
       }
       try {
-        const res = await apiFetch<{ settings: { transportMode: 'mock' | 'ssh'; rateLimits: RateLimitDefaults } }>(
+        const res = await apiFetch<{
+          settings: {
+            transportMode: 'mock' | 'ssh';
+            rateLimits: RateLimitDefaults;
+            retention?: GlobalRetentionSettings;
+          };
+        }>(
           '/api/settings',
           { method: 'PUT', body: JSON.stringify(patch) },
           getAuth(),
@@ -3781,6 +4346,7 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
         set({
           transportMode: res.settings.transportMode,
           rateLimits: res.settings.rateLimits,
+          retentionSettings: res.settings.retention ?? get().retentionSettings,
           syncStatus: 'saved',
           lastSavedAt: new Date().toISOString(),
         });
@@ -3804,6 +4370,32 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
         set({ syncStatus: 'idle' });
         showToast('err', err instanceof Error ? err.message : 'Failed to update settings');
       }
+    },
+
+    previewRetentionDryRun: async (next) => {
+      if (!get().backendAvailable) {
+        const cutoffMs = Date.now() - next.maxRunAgeDays * 24 * 60 * 60 * 1000;
+        const byWf = new Map<string, RunRecord[]>();
+        for (const r of get().runs) {
+          if (r.status === 'running' || r.status === 'queued' || r.status === 'paused') continue;
+          const arr = byWf.get(r.workflowId) ?? [];
+          arr.push(r);
+          byWf.set(r.workflowId, arr);
+        }
+        let runsToDelete = 0;
+        for (const arr of byWf.values()) {
+          arr.sort((a, b) => b.startedAt.localeCompare(a.startedAt));
+          runsToDelete += arr.filter(
+            (r, idx) => idx >= next.maxRunsPerWorkflow || Date.parse(r.startedAt) < cutoffMs,
+          ).length;
+        }
+        return { runsToDelete, versionsToDelete: 0 };
+      }
+      return apiFetch<RetentionDryRunResult>(
+        '/api/settings/retention/dry-run',
+        { method: 'POST', body: JSON.stringify(next) },
+        getAuth(),
+      );
     },
 
     refreshAuditLogs: async () => {

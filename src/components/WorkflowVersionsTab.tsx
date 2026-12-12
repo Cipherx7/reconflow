@@ -28,6 +28,7 @@ import {
   type WorkflowVersionDiff,
 } from '../shared/versioning';
 import type { WorkflowGraph, WorkflowVersionRecord } from '../shared/types';
+import { HIDE_REACT_FLOW_ATTRIBUTION } from '../shared/canvasConfig';
 import { useReconStore } from '../store/useReconStore';
 import { ReconNodeCard } from './ReconNodeCard';
 
@@ -182,7 +183,7 @@ function ReadOnlySnapshotModal({
                 zoomOnScroll
                 fitView
                 fitViewOptions={{ padding: 0.2 }}
-                proOptions={{ hideAttribution: true }}
+                proOptions={{ hideAttribution: HIDE_REACT_FLOW_ATTRIBUTION }}
               >
                 <Background variant={BackgroundVariant.Dots} gap={20} size={1} color="var(--rf-line)" />
                 <Controls showInteractive={false} />

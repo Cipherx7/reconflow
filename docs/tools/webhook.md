@@ -1,6 +1,6 @@
 # Webhook Notify (`webhook`)
 
-> **Category:** Utilities · **Risk:** Passive · **Execution:** `local`
+> **Category:** Utilities · **Risk:** None (local / control) · **Execution:** `local`
 
 Delivers summary alerts of new recon discoveries to Discord, Slack, Telegram, or a custom HTTPS webhook.
 
@@ -13,6 +13,8 @@ Delivers summary alerts of new recon discoveries to Discord, Slack, Telegram, or
 - **Verified on:** `2026-12-09` (version `1.0.0`)
 - **Input item types:** `domain`, `host`, `url`, `endpoint`, `param`, `port`, `tech`, `finding`, `secret`, `screenshot`, `asn`
 - **Output item type:** _Sink / export node_
+- **Base risk:** None (local / control)
+- **Options that raise risk:** None (risk does not change with options).
 
 ## Options
 

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ReactFlow,
+  ReactFlowProvider,
   Background,
   Controls,
   MiniMap,
@@ -10,9 +11,11 @@ import {
   type Connection,
   type OnEdgesChange,
   type OnNodesChange,
+  type OnConnectStartParams,
   type Node,
   type Edge,
   BackgroundVariant,
+  ConnectionLineType,
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
 import {
@@ -23,54 +26,87 @@ import {
   Command,
   Pause,
   Play,
-  ShieldCheck,
   Search,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
-  RotateCcw,
   PanelLeftClose,
   PanelLeftOpen,
   PanelRightClose,
   PanelRightOpen,
   AlertTriangle,
   X,
-  Shield,
-  Wrench,
+  Server,
+  Clock,
+  Webhook,
+  Send,
+  MessageSquare,
+  Mail,
+  Hash,
+  GitBranch,
+  Info,
+  Sun,
+  Moon,
 } from 'lucide-react';
-import { validateAndPlanDag } from '../shared/dag';
+import { effectiveRisk } from '../../packages/nodes/risk';
+import { HIDE_REACT_FLOW_ATTRIBUTION } from '../shared/canvasConfig';
+import { buildPerNodeIssuesMap, validateAndPlanDag, type GroupedValidationIssue } from '../shared/dag';
+import type { NodeDimensions } from '../shared/layout';
 import {
   ALL_NODE_PLUGINS,
   NODE_PALETTE_CATEGORIES,
   checkEdgeCompatibility,
+  getNodeManifest,
   getNodePlugin,
 } from '../shared/nodes';
-import { formatDurationCompact } from '../shared/progress';
 import type { ReconNodePlugin, WorkflowEdgeInstance, WorkflowNodeInstance } from '../shared/types';
-import { useReconStore } from '../store/useReconStore';
+import { useReconStore, type QuickAddAnchor } from '../store/useReconStore';
 import { DeletableEdge } from './DeletableEdge';
 import { ReconNodeCard } from './ReconNodeCard';
 import { RiskBadge } from './RiskBadge';
 import { NodeInspector } from './NodeInspector';
 import { RunConsole } from './RunConsole';
+import { RunsView } from './RunsView';
 import { WorkflowSettingsPanel } from './WorkflowSettingsPanel';
 import { WorkflowVersionsTab } from './WorkflowVersionsTab';
 import { JavaScriptInspectorModal } from './JavaScriptInspectorModal';
 import { NodeDocsModal } from './NodeDocsModal';
 
-function StageGroupBackdrop({ data }: { data: { label: string; stageNumber: number; color: string; width: number; height: number } }) {
+const COMING_SOON_TRIGGER_TILES = [
+  { id: 'trigger_email', label: 'Email', desc: 'Start from an inbound email address', icon: Mail },
+  { id: 'trigger_slack', label: 'Slack', desc: 'Start from a Slack slash command', icon: Hash },
+  { id: 'trigger_discord', label: 'Discord', desc: 'Start from a Discord bot command', icon: MessageSquare },
+  { id: 'trigger_github', label: 'GitHub event', desc: 'Start on repository push or release', icon: GitBranch },
+] as const;
+
+const DRAG_DATA_MIME = 'application/reconflow-node-type';
+
+function StageGroupBackdrop({
+  data,
+}: {
+  data: { label: string; stageNumber: number; color: string; width: number; height: number };
+}) {
+  const { zoom } = useViewport();
+  const titleFontPx = zoom < 0.65 ? Math.min(16, Math.max(11, Math.round(7.4 / Math.max(zoom, 0.35)))) : 11;
+
   return (
     <div
+      data-testid={`stage-band-${data.stageNumber}`}
       style={{
         width: data.width,
         height: data.height,
-        borderColor: `${data.color}55`,
-        backgroundColor: `${data.color}12`,
+        borderColor: `${data.color}40`,
+        backgroundColor: `${data.color}0d`,
       }}
-      className="rounded-xl border border-dashed pointer-events-none select-none p-2.5"
+      className="rounded-xl border border-dashed pointer-events-none select-none px-3 py-2.5"
     >
       <div
-        style={{ color: data.color }}
-        className="font-mono text-[10.5px] font-semibold uppercase tracking-wider"
+        style={{
+          color: data.color,
+          fontSize: `${titleFontPx}px`,
+          lineHeight: 1.2,
+        }}
+        className="font-mono font-semibold uppercase tracking-wider truncate"
       >
         Stage {data.stageNumber} · {data.label}
       </div>
@@ -78,35 +114,90 @@ function StageGroupBackdrop({ data }: { data: { label: string; stageNumber: numb
   );
 }
 
-const nodeTypes = { reconNode: ReconNodeCard, stageGroup: StageGroupBackdrop };
-const edgeTypes = { deletable: DeletableEdge };
-const DEFAULT_CANVAS_ZOOM = 0.8;
+function ChainLabelBackdrop({ data }: { data: { label: string } }) {
+  return (
+    <div className="pointer-events-none select-none font-mono text-[10px] uppercase tracking-wider text-[var(--rf-mut)] bg-[var(--rf-bg)]/85 px-1.5 py-0.5 rounded border border-[var(--rf-line)]">
+      {data.label}
+    </div>
+  );
+}
 
-function CanvasAutoFit({ fitKey }: { fitKey: string }) {
+const nodeTypes = {
+  reconNode: ReconNodeCard,
+  stageGroup: StageGroupBackdrop,
+  chainLabel: ChainLabelBackdrop,
+};
+const edgeTypes = { deletable: DeletableEdge };
+
+function pointToSegmentDistance(
+  px: number,
+  py: number,
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number,
+): number {
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq <= 0.0001) return Math.hypot(px - x1, py - y1);
+  const t = Math.max(0, Math.min(1, ((px - x1) * dx + (py - y1) * dy) / lenSq));
+  return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
+}
+
+function snapToGrid(v: number, grid = 20): number {
+  return Math.round(v / grid) * grid;
+}
+
+/**
+ * Fits the canvas ONLY when explicitly requested via fitViewNonce (after Auto layout,
+ * template instantiation, or workflow import) or once on initial mount of a workflow.
+ * Never triggers on panel open/close/resize or node selection.
+ */
+function CanvasAutoFit({
+  workflowId,
+  hasNodes,
+  fitViewNonce,
+}: {
+  workflowId: string;
+  hasNodes: boolean;
+  fitViewNonce: number;
+}) {
   const { fitView } = useReactFlow();
-  const lastFitRef = useRef<string>('');
+  const lastFitRef = useRef<{ wfId: string; nonce: number } | null>(null);
+
   useEffect(() => {
-    if (!fitKey || lastFitRef.current === fitKey) return;
-    lastFitRef.current = fitKey;
+    if (!workflowId || !hasNodes) return;
+    const prev = lastFitRef.current;
+    if (prev && prev.wfId === workflowId && prev.nonce === fitViewNonce) return;
+    lastFitRef.current = { wfId: workflowId, nonce: fitViewNonce };
     const raf = requestAnimationFrame(() => {
-      void fitView({ padding: 0.2, minZoom: 0.25, maxZoom: DEFAULT_CANVAS_ZOOM, duration: 120 });
+      void fitView({ padding: 0.08, minZoom: 0.15, maxZoom: 1, duration: 220 });
     });
     return () => cancelAnimationFrame(raf);
-  }, [fitKey, fitView]);
+  }, [workflowId, hasNodes, fitViewNonce, fitView]);
+
   return null;
 }
 
-function CanvasZoomBadge() {
+function CanvasZoomBadge({ leftOffset }: { leftOffset: number }) {
   const { zoom } = useViewport();
   const { zoomTo } = useReactFlow();
   const pct = Math.round(zoom * 100);
   return (
-    <Panel position="bottom-left" className="!ml-12 !mb-3.5">
+    <Panel
+      position="bottom-left"
+      style={{
+        marginLeft: `${leftOffset + 46}px`,
+        marginBottom: '14px',
+        transition: 'margin-left 150ms ease',
+      }}
+    >
       <button
         type="button"
-        onClick={() => void zoomTo(DEFAULT_CANVAS_ZOOM, { duration: 150 })}
-        title="Reset canvas zoom to default 80%"
-        aria-label={`Canvas zoom ${pct}%. Click to reset to 80%`}
+        onClick={() => void zoomTo(1, { duration: 150 })}
+        title="Reset canvas zoom to 100%"
+        aria-label={`Canvas zoom ${pct}%. Click to reset to 100%`}
         data-testid="canvas-zoom-badge"
         className="px-2 py-1 rounded border border-[var(--rf-line)] bg-[var(--rf-panel)]/95 font-mono text-[11px] text-[var(--rf-mut)] hover:text-[var(--rf-fg)] hover:border-[var(--rf-accent)] shadow-sm tabular-nums transition-colors"
       >
@@ -116,139 +207,472 @@ function CanvasZoomBadge() {
   );
 }
 
-function WorkflowRunsTab() {
-  const workflow = useReconStore((s) => s.workflow);
-  const runs = useReconStore((s) => s.runs);
-  const selectRun = useReconStore((s) => s.selectRun);
-  const retryRunFromFailedNode = useReconStore((s) => s.retryRunFromFailedNode);
-  const runWorkflow = useReconStore((s) => s.runWorkflow);
-  const openWorkflowVersion = useReconStore((s) => s.openWorkflowVersion);
+interface QuickAddPopoverProps {
+  anchor: QuickAddAnchor;
+  sourceNode: WorkflowNodeInstance | undefined;
+  onSelect: (pluginType: string) => void;
+  onClose: () => void;
+}
 
-  const workflowRuns = useMemo(
-    () => (workflow ? runs.filter((r) => r.workflowId === workflow.id) : []),
-    [runs, workflow],
-  );
+function QuickAddPopover({ anchor, sourceNode, onSelect, onClose }: QuickAddPopoverProps) {
+  const [query, setQuery] = useState('');
+  const inputRef = useRef<HTMLInputElement>(null);
 
-  if (!workflow) return null;
+  useEffect(() => {
+    inputRef.current?.focus();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose]);
+
+  const compatiblePlugins = useMemo(() => {
+    if (!sourceNode) return [];
+    const srcPlugin = getNodePlugin(sourceNode.data.type);
+    if (!srcPlugin) return [];
+    const srcPort =
+      srcPlugin.outputs.find((p) => p.id === (anchor.sourceHandle || 'out')) ?? srcPlugin.outputs[0];
+    if (!srcPort) return [];
+
+    const q = query.trim().toLowerCase();
+    return ALL_NODE_PLUGINS.filter((p) => {
+      if (p.comingSoon || p.isTrigger) return false;
+      const inPort = p.inputs[0];
+      if (!inPort) return false;
+      const compat = checkEdgeCompatibility(srcPort.type, inPort.type, {
+        sourceNodeType: sourceNode.data.type,
+        targetNodeType: p.type,
+      });
+      if (!compat.compatible) return false;
+      if (!q) return true;
+      return (
+        p.label.toLowerCase().includes(q) ||
+        p.type.toLowerCase().includes(q) ||
+        p.description.toLowerCase().includes(q) ||
+        (p.paletteCategory ?? p.category).toLowerCase().includes(q)
+      );
+    });
+  }, [sourceNode, anchor.sourceHandle, query]);
+
+  const maxW = 264;
+  const maxH = 310;
+  const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
+  const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
+  const left = Math.max(12, Math.min(anchor.clientX + 8, vw - maxW - 12));
+  const top = Math.max(56, Math.min(anchor.clientY - 12, vh - maxH - 12));
 
   return (
-    <div className="flex-1 min-h-0 overflow-y-auto bg-[var(--rf-bg)] p-6" data-testid="workflow-runs-tab">
-      <div className="max-w-5xl mx-auto space-y-4">
-        <div className="flex items-center justify-between gap-3 border-b border-[var(--rf-line)] pb-4">
-          <div>
-            <h2 className="text-[16px] font-semibold text-[var(--rf-fg)]">Run history — {workflow.name}</h2>
-            <p className="mt-0.5 text-[12.5px] text-[var(--rf-mut)]">
-              Every execution snapshots the workflow graph, scope rules, and limits.
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={() => void runWorkflow({ mode: 'all' })}
-            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] text-[12.5px] font-medium"
-          >
-            <Play className="w-3.5 h-3.5 fill-current" aria-hidden="true" />
-            Run now
-          </button>
-        </div>
-
-        {workflowRuns.length === 0 ? (
-          <div className="rounded-lg border border-[var(--rf-line)] bg-[var(--rf-panel)] p-8 text-center text-[13px] text-[var(--rf-mut)]">
-            No runs recorded for this workflow yet.
+    <div
+      style={{ position: 'fixed', left, top, width: maxW, zIndex: 60 }}
+      data-testid="quick-add-popover"
+      role="dialog"
+      aria-label="Quick add compatible node"
+      className="rounded-lg border border-[var(--rf-line)] bg-[var(--rf-panel)] shadow-2xl overflow-hidden flex flex-col"
+    >
+      <div className="px-2.5 py-2 border-b border-[var(--rf-line)] flex items-center gap-1.5">
+        <Search className="w-3.5 h-3.5 text-[var(--rf-mut)] shrink-0" aria-hidden="true" />
+        <input
+          ref={inputRef}
+          type="text"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && compatiblePlugins.length > 0) {
+              e.preventDefault();
+              onSelect(compatiblePlugins[0].type);
+            }
+          }}
+          placeholder="Add next compatible node..."
+          data-testid="quick-add-search"
+          className="flex-1 min-w-0 bg-transparent text-[12px] text-[var(--rf-fg)] focus:outline-none"
+        />
+        <button
+          type="button"
+          onClick={onClose}
+          aria-label="Close quick add"
+          className="p-0.5 rounded text-[var(--rf-mut)] hover:text-[var(--rf-fg)]"
+        >
+          <X className="w-3.5 h-3.5" />
+        </button>
+      </div>
+      <div className="max-h-[248px] overflow-y-auto p-1.5 space-y-0.5">
+        {compatiblePlugins.length === 0 ? (
+          <div className="px-2 py-4 text-center text-[11.5px] text-[var(--rf-mut)]">
+            No compatible downstream nodes found.
           </div>
         ) : (
-          <div className="rounded-lg border border-[var(--rf-line)] bg-[var(--rf-panel)] overflow-hidden">
-            <table className="w-full text-left border-collapse">
-              <thead>
-                <tr className="border-b border-[var(--rf-line)] font-mono text-[10.5px] uppercase tracking-wider text-[var(--rf-mut)] bg-[var(--rf-bg)]/40">
-                  <th className="py-2.5 px-4">Run</th>
-                  <th className="py-2.5 px-3">Trigger</th>
-                  <th className="py-2.5 px-3">Status</th>
-                  <th className="py-2.5 px-3">Progress / Duration</th>
-                  <th className="py-2.5 px-3">Results</th>
-                  <th className="py-2.5 px-4 text-right">Actions</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[var(--rf-line)] text-[12.5px]">
-                {workflowRuns.map((run) => {
-                  const counts = run.counts ?? { subdomains: 0, urls: 0, findings: 0, emails: 0 };
-                  return (
-                    <tr key={run.id} className="hover:bg-[var(--rf-panel2)]/40">
-                      <td className="py-3 px-4 font-mono">
-                        <div className="flex items-center gap-2 flex-wrap">
-                          <span className="text-[var(--rf-fg)]">{run.id}</span>
-                          {run.versionNumber != null && (
-                            <button
-                              type="button"
-                              onClick={() => void openWorkflowVersion(run.workflowId, run.versionId)}
-                              data-testid={`workflow-run-version-link-${run.id}`}
-                              className="px-1.5 py-0.5 rounded border border-[var(--rf-line)] bg-[var(--rf-bg)] text-[10.5px] text-[var(--rf-accent)] hover:border-[var(--rf-accent)] transition-colors"
-                              title={`Inspect immutable version v${run.versionNumber}`}
-                            >
-                              Ran on v{run.versionNumber}
-                            </button>
-                          )}
-                        </div>
-                        <div className="text-[11px] text-[var(--rf-mut)]">
-                          {new Date(run.startedAt).toLocaleString()}
-                        </div>
-                      </td>
-                      <td className="py-3 px-3 font-mono text-[11.5px] text-[var(--rf-mut)]">
-                        {run.trigger ?? 'manual'}
-                      </td>
-                      <td className="py-3 px-3">
-                        <span
-                          className={`inline-flex px-2 py-0.5 rounded-full border font-mono text-[11px] ${
-                            run.status === 'done'
-                              ? 'border-[var(--rf-ok)]/50 text-[var(--rf-ok)]'
-                              : run.status === 'failed'
-                                ? 'border-[var(--rf-bad)]/50 text-[var(--rf-bad)]'
-                                : run.status === 'running'
-                                  ? 'border-[var(--rf-accent)]/60 text-[var(--rf-accent)]'
-                                  : 'border-[var(--rf-line)] text-[var(--rf-mut)]'
-                          }`}
-                        >
-                          {run.status}
-                        </span>
-                      </td>
-                      <td className="py-3 px-3 font-mono text-[11.5px] text-[var(--rf-mut)] tabular-nums">
-                        <div>{run.progress ?? (run.status === 'done' ? 100 : 0)}%</div>
-                        <div>{run.durationMs ? formatDurationCompact(run.durationMs) : 'in progress'}</div>
-                      </td>
-                      <td className="py-3 px-3 font-mono text-[11.5px] text-[var(--rf-mut)] tabular-nums">
-                        {counts.subdomains} subs · {counts.urls} URLs · {counts.findings} findings
-                        {run.totalDroppedOutOfScope > 0 && (
-                          <span className="ml-1.5 text-[var(--rf-warn)]">
-                            ({run.totalDroppedOutOfScope} out-of-scope dropped)
-                          </span>
-                        )}
-                      </td>
-                      <td className="py-3 px-4 text-right whitespace-nowrap space-x-1.5">
-                        {run.status === 'failed' && run.failedNodeId && (
-                          <button
-                            type="button"
-                            onClick={() => void retryRunFromFailedNode(run.id)}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-[var(--rf-line)] bg-[var(--rf-bg)] text-[12px] text-[var(--rf-fg)] hover:border-[var(--rf-accent)]"
-                          >
-                            <RotateCcw className="w-3 h-3" aria-hidden="true" />
-                            Retry from {run.failedNodeLabel ?? 'failed'}
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => selectRun(run.id)}
-                          className="px-2.5 py-1 rounded border border-[var(--rf-line)] bg-[var(--rf-bg)] text-[12px] text-[var(--rf-fg)] hover:border-[var(--rf-accent)]"
-                        >
-                          Inspect
-                        </button>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
+          compatiblePlugins.map((p) => {
+            const m = getNodeManifest(p.type);
+            const eff = m ? effectiveRisk(m, p.defaultConfig) : undefined;
+            return (
+              <button
+                key={p.type}
+                type="button"
+                onClick={() => onSelect(p.type)}
+                data-testid={`quick-add-item-${p.type}`}
+                className="w-full text-left px-2 py-1.5 rounded hover:bg-[var(--rf-panel2)] flex items-center justify-between gap-2 transition-colors group"
+              >
+                <div className="min-w-0">
+                  <div className="font-mono text-[11.5px] font-medium text-[var(--rf-fg)] group-hover:text-[var(--rf-accent)] truncate">
+                    {p.label}
+                  </div>
+                  <div className="text-[10px] text-[var(--rf-mut)] truncate">{p.description}</div>
+                </div>
+                {eff && <RiskBadge result={eff} compact />}
+              </button>
+            );
+          })
         )}
       </div>
+    </div>
+  );
+}
+
+interface FlowCanvasInnerProps {
+  workflowId: string;
+  localNodes: Node[];
+  rfEdges: Edge[];
+  dotStyle: { color: string; size: number } | null;
+  fitViewNonce: number;
+  hasNodes: boolean;
+  hasTrigger: boolean;
+  leftOverlayOffset: number;
+  rightOverlayOffset: number;
+  measuredMapRef: React.MutableRefObject<Record<string, { width?: number; height?: number }>>;
+  onNodesChange: OnNodesChange<Node>;
+  onNodeDragStart: () => void;
+  onNodeDragStop: () => void;
+  onEdgesChange: OnEdgesChange<Edge>;
+  onConnect: (conn: Connection) => void;
+  onSelectNode: (nodeId: string) => void;
+  onSelectEdge: (edgeId: string) => void;
+  onDoubleClickNode: (nodeId: string) => void;
+  onPaneClear: () => void;
+}
+
+function FlowCanvasInner({
+  workflowId,
+  localNodes,
+  rfEdges,
+  dotStyle,
+  fitViewNonce,
+  hasNodes,
+  hasTrigger,
+  leftOverlayOffset,
+  rightOverlayOffset,
+  measuredMapRef,
+  onNodesChange,
+  onNodeDragStart,
+  onNodeDragStop,
+  onEdgesChange,
+  onConnect,
+  onSelectNode,
+  onSelectEdge,
+  onDoubleClickNode,
+  onPaneClear,
+}: FlowCanvasInnerProps) {
+  const { screenToFlowPosition } = useReactFlow();
+  const workflow = useReconStore((s) => s.workflow);
+  const theme = useReconStore((s) => s.theme);
+  const edgeStyle = useReconStore((s) => s.edgeStyle);
+  const addNode = useReconStore((s) => s.addNode);
+  const addNodeAndConnect = useReconStore((s) => s.addNodeAndConnect);
+  const insertNodeOnEdge = useReconStore((s) => s.insertNodeOnEdge);
+  const setQuickAddAnchor = useReconStore((s) => s.setQuickAddAnchor);
+  const setToast = useReconStore((s) => s.setToast);
+  const layoutAnimating = useReconStore((s) => s.layoutAnimating);
+
+  const connectStartRef = useRef<OnConnectStartParams | null>(null);
+  const [dropHintEdgeId, setDropHintEdgeId] = useState<string | null>(null);
+
+  const findClosestEdge = useCallback(
+    (flowPos: { x: number; y: number }): WorkflowEdgeInstance | null => {
+      if (!workflow) return null;
+      const nodeById = new Map(workflow.nodes.map((n) => [n.id, n]));
+      let bestEdge: WorkflowEdgeInstance | null = null;
+      let bestDist = 34;
+
+      for (const edge of workflow.edges) {
+        const src = nodeById.get(edge.source);
+        const dst = nodeById.get(edge.target);
+        if (!src || !dst) continue;
+        const srcW = measuredMapRef.current[src.id]?.width ?? 224;
+        const srcH = measuredMapRef.current[src.id]?.height ?? 92;
+        const dstH = measuredMapRef.current[dst.id]?.height ?? 92;
+        const dist = pointToSegmentDistance(
+          flowPos.x,
+          flowPos.y,
+          src.position.x + srcW,
+          src.position.y + srcH / 2,
+          dst.position.x,
+          dst.position.y + dstH / 2,
+        );
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestEdge = edge;
+        }
+      }
+      return bestEdge;
+    },
+    [workflow, measuredMapRef],
+  );
+
+  const findNearbyCompatibleOutput = useCallback(
+    (
+      flowPos: { x: number; y: number },
+      targetType: string,
+    ): { nodeId: string; handleId: string } | null => {
+      if (!workflow) return null;
+      const dstPlugin = getNodePlugin(targetType);
+      const dstPort = dstPlugin?.inputs[0];
+      if (!dstPlugin || !dstPort) return null;
+
+      let best: { nodeId: string; handleId: string; dist: number } | null = null;
+      for (const n of workflow.nodes) {
+        const srcPlugin = getNodePlugin(n.data.type);
+        const srcPort = srcPlugin?.outputs[0];
+        if (!srcPlugin || !srcPort) continue;
+        const compat = checkEdgeCompatibility(srcPort.type, dstPort.type, {
+          sourceNodeType: n.data.type,
+          targetNodeType: targetType,
+        });
+        if (!compat.compatible) continue;
+        const w = measuredMapRef.current[n.id]?.width ?? 224;
+        const h = measuredMapRef.current[n.id]?.height ?? 92;
+        const handleX = n.position.x + w;
+        const handleY = n.position.y + h / 2;
+        const dist = Math.hypot(flowPos.x - handleX, flowPos.y - handleY);
+        if (dist <= 95 && (!best || dist < best.dist)) {
+          best = { nodeId: n.id, handleId: srcPort.id, dist };
+        }
+      }
+      return best ? { nodeId: best.nodeId, handleId: best.handleId } : null;
+    },
+    [workflow, measuredMapRef],
+  );
+
+  const handleDragOver = useCallback(
+    (e: React.DragEvent<HTMLDivElement>) => {
+      if (!e.dataTransfer.types.includes(DRAG_DATA_MIME)) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'copy';
+      const flowPos = screenToFlowPosition({ x: e.clientX, y: e.clientY });
+      const edge = findClosestEdge(flowPos);
+      setDropHintEdgeId((prev) => (prev === (edge?.id ?? null) ? prev : (edge?.id ?? null)));
+    },
+    [screenToFlowPosition, findClosestEdge],
+  );
+
+  const handleDragLeave = useCallback(() => {
+    setDropHintEdgeId(null);
+  }, []);
+
+  const handleDrop = useCallback(
+    (e: React.DragEvent<HTMLDivElement>) => {
+      e.preventDefault();
+      setDropHintEdgeId(null);
+      const nodeType = e.dataTransfer.getData(DRAG_DATA_MIME);
+      if (!nodeType) return;
+      const plugin = getNodePlugin(nodeType);
+      if (!plugin) return;
+      if (plugin.comingSoon) {
+        setToast({ kind: 'info', message: `${plugin.label}: Coming soon — Needs Meta business setup.` });
+        return;
+      }
+      // Enforce trigger-first rule (Section C): nothing except a trigger can be added until a trigger exists
+      if (!hasTrigger && !plugin.isTrigger && !nodeType.startsWith('trigger_')) {
+        setToast({ kind: 'info', message: 'Add a trigger first before adding other nodes.' });
+        return;
+      }
+
+      const flowPos = screenToFlowPosition({ x: e.clientX, y: e.clientY });
+      const snappedPos = {
+        x: snapToGrid(flowPos.x - 100),
+        y: snapToGrid(flowPos.y - 40),
+      };
+
+      const hitEdge = findClosestEdge(flowPos);
+      if (hitEdge) {
+        const res = insertNodeOnEdge({
+          type: nodeType,
+          edgeId: hitEdge.id,
+          position: snappedPos,
+        });
+        if (!res.ok && res.reason) {
+          setToast({ kind: 'err', message: res.reason });
+        }
+        return;
+      }
+
+      const nearby = findNearbyCompatibleOutput(flowPos, nodeType);
+      if (nearby) {
+        addNodeAndConnect({
+          type: nodeType,
+          position: snappedPos,
+          sourceNodeId: nearby.nodeId,
+          sourceHandle: nearby.handleId,
+        });
+        return;
+      }
+
+      addNode(nodeType, snappedPos);
+    },
+    [
+      hasTrigger,
+      screenToFlowPosition,
+      findClosestEdge,
+      findNearbyCompatibleOutput,
+      insertNodeOnEdge,
+      addNodeAndConnect,
+      addNode,
+      setToast,
+    ],
+  );
+
+  const decoratedEdges = useMemo<Edge[]>(() => {
+    if (!dropHintEdgeId) return rfEdges;
+    return rfEdges.map((edge) =>
+      edge.id === dropHintEdgeId
+        ? {
+            ...edge,
+            animated: true,
+            style: { ...(edge.style ?? {}), stroke: 'var(--rf-accent)', strokeWidth: 3 },
+          }
+        : edge,
+    );
+  }, [rfEdges, dropHintEdgeId]);
+
+  const minimapMaskColor = theme === 'dark' ? 'rgba(12, 18, 24, 0.62)' : 'rgba(226, 232, 240, 0.62)';
+
+  return (
+    <div
+      className={`absolute inset-0 w-full h-full ${layoutAnimating ? 'rf-layout-animating' : ''}`}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+    >
+      <ReactFlow
+        nodes={localNodes}
+        edges={decoratedEdges}
+        nodeTypes={nodeTypes}
+        edgeTypes={edgeTypes}
+        connectionLineType={edgeStyle === 'curved' ? ConnectionLineType.Bezier : ConnectionLineType.SmoothStep}
+        proOptions={{ hideAttribution: HIDE_REACT_FLOW_ATTRIBUTION }}
+        onNodesChange={onNodesChange}
+        onNodeDragStart={onNodeDragStart}
+        onNodeDragStop={onNodeDragStop}
+        onEdgesChange={onEdgesChange}
+        onConnect={(conn) => {
+          connectStartRef.current = null;
+          onConnect(conn);
+        }}
+        onConnectStart={(_event, params) => {
+          connectStartRef.current = params;
+        }}
+        onConnectEnd={(event) => {
+          const start = connectStartRef.current;
+          connectStartRef.current = null;
+          if (!start || start.handleType !== 'source' || !start.nodeId) return;
+          const targetEl = event.target as HTMLElement | null;
+          if (!targetEl?.classList.contains('react-flow__pane')) return;
+          const clientX =
+            'clientX' in event
+              ? event.clientX
+              : event.changedTouches?.[0]?.clientX ?? 0;
+          const clientY =
+            'clientY' in event
+              ? event.clientY
+              : event.changedTouches?.[0]?.clientY ?? 0;
+          const flowPos = screenToFlowPosition({ x: clientX, y: clientY });
+          setQuickAddAnchor({
+            sourceNodeId: start.nodeId,
+            sourceHandle: start.handleId ?? 'out',
+            clientX,
+            clientY,
+            flowX: snapToGrid(flowPos.x),
+            flowY: snapToGrid(flowPos.y - 36),
+          });
+        }}
+        onNodeClick={(_e, node) => {
+          if (node.type !== 'reconNode') return;
+          onSelectNode(node.id);
+        }}
+        onEdgeClick={(_e, edge) => onSelectEdge(edge.id)}
+        onNodeDoubleClick={(_e, node) => {
+          if (node.type !== 'reconNode') return;
+          onDoubleClickNode(node.id);
+        }}
+        onPaneClick={onPaneClear}
+        snapToGrid
+        snapGrid={[20, 20]}
+        deleteKeyCode={['Backspace', 'Delete']}
+        edgesFocusable
+        minZoom={0.15}
+        maxZoom={2}
+        defaultViewport={{ x: 60, y: 60, zoom: 1 }}
+        fitView={hasNodes}
+        fitViewOptions={{ padding: 0.08, minZoom: 0.15, maxZoom: 1 }}
+      >
+        {dotStyle && (
+          <Background
+            variant={BackgroundVariant.Dots}
+            gap={20}
+            size={dotStyle.size}
+            color={dotStyle.color}
+          />
+        )}
+        <Controls
+          showInteractive={false}
+          style={{
+            marginLeft: `${leftOverlayOffset + 12}px`,
+            marginBottom: '12px',
+            transition: 'margin-left 150ms ease',
+          }}
+        />
+        <CanvasZoomBadge leftOffset={leftOverlayOffset} />
+        <CanvasAutoFit
+          workflowId={workflowId}
+          hasNodes={hasNodes}
+          fitViewNonce={fitViewNonce}
+        />
+
+        {/* Always-On Canvas Minimap (hidden < 640px, never clipped by console or right floating inspector) */}
+        <Panel
+          position="bottom-right"
+          className="hidden sm:block"
+          style={{
+            marginRight: `${rightOverlayOffset + 12}px`,
+            marginBottom: '12px',
+            transition: 'margin-right 150ms ease',
+          }}
+        >
+          <div
+            data-testid="canvas-minimap-frame"
+            className="rounded-md border border-[var(--rf-line)] bg-[var(--rf-panel)]/95 shadow-lg overflow-hidden"
+            style={{ width: 160, height: 100 }}
+          >
+            <MiniMap
+              pannable
+              zoomable
+              style={{
+                position: 'static',
+                margin: 0,
+                width: 160,
+                height: 100,
+                border: 'none',
+                borderRadius: 0,
+              }}
+              nodeColor={(n) =>
+                n.type === 'stageGroup' || n.type === 'chainLabel'
+                  ? 'transparent'
+                  : 'var(--rf-mut)'
+              }
+              maskColor={minimapMaskColor}
+            />
+          </div>
+        </Panel>
+      </ReactFlow>
     </div>
   );
 }
@@ -257,19 +681,31 @@ export function WorkflowEditor() {
   const workflow = useReconStore((s) => s.workflow);
   const workflowTab = useReconStore((s) => s.workflowTab);
   const setWorkflowTab = useReconStore((s) => s.setWorkflowTab);
+  const setView = useReconStore((s) => s.setView);
   const selectedNodeId = useReconStore((s) => s.selectedNodeId);
   const activeRun = useReconStore((s) => s.activeRun);
   const dotIntensity = useReconStore((s) => s.dotIntensity);
   const theme = useReconStore((s) => s.theme);
+  const toggleTheme = useReconStore((s) => s.toggleTheme);
   const past = useReconStore((s) => s.past);
   const future = useReconStore((s) => s.future);
   const servers = useReconStore((s) => s.servers);
+  const workspaceApiKeyMeta = useReconStore((s) => s.workspaceApiKeyMeta);
   const setNodesAndEdges = useReconStore((s) => s.setNodesAndEdges);
+  const clearEdgeRoutes = useReconStore((s) => s.clearEdgeRoutes);
   const addNode = useReconStore((s) => s.addNode);
+  const addNodeAndConnect = useReconStore((s) => s.addNodeAndConnect);
   const setSelectedNodeId = useReconStore((s) => s.setSelectedNodeId);
   const undo = useReconStore((s) => s.undo);
   const redo = useReconStore((s) => s.redo);
   const autoLayout = useReconStore((s) => s.autoLayout);
+  const fitViewNonce = useReconStore((s) => s.fitViewNonce);
+  const quickAddAnchor = useReconStore((s) => s.quickAddAnchor);
+  const setQuickAddAnchor = useReconStore((s) => s.setQuickAddAnchor);
+  const triggerMigrationNotice = useReconStore((s) => s.triggerMigrationNotice);
+  const dismissTriggerMigrationNotice = useReconStore((s) => s.dismissTriggerMigrationNotice);
+  const ensureManualTriggerIfLegacy = useReconStore((s) => s.ensureManualTriggerIfLegacy);
+  const layoutChainLabels = useReconStore((s) => s.layoutChainLabels);
   const setCommandPaletteOpen = useReconStore((s) => s.setCommandPaletteOpen);
   const requestWorkflowExit = useReconStore((s) => s.requestWorkflowExit);
   const openWorkflowVersion = useReconStore((s) => s.openWorkflowVersion);
@@ -278,20 +714,78 @@ export function WorkflowEditor() {
   const keepLocalDraftAfterConflict = useReconStore((s) => s.keepLocalDraftAfterConflict);
   const pauseActiveRun = useReconStore((s) => s.pauseActiveRun);
   const resumeActiveRun = useReconStore((s) => s.resumeActiveRun);
-  const toggleWorkflowPassiveOnly = useReconStore((s) => s.toggleWorkflowPassiveOnly);
   const updateServerTool = useReconStore((s) => s.updateServerTool);
+  const assignServerModalOpen = useReconStore((s) => s.assignServerModalOpen);
+  const setAssignServerModalOpen = useReconStore((s) => s.setAssignServerModalOpen);
+  const bulkAssignServerToUnassignedNodes = useReconStore((s) => s.bulkAssignServerToUnassignedNodes);
+  const saveWorkflowSettings = useReconStore((s) => s.saveWorkflowSettings);
   const setToast = useReconStore((s) => s.setToast);
   const jsEditorNodeId = useReconStore((s) => s.jsEditorNodeId);
   const setJsEditorNodeId = useReconStore((s) => s.setJsEditorNodeId);
 
   const [paletteSearch, setPaletteSearch] = useState('');
-  const [measuredMap, setMeasuredMap] = useState<Record<string, { width?: number; height?: number }>>({});
-  const [layoutSeq, setLayoutSeq] = useState(0);
+  const [triggersSectionOpen, setTriggersSectionOpen] = useState(false);
   const [jsDocsPlugin, setJsDocsPlugin] = useState<ReconNodePlugin | null>(null);
+  const [bulkServerId, setBulkServerId] = useState<string>('');
+  const [editingName, setEditingName] = useState(false);
+  const [draftName, setDraftName] = useState('');
+  const nameInputRef = useRef<HTMLInputElement>(null);
   const canvasContainerRef = useRef<HTMLElement>(null);
   const [canvasReady, setCanvasReady] = useState(false);
 
-  // Measure the React Flow canvas host so ReactFlow never mounts into a 0x0 container (prevents error#004).
+  const startEditingName = useCallback(() => {
+    if (!workflow) return;
+    setDraftName(workflow.name);
+    setEditingName(true);
+    window.requestAnimationFrame(() => {
+      nameInputRef.current?.focus();
+      nameInputRef.current?.select();
+    });
+  }, [workflow]);
+
+  const commitWorkflowRename = useCallback(() => {
+    if (!workflow) {
+      setEditingName(false);
+      return;
+    }
+    const trimmed = draftName.trim();
+    setEditingName(false);
+    if (!trimmed || trimmed === workflow.name) return;
+    const baseSettings = workflow.settings ?? {
+      scopeIn: workflow.scope.inScope,
+      scopeOut: workflow.scope.outOfScope,
+      defaultServerId: null,
+      defaultRate: 50,
+      concurrencyPerServer: 3,
+      nodeTimeoutMin: 30,
+      runTimeoutMin: 240,
+      schedule: 'manual',
+      schedulePinnedVersionId: null,
+      notifyOnNew: true,
+      notifyChannels: [],
+      authorizedAckAt: workflow.scope.authorizedAt,
+      authorizedAckBy: workflow.scope.authorizedBy,
+      passiveOnly: false,
+    };
+    void saveWorkflowSettings(
+      workflow.id,
+      { name: trimmed, settings: baseSettings },
+      { silent: true },
+    ).catch((err) => {
+      setToast({
+        kind: 'err',
+        message: err instanceof Error ? err.message : 'Failed to rename workflow',
+      });
+    });
+  }, [workflow, draftName, saveWorkflowSettings, setToast]);
+
+  // Auto-insert Manual trigger on legacy non-empty workflows without a trigger
+  useEffect(() => {
+    if (!workflow?.id || workflow.nodes.length === 0) return;
+    ensureManualTriggerIfLegacy();
+  }, [workflow?.id, ensureManualTriggerIfLegacy]);
+
+  // Measure canvas host so ReactFlow never mounts into 0x0
   useEffect(() => {
     if (workflowTab !== 'graph') {
       setCanvasReady(false);
@@ -320,29 +814,29 @@ export function WorkflowEditor() {
     [workflow, jsEditorNodeId],
   );
 
-  // Side pane sizing & minimize / hover-peek drawer state
-  const PANE_STORAGE_KEY = 'reconflow.editor.panes.v1';
+  // Floating Overlay Side Panels (Section D): persisted widths & pinned state, never resizing canvas <main>
+  const PANE_STORAGE_KEY = 'reconflow.editor.panes.v2';
   const [paletteWidth, setPaletteWidth] = useState<number>(() => {
     try {
       const saved = JSON.parse(localStorage.getItem(PANE_STORAGE_KEY) || '{}') as { paletteWidth?: number };
-      if (typeof saved.paletteWidth === 'number' && saved.paletteWidth >= 140 && saved.paletteWidth <= 320) {
+      if (typeof saved.paletteWidth === 'number' && saved.paletteWidth >= 160 && saved.paletteWidth <= 320) {
         return saved.paletteWidth;
       }
     } catch {
       // ignore storage errors
     }
-    return 172;
+    return 204;
   });
   const [inspectorWidth, setInspectorWidth] = useState<number>(() => {
     try {
       const saved = JSON.parse(localStorage.getItem(PANE_STORAGE_KEY) || '{}') as { inspectorWidth?: number };
-      if (typeof saved.inspectorWidth === 'number' && saved.inspectorWidth >= 200 && saved.inspectorWidth <= 460) {
+      if (typeof saved.inspectorWidth === 'number' && saved.inspectorWidth >= 220 && saved.inspectorWidth <= 460) {
         return saved.inspectorWidth;
       }
     } catch {
       // ignore storage errors
     }
-    return 276;
+    return 292;
   });
   const [paletteCollapsed, setPaletteCollapsed] = useState<boolean>(() => {
     try {
@@ -355,9 +849,11 @@ export function WorkflowEditor() {
   const [inspectorCollapsed, setInspectorCollapsed] = useState<boolean>(() => {
     try {
       const saved = JSON.parse(localStorage.getItem(PANE_STORAGE_KEY) || '{}') as { inspectorCollapsed?: boolean };
-      return Boolean(saved.inspectorCollapsed);
+      // Default collapsed on fresh open so full canvas breathes, remembers user pin choice
+      if (typeof saved.inspectorCollapsed === 'boolean') return saved.inspectorCollapsed;
+      return true;
     } catch {
-      return false;
+      return true;
     }
   });
   const [palettePeekOpen, setPalettePeekOpen] = useState(false);
@@ -429,10 +925,10 @@ export function WorkflowEditor() {
       const onMove = (ev: PointerEvent) => {
         const delta = ev.clientX - startX;
         if (side === 'left') {
-          const next = Math.max(140, Math.min(320, startW + delta));
+          const next = Math.max(160, Math.min(320, startW + delta));
           setPaletteWidth(next);
         } else {
-          const next = Math.max(200, Math.min(460, startW - delta));
+          const next = Math.max(220, Math.min(460, startW - delta));
           setInspectorWidth(next);
         }
       };
@@ -453,19 +949,41 @@ export function WorkflowEditor() {
 
   const [logicMenuOpen, setLogicMenuOpen] = useState(false);
 
+  const configuredApiKeyIds = useMemo(
+    () => new Set(workspaceApiKeyMeta.map((k) => k.id)),
+    [workspaceApiKeyMeta],
+  );
+
   const dagValidation = useMemo(() => {
     if (!workflow) return null;
-    return validateAndPlanDag(workflow, { serverIds: new Set(servers.map((s) => s.id)) });
-  }, [workflow, servers]);
+    return validateAndPlanDag(workflow, {
+      servers,
+      configuredApiKeyIds,
+    });
+  }, [workflow, servers, configuredApiKeyIds]);
 
-  const allNodesMeasured = Boolean(
-    workflow &&
-      workflow.nodes.length > 0 &&
-      workflow.nodes.every((n) => Boolean(measuredMap[n.id]?.width && measuredMap[n.id]?.height)),
+  const unassignedToolNodes = useMemo(() => {
+    if (!workflow) return [];
+    const defaultSrv = workflow.settings?.defaultServerId ?? null;
+    return workflow.nodes.filter((n) => {
+      const p = getNodePlugin(n.data.type);
+      return Boolean(p?.requiresServer && !n.data.serverId && !defaultSrv);
+    });
+  }, [workflow]);
+
+  // Pre-select first online/available server when Bulk Assign Server modal opens
+  useEffect(() => {
+    if (!assignServerModalOpen) return;
+    if (!bulkServerId || !servers.some((s) => s.id === bulkServerId)) {
+      const preferred = servers.find((s) => s.status === 'online') ?? servers[0];
+      setBulkServerId(preferred?.id ?? '');
+    }
+  }, [assignServerModalOpen, servers, bulkServerId]);
+
+  const issueNodeMap = useMemo(
+    () => buildPerNodeIssuesMap(dagValidation),
+    [dagValidation],
   );
-  const fitKey = allNodesMeasured
-    ? `${workflow?.id}:${workflow?.nodes.map((n) => n.id).join(',')}:${layoutSeq}`
-    : '';
 
   const [localNodes, setLocalNodes] = useState<Node[]>([]);
   const localNodesRef = useRef<Node[]>([]);
@@ -496,18 +1014,39 @@ export function WorkflowEditor() {
       focusable: false,
       zIndex: -1,
     }));
-    const reconNodes: Node[] = workflow.nodes.map((n) => ({
-      id: n.id,
-      type: 'reconNode',
-      position: n.position,
-      data: n.data as unknown as Record<string, unknown>,
-      selected: n.id === selectedNodeId,
-      ...(measuredMapRef.current[n.id] ? { measured: measuredMapRef.current[n.id] } : {}),
-    }));
-    const next: Node[] = [...stageNodes, ...reconNodes];
+    const chainLabelNodes: Node[] =
+      layoutChainLabels.length > 1
+        ? layoutChainLabels.map((cl) => ({
+            id: `chain-lbl-${cl.index}`,
+            type: 'chainLabel',
+            position: { x: cl.x, y: cl.y },
+            data: { label: cl.label },
+            selectable: false,
+            draggable: false,
+            focusable: false,
+            zIndex: -1,
+          }))
+        : [];
+    const reconNodes: Node[] = workflow.nodes.map((n) => {
+      const issue = issueNodeMap.get(n.id);
+      return {
+        id: n.id,
+        type: 'reconNode',
+        position: n.position,
+        data: {
+          ...(n.data as unknown as Record<string, unknown>),
+          __issueSeverity: issue?.severity ?? null,
+          __issueTooltip: issue?.tooltip ?? null,
+          __issueMessages: issue?.messages ?? [],
+        },
+        selected: n.id === selectedNodeId,
+        ...(measuredMapRef.current[n.id] ? { measured: measuredMapRef.current[n.id] } : {}),
+      };
+    });
+    const next: Node[] = [...stageNodes, ...chainLabelNodes, ...reconNodes];
     localNodesRef.current = next;
     setLocalNodes(next);
-  }, [workflow, selectedNodeId]);
+  }, [workflow, selectedNodeId, issueNodeMap, layoutChainLabels]);
 
   useEffect(() => {
     if (!workflow || !selectedEdgeId) return;
@@ -541,11 +1080,19 @@ export function WorkflowEditor() {
   const dotStyle = useMemo(() => {
     if (dotIntensity <= 0) return null;
     const t = Math.max(0, Math.min(100, dotIntensity)) / 100;
-    const alpha = (theme === 'dark' ? 0.1 + t * 0.72 : 0.12 + t * 0.7).toFixed(2);
-    const color = theme === 'dark' ? `rgba(110, 145, 178, ${alpha})` : `rgba(90, 110, 130, ${alpha})`;
+    const alpha = (theme === 'dark' ? 0.1 + t * 0.72 : 0.14 + t * 0.65).toFixed(2);
+    const color = theme === 'dark' ? `rgba(110, 145, 178, ${alpha})` : `rgba(80, 102, 124, ${alpha})`;
     const size = Number((1.4 + t * 1.8).toFixed(2));
     return { color, size };
   }, [dotIntensity, theme]);
+
+  const stripTransientNodeData = (raw: Record<string, unknown>): WorkflowNodeInstance['data'] => {
+    const clean = { ...raw };
+    delete clean.__issueSeverity;
+    delete clean.__issueTooltip;
+    delete clean.__issueMessages;
+    return clean as unknown as WorkflowNodeInstance['data'];
+  };
 
   const onNodesChange: OnNodesChange<Node> = useCallback(
     (changes) => {
@@ -554,8 +1101,8 @@ export function WorkflowEditor() {
       localNodesRef.current = nextRfNodes;
       setLocalNodes(nextRfNodes);
 
-      let measuredChanged = false;
       const nextMeasured = { ...measuredMapRef.current };
+      let measuredChanged = false;
       for (const n of nextRfNodes) {
         if (
           n.measured &&
@@ -567,7 +1114,6 @@ export function WorkflowEditor() {
       }
       if (measuredChanged) {
         measuredMapRef.current = nextMeasured;
-        setMeasuredMap(nextMeasured);
       }
 
       const reconOnly = nextRfNodes.filter((n) => n.type === 'reconNode');
@@ -576,17 +1122,19 @@ export function WorkflowEditor() {
           id: n.id,
           type: 'reconNode',
           position: n.position,
-          data: n.data as unknown as WorkflowNodeInstance['data'],
+          data: stripTransientNodeData(n.data as Record<string, unknown>),
         }));
+        clearEdgeRoutes();
         setNodesAndEdges(nextNodes, workflow.edges, true);
       }
     },
-    [workflow, setNodesAndEdges],
+    [workflow, setNodesAndEdges, clearEdgeRoutes],
   );
 
   const onNodeDragStart = useCallback(() => {
     isDraggingRef.current = true;
-  }, []);
+    clearEdgeRoutes();
+  }, [clearEdgeRoutes]);
 
   const onNodeDragStop = useCallback(() => {
     isDraggingRef.current = false;
@@ -608,7 +1156,7 @@ export function WorkflowEditor() {
         x: Math.round(n.position.x * 10) / 10,
         y: Math.round(n.position.y * 10) / 10,
       },
-      data: n.data as unknown as WorkflowNodeInstance['data'],
+      data: stripTransientNodeData(n.data as Record<string, unknown>),
     }));
     setNodesAndEdges(nextNodes, workflow.edges, true);
   }, [workflow, setNodesAndEdges]);
@@ -654,7 +1202,10 @@ export function WorkflowEditor() {
         });
         return;
       }
-      const compat = checkEdgeCompatibility(srcPort.type, dstPort.type);
+      const compat = checkEdgeCompatibility(srcPort.type, dstPort.type, {
+        sourceNodeType: srcNode.data.type,
+        targetNodeType: dstNode.data.type,
+      });
       if (!compat.compatible) {
         setToast({
           kind: 'err',
@@ -683,7 +1234,6 @@ export function WorkflowEditor() {
   const handleExportWorkflowJson = () => {
     if (!workflow) return;
     const serverNameById = new Map(servers.map((s) => [s.id, s.name]));
-    // Never include server secrets or workspace credentials — only server names
     const exportPayload = {
       format: 'reconflow-workflow-v1',
       exportedAt: new Date().toISOString(),
@@ -701,7 +1251,6 @@ export function WorkflowEditor() {
       settings: workflow.settings
         ? {
             ...workflow.settings,
-            defaultServerId: null,
             authorizedAckAt: null,
             authorizedAckBy: null,
           }
@@ -726,35 +1275,347 @@ export function WorkflowEditor() {
     setToast({ kind: 'ok', message: 'Workflow exported as JSON (server names only, no secrets)' });
   };
 
+  // Trigger-First Panel Rules (Section C)
+  const isEmptyCanvas = Boolean(workflow && workflow.nodes.length === 0);
+  const triggerNode = useMemo(
+    () => workflow?.nodes.find((n) => n.data.type.startsWith('trigger_')) ?? null,
+    [workflow],
+  );
+  const hasTrigger = Boolean(triggerNode);
+
+  // Reset triggers dropdown to collapsed whenever we transition into having a trigger
+  const prevHasTriggerRef = useRef<boolean>(hasTrigger);
+  useEffect(() => {
+    if (!prevHasTriggerRef.current && hasTrigger) {
+      setTriggersSectionOpen(false);
+    }
+    prevHasTriggerRef.current = hasTrigger;
+  }, [hasTrigger]);
+
   const filteredPlugins = useMemo(() => {
     const q = paletteSearch.trim().toLowerCase();
-    if (!q) return ALL_NODE_PLUGINS;
-    return ALL_NODE_PLUGINS.filter(
-      (p) =>
+    return ALL_NODE_PLUGINS.filter((p) => {
+      // Strict Rule 1: before a trigger exists, ONLY triggers are shown (other categories completely hidden)
+      if (!hasTrigger && !p.isTrigger && !p.type.startsWith('trigger_')) {
+        return false;
+      }
+      if (!q) return true;
+      return (
         p.label.toLowerCase().includes(q) ||
         p.type.toLowerCase().includes(q) ||
         p.description.toLowerCase().includes(q) ||
-        (p.paletteCategory ?? p.category).toLowerCase().includes(q) ||
-        (p.riskClass ?? 'passive').toLowerCase().includes(q),
-    );
-  }, [paletteSearch]);
+        (p.paletteCategory ?? p.category).toLowerCase().includes(q)
+      );
+    });
+  }, [paletteSearch, hasTrigger]);
 
-  const defaultPaletteServer = useMemo(() => {
-    const prefId = workflow?.settings?.defaultServerId;
-    if (prefId) {
-      const found = servers.find((s) => s.id === prefId);
-      if (found) return found;
-    }
-    return servers[0] ?? null;
-  }, [servers, workflow]);
+  const triggerPlugins = useMemo(
+    () => filteredPlugins.filter((p) => p.isTrigger || p.type.startsWith('trigger_')),
+    [filteredPlugins],
+  );
 
-  const passiveOnly = Boolean(workflow?.settings?.passiveOnly);
+  // Non-trigger categories ordered with Target first (in Core / Input -> Target listed first)
+  const nonTriggerCategories = useMemo(() => {
+    if (!hasTrigger) return [];
+    const cats = NODE_PALETTE_CATEGORIES.filter((c) => c !== 'Triggers');
+    return cats
+      .map((cat) => {
+        const items = filteredPlugins.filter((p) => (p.paletteCategory ?? 'Utilities') === cat);
+        // Ensure Target is always first in its category
+        items.sort((a, b) => {
+          if (a.type === 'target') return -1;
+          if (b.type === 'target') return 1;
+          return 0;
+        });
+        return { cat, items };
+      })
+      .filter((entry) => entry.items.length > 0)
+      .sort((a, b) => {
+        const aHasTarget = a.items.some((i) => i.type === 'target');
+        const bHasTarget = b.items.some((i) => i.type === 'target');
+        if (aHasTarget && !bHasTarget) return -1;
+        if (!aHasTarget && bHasTarget) return 1;
+        return 0;
+      });
+  }, [hasTrigger, filteredPlugins]);
+
   const isRunning = activeRun?.workflowId === workflow?.id && activeRun?.status === 'running';
   const isPaused = activeRun?.workflowId === workflow?.id && activeRun?.status === 'paused';
 
+  const getMeasuredNodeDimensions = useCallback((): Record<string, NodeDimensions> => {
+    const dims: Record<string, NodeDimensions> = {};
+    for (const [id, m] of Object.entries(measuredMapRef.current)) {
+      if (m.width && m.height) {
+        dims[id] = { width: m.width, height: m.height };
+      }
+    }
+    return dims;
+  }, []);
+
+  const handleAutoLayout = useCallback(() => {
+    void autoLayout(getMeasuredNodeDimensions());
+  }, [autoLayout, getMeasuredNodeDimensions]);
+
+  // Keyboard shortcut: Shift+L triggers Auto layout (Section A1)
+  useEffect(() => {
+    if (workflowTab !== 'graph') return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.key !== 'L' && e.key !== 'l') return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      e.preventDefault();
+      handleAutoLayout();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [workflowTab, handleAutoLayout]);
+
+  const handlePaletteDragStart = useCallback((e: React.DragEvent, plugin: ReconNodePlugin) => {
+    if (plugin.comingSoon) {
+      e.preventDefault();
+      return;
+    }
+    e.dataTransfer.setData(DRAG_DATA_MIME, plugin.type);
+    e.dataTransfer.effectAllowed = 'copy';
+
+    const ghost = document.createElement('div');
+    ghost.textContent = plugin.label;
+    ghost.style.position = 'fixed';
+    ghost.style.top = '-999px';
+    ghost.style.left = '-999px';
+    ghost.style.padding = '6px 10px';
+    ghost.style.borderRadius = '6px';
+    ghost.style.border = '1px solid var(--rf-accent)';
+    ghost.style.background = 'var(--rf-panel)';
+    ghost.style.color = 'var(--rf-fg)';
+    ghost.style.fontFamily = 'var(--rf-mono)';
+    ghost.style.fontSize = '11.5px';
+    ghost.style.fontWeight = '600';
+    ghost.style.boxShadow = '0 6px 18px rgba(0,0,0,0.35)';
+    document.body.appendChild(ghost);
+    e.dataTransfer.setDragImage(ghost, 24, 14);
+    requestAnimationFrame(() => ghost.remove());
+  }, []);
+
+  const handleFixIssueGroup = useCallback(
+    (group: GroupedValidationIssue) => {
+      const action = group.fixAction;
+      if (!action) return;
+      if (action.type === 'assign_server_bulk') {
+        setLogicMenuOpen(false);
+        setAssignServerModalOpen(true);
+        return;
+      }
+      if (action.type === 'install_tools') {
+        const srvId = action.serverId ?? servers[0]?.id;
+        if (srvId) {
+          for (const tool of action.tools) {
+            void updateServerTool(srvId, tool);
+          }
+          setLogicMenuOpen(false);
+        }
+        return;
+      }
+      if (action.type === 'open_api_keys') {
+        setLogicMenuOpen(false);
+        setView('settings');
+        return;
+      }
+      if (action.type === 'open_scope') {
+        setLogicMenuOpen(false);
+        setWorkflowTab('settings');
+        return;
+      }
+      if (action.type === 'focus_node') {
+        setSelectedNodeId(action.nodeId);
+        if (inspectorCollapsed) openInspectorPeek();
+        setLogicMenuOpen(false);
+      }
+    },
+    [
+      servers,
+      setAssignServerModalOpen,
+      setView,
+      updateServerTool,
+      setWorkflowTab,
+      setSelectedNodeId,
+      inspectorCollapsed,
+      openInspectorPeek,
+    ],
+  );
+
+  const issueGroups = dagValidation?.issueGroups ?? [];
+  const blockingGroupCount = issueGroups.filter((g) => g.severity === 'blocking').length;
+  const totalGroupCount = issueGroups.length;
+
+  const renderPaletteItem = (p: ReconNodePlugin, isPeek: boolean) => {
+    const manifest = getNodeManifest(p.type);
+    const effRisk = manifest ? effectiveRisk(manifest, p.defaultConfig) : undefined;
+    const comingSoon = Boolean(p.comingSoon);
+
+    return (
+      <div
+        key={p.type}
+        draggable={!comingSoon}
+        onDragStart={(e) => handlePaletteDragStart(e, p)}
+        className={`rounded-md border bg-[var(--rf-bg)] transition-colors ${
+          comingSoon
+            ? 'border-[var(--rf-line)]/60 opacity-65'
+            : 'border-[var(--rf-line)] hover:border-[var(--rf-accent)] cursor-grab active:cursor-grabbing'
+        }`}
+      >
+        <button
+          type="button"
+          onClick={() => {
+            if (comingSoon) {
+              setToast({
+                kind: 'info',
+                message: `${p.label}: Coming soon — Needs Meta business setup.`,
+              });
+              return;
+            }
+            if (!hasTrigger && !p.isTrigger && !p.type.startsWith('trigger_')) {
+              setToast({ kind: 'info', message: 'Add a trigger first before adding other nodes.' });
+              return;
+            }
+            addNode(p.type);
+          }}
+          data-testid={isPeek ? `peek-palette-node-${p.type}` : `palette-node-${p.type}`}
+          className="w-full text-left px-2 py-1.5 group"
+        >
+          <div className="flex items-center justify-between gap-1">
+            <span className="font-mono text-[11.5px] font-medium text-[var(--rf-fg)] group-hover:text-[var(--rf-accent)] truncate">
+              {p.label}
+            </span>
+            {comingSoon ? (
+              <span className="font-mono text-[9px] uppercase px-1 py-0.5 rounded bg-[var(--rf-panel2)] text-[var(--rf-mut)] shrink-0">
+                Soon
+              </span>
+            ) : effRisk ? (
+              <RiskBadge result={effRisk} compact />
+            ) : null}
+          </div>
+          <div className="text-[10px] text-[var(--rf-mut)] line-clamp-1 mt-0.5">
+            {comingSoon ? 'Coming soon — Needs Meta business setup' : p.description}
+          </div>
+        </button>
+      </div>
+    );
+  };
+
+  const renderPaletteBody = (isPeek: boolean) => {
+    const showTriggersExpanded = !hasTrigger || triggersSectionOpen || Boolean(paletteSearch.trim());
+
+    return (
+      <div className="flex-1 overflow-y-auto p-2 space-y-2.5" data-testid={isPeek ? 'peek-palette-list' : 'palette-list'}>
+        {!hasTrigger ? (
+          /* Rule 1: Before a trigger exists, ONLY Triggers are shown */
+          <div data-testid="palette-cat-triggers" className="space-y-1.5">
+            <div className="rounded-md border border-[var(--rf-accent)]/35 bg-[var(--rf-accent)]/8 px-2 py-1.5 text-[10.5px] text-[var(--rf-fg)]">
+              Add a trigger to start this workflow.
+            </div>
+            <div className="font-mono text-[10px] uppercase tracking-wider text-[var(--rf-mut)] px-0.5 flex items-center justify-between">
+              <span>Triggers</span>
+              <span className="opacity-60">{triggerPlugins.length}</span>
+            </div>
+            <div className="space-y-1">
+              {triggerPlugins.map((p) => renderPaletteItem(p, isPeek))}
+              {!paletteSearch.trim() && (
+                <div className="pt-1 space-y-1" data-testid="palette-coming-soon-triggers">
+                  <div className="font-mono text-[9px] uppercase tracking-wider text-[var(--rf-mut)]/75 px-0.5">
+                    Coming soon
+                  </div>
+                  {COMING_SOON_TRIGGER_TILES.map((tile) => {
+                    const TileIcon = tile.icon;
+                    return (
+                      <div
+                        key={tile.id}
+                        aria-disabled="true"
+                        className="rounded-md border border-dashed border-[var(--rf-line)]/70 bg-[var(--rf-bg)]/50 px-2 py-1.5 opacity-60 select-none"
+                      >
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="inline-flex items-center gap-1.5 font-mono text-[11px] text-[var(--rf-mut)] truncate">
+                            <TileIcon className="w-3 h-3 shrink-0" aria-hidden="true" />
+                            {tile.label}
+                          </span>
+                          <span className="font-mono text-[8.5px] uppercase text-[var(--rf-mut)]">Soon</span>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        ) : (
+          /* Rule 2: Once a trigger exists, Triggers collapses into a dropdown (collapsed by default) & Target is first */
+          <>
+            {triggerPlugins.length > 0 && (
+              <div
+                data-testid="palette-triggers-dropdown"
+                className="rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)]/50 overflow-hidden"
+              >
+                <button
+                  type="button"
+                  onClick={() => setTriggersSectionOpen((o) => !o)}
+                  aria-expanded={showTriggersExpanded}
+                  data-testid={isPeek ? 'peek-palette-triggers-toggle' : 'palette-triggers-toggle'}
+                  className="w-full px-2 py-1.5 flex items-center justify-between gap-1 font-mono text-[10px] uppercase tracking-wider text-[var(--rf-mut)] hover:text-[var(--rf-fg)] hover:bg-[var(--rf-panel2)]/60 transition-colors"
+                >
+                  <span className="inline-flex items-center gap-1">
+                    {showTriggersExpanded ? (
+                      <ChevronDown className="w-3 h-3" aria-hidden="true" />
+                    ) : (
+                      <ChevronRight className="w-3 h-3" aria-hidden="true" />
+                    )}
+                    Triggers
+                  </span>
+                  <span className="opacity-60">{triggerPlugins.length}</span>
+                </button>
+                {showTriggersExpanded && (
+                  <div className="p-1.5 pt-0 space-y-1">
+                    {triggerPlugins.map((p) => renderPaletteItem(p, isPeek))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {nonTriggerCategories.map(({ cat, items }) => (
+              <div key={cat} data-testid={`palette-cat-${cat.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`}>
+                <div className="font-mono text-[10px] uppercase tracking-wider text-[var(--rf-mut)] mb-1 px-0.5 flex items-center justify-between">
+                  <span>{cat}</span>
+                  <span className="opacity-60">{items.length}</span>
+                </div>
+                <div className="space-y-1">{items.map((p) => renderPaletteItem(p, isPeek))}</div>
+              </div>
+            ))}
+          </>
+        )}
+      </div>
+    );
+  };
+
+  const quickAddSourceNode = useMemo(
+    () => (quickAddAnchor ? workflow?.nodes.find((n) => n.id === quickAddAnchor.sourceNodeId) : undefined),
+    [quickAddAnchor, workflow],
+  );
+
+  // Offsets for bottom-left controls / bottom-right minimap so floating panels never cover them
+  const leftOverlayOffset = !paletteCollapsed ? paletteWidth : 0;
+  const rightOverlayOffset = !inspectorCollapsed ? inspectorWidth : 0;
+
   return (
     <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
-      {/* Workflow Breadcrumb + Action Bar */}
+      {/* Quieter Workflow Top Bar (Section B1) */}
       <div className="h-10 shrink-0 px-3 border-b border-[var(--rf-line)] bg-[var(--rf-panel)] flex items-center justify-between gap-3 overflow-x-auto">
         <div className="flex items-center gap-2 min-w-0">
           <button
@@ -765,32 +1626,41 @@ export function WorkflowEditor() {
             Workspace
           </button>
           <ChevronRight className="w-3.5 h-3.5 text-[var(--rf-mut)] shrink-0" aria-hidden="true" />
-          <span
-            data-testid="editor-workflow-name"
-            className="text-[13px] font-semibold text-[var(--rf-fg)] truncate max-w-[220px]"
-          >
-            {workflow?.name ?? 'Untitled workflow'}
-          </span>
-
-          <button
-            type="button"
-            onClick={() => setWorkflowTab('settings')}
-            className="hidden xl:inline-flex items-center gap-1.5 ml-1 text-[11.5px] font-mono text-[var(--rf-mut)] hover:text-[var(--rf-accent)] whitespace-nowrap transition-colors"
-            title="Configure out-of-scope exclusions & authorization"
-          >
-            <ShieldCheck
-              className={`w-3.5 h-3.5 ${workflow?.scope.authorized ? 'text-[var(--rf-ok)]' : 'text-[var(--rf-warn)]'}`}
-              aria-hidden="true"
+          {editingName ? (
+            <input
+              ref={nameInputRef}
+              type="text"
+              value={draftName}
+              maxLength={120}
+              aria-label="Workflow name"
+              data-testid="editor-workflow-name-input"
+              onChange={(e) => setDraftName(e.target.value)}
+              onBlur={commitWorkflowRename}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  commitWorkflowRename();
+                } else if (e.key === 'Escape') {
+                  e.preventDefault();
+                  setEditingName(false);
+                }
+              }}
+              className="text-[13px] font-semibold text-[var(--rf-fg)] bg-[var(--rf-bg)] border border-[var(--rf-accent)] rounded px-1.5 py-0.5 w-[220px] max-w-[300px] focus:outline-none"
             />
-            <span>
-              {workflow?.scope.outOfScope.length
-                ? `${workflow.scope.outOfScope.length} excluded`
-                : 'No exclusions'}
-            </span>
-          </button>
+          ) : (
+            <button
+              type="button"
+              onClick={startEditingName}
+              data-testid="editor-workflow-name"
+              title="Click to rename workflow"
+              className="text-[13px] font-semibold text-[var(--rf-fg)] truncate max-w-[260px] px-1.5 py-0.5 -ml-1 rounded hover:bg-[var(--rf-panel2)] cursor-text text-left transition-colors"
+            >
+              {workflow?.name ?? 'Untitled workflow'}
+            </button>
+          )}
         </div>
 
-        <div className="flex items-center gap-1 shrink-0">
+        <div className="flex items-center gap-1.5 shrink-0">
           {isRunning && (
             <button
               type="button"
@@ -814,31 +1684,39 @@ export function WorkflowEditor() {
 
           {workflowTab === 'graph' && (
             <>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={passiveOnly}
-                onClick={toggleWorkflowPassiveOnly}
-                data-testid="passive-only-toggle"
-                title="When ON, only passive nodes run; active-light and third-party nodes are skipped and logged."
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded border text-[11.5px] font-mono whitespace-nowrap transition-colors ${
-                  passiveOnly
-                    ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-400'
-                    : 'border-[var(--rf-line)] bg-[var(--rf-bg)] text-[var(--rf-mut)] hover:text-[var(--rf-fg)]'
-                }`}
-              >
-                <Shield className="w-3 h-3 shrink-0" aria-hidden="true" />
-                <span>Passive only: {passiveOnly ? 'ON' : 'OFF'}</span>
-              </button>
+              {/* Grouped Issues Pill */}
+              {totalGroupCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setLogicMenuOpen((o) => !o)}
+                  data-testid="workflow-logic-status-btn"
+                  title="Inspect grouped workflow issues"
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded border text-[11px] font-mono whitespace-nowrap transition-colors ${
+                    blockingGroupCount > 0
+                      ? 'border-[var(--rf-bad)]/60 bg-[var(--rf-bad)]/10 text-[var(--rf-bad)] hover:bg-[var(--rf-bad)]/15'
+                      : 'border-[var(--rf-warn)]/60 bg-[var(--rf-warn)]/10 text-[var(--rf-warn)] hover:bg-[var(--rf-warn)]/15'
+                  }`}
+                >
+                  <AlertTriangle className="w-3 h-3 shrink-0" aria-hidden="true" />
+                  <span>
+                    {blockingGroupCount > 0
+                      ? `Fix ${totalGroupCount} ${totalGroupCount === 1 ? 'issue' : 'issues'}`
+                      : `${totalGroupCount} ${totalGroupCount === 1 ? 'warning' : 'warnings'}`}
+                  </span>
+                </button>
+              )}
+
+              {/* Undo / Redo */}
               <button
                 type="button"
                 onClick={undo}
                 disabled={past.length === 0}
                 aria-label="Undo"
                 title="Undo (Ctrl+Z)"
+                data-testid="undo-btn"
                 className="p-1.5 rounded text-[var(--rf-mut)] hover:text-[var(--rf-fg)] hover:bg-[var(--rf-panel2)] disabled:opacity-40"
               >
-                <Undo2 className="w-3.5 h-3.5" />
+                <Undo2 className="w-3.5 h-3.5" aria-hidden="true" />
               </button>
               <button
                 type="button"
@@ -846,66 +1724,86 @@ export function WorkflowEditor() {
                 disabled={future.length === 0}
                 aria-label="Redo"
                 title="Redo (Ctrl+Shift+Z)"
+                data-testid="redo-btn"
                 className="p-1.5 rounded text-[var(--rf-mut)] hover:text-[var(--rf-fg)] hover:bg-[var(--rf-panel2)] disabled:opacity-40"
               >
-                <Redo2 className="w-3.5 h-3.5" />
+                <Redo2 className="w-3.5 h-3.5" aria-hidden="true" />
               </button>
+
+              {/* Single Icon-Only Auto Layout Button (Section A1) */}
               <button
                 type="button"
-                onClick={() => {
-                  autoLayout();
-                  setLayoutSeq((s) => s + 1);
-                }}
-                title="Auto-layout graph"
-                className="inline-flex items-center gap-1 px-2 py-1 rounded text-[12px] text-[var(--rf-mut)] hover:text-[var(--rf-fg)] hover:bg-[var(--rf-panel2)] whitespace-nowrap"
+                onClick={handleAutoLayout}
+                aria-label="Auto layout"
+                title="Auto layout (Shift+L)"
+                data-testid="layout-auto-btn"
+                className="p-1.5 rounded text-[var(--rf-mut)] hover:text-[var(--rf-fg)] hover:bg-[var(--rf-panel2)] transition-colors"
               >
                 <LayoutGrid className="w-3.5 h-3.5" aria-hidden="true" />
-                Layout
               </button>
+
+              {/* Icon-Only Export Button (Section B1) */}
               <button
                 type="button"
                 onClick={handleExportWorkflowJson}
+                aria-label="Export workflow"
                 title="Export workflow JSON (no server secrets)"
                 data-testid="editor-export-btn"
-                className="inline-flex items-center gap-1 px-2 py-1 rounded text-[12px] text-[var(--rf-mut)] hover:text-[var(--rf-fg)] hover:bg-[var(--rf-panel2)] whitespace-nowrap"
+                className="p-1.5 rounded text-[var(--rf-mut)] hover:text-[var(--rf-fg)] hover:bg-[var(--rf-panel2)] transition-colors"
               >
                 <Download className="w-3.5 h-3.5" aria-hidden="true" />
-                Export
               </button>
-              {dagValidation && (dagValidation.errors.length > 0 || dagValidation.warnings.length > 0) && (
-                <button
-                  type="button"
-                  onClick={() => setLogicMenuOpen((o) => !o)}
-                  data-testid="workflow-logic-status-btn"
-                  title="Inspect workflow logic errors and warnings"
-                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded border text-[11.5px] font-mono whitespace-nowrap transition-colors ${
-                    dagValidation.errors.length > 0
-                      ? 'border-[var(--rf-bad)]/60 bg-[var(--rf-bad)]/10 text-[var(--rf-bad)] hover:bg-[var(--rf-bad)]/15'
-                      : 'border-[var(--rf-warn)]/60 bg-[var(--rf-warn)]/10 text-[var(--rf-warn)] hover:bg-[var(--rf-warn)]/15'
-                  }`}
-                >
-                  <AlertTriangle className="w-3 h-3 shrink-0" aria-hidden="true" />
-                  <span>
-                    {dagValidation.errors.length > 0
-                      ? `${dagValidation.errors.length} logic ${dagValidation.errors.length === 1 ? 'error' : 'errors'}`
-                      : `${dagValidation.warnings.length} warning`}
-                  </span>
-                </button>
-              )}
             </>
           )}
+
+          {/* Sun/Moon Theme Toggle (Section G1) */}
+          <button
+            type="button"
+            onClick={toggleTheme}
+            data-testid="theme-toggle-btn"
+            aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+            title={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+            className="p-1.5 rounded text-[var(--rf-mut)] hover:text-[var(--rf-fg)] hover:bg-[var(--rf-panel2)] transition-colors"
+          >
+            {theme === 'dark' ? (
+              <Sun className="w-3.5 h-3.5" aria-hidden="true" />
+            ) : (
+              <Moon className="w-3.5 h-3.5" aria-hidden="true" />
+            )}
+          </button>
 
           <button
             type="button"
             onClick={() => setCommandPaletteOpen(true)}
             title="Open command palette (Ctrl+K)"
-            className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[var(--rf-line)] bg-[var(--rf-bg)] text-[11.5px] font-mono text-[var(--rf-mut)] hover:text-[var(--rf-fg)] whitespace-nowrap"
+            className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[var(--rf-line)] bg-[var(--rf-bg)] text-[11px] font-mono text-[var(--rf-mut)] hover:text-[var(--rf-fg)] whitespace-nowrap"
           >
             <Command className="w-3 h-3" aria-hidden="true" />
             Ctrl+K
           </button>
         </div>
       </div>
+
+      {/* Legacy Workflow Trigger Auto-Insert One-Line Notice */}
+      {triggerMigrationNotice && !isEmptyCanvas && workflowTab === 'graph' && (
+        <div
+          data-testid="trigger-migration-notice"
+          className="shrink-0 px-4 py-1.5 border-b border-[var(--rf-line)] bg-[var(--rf-panel2)]/70 flex items-center justify-between gap-2 text-[11.5px] text-[var(--rf-fg)]"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <Info className="w-3.5 h-3.5 text-[var(--rf-accent)] shrink-0" aria-hidden="true" />
+            <span className="truncate">{triggerMigrationNotice}</span>
+          </div>
+          <button
+            type="button"
+            onClick={dismissTriggerMigrationNotice}
+            aria-label="Dismiss trigger notice"
+            className="p-0.5 rounded text-[var(--rf-mut)] hover:text-[var(--rf-fg)] shrink-0"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* Active-run Draft Isolation Banner */}
       {workflow &&
@@ -969,113 +1867,303 @@ export function WorkflowEditor() {
       {workflowTab === 'settings' ? (
         <WorkflowSettingsPanel />
       ) : workflowTab === 'runs' ? (
-        <WorkflowRunsTab />
+        <RunsView workflowId={workflow?.id} lockedWorkflowName={workflow?.name} />
       ) : workflowTab === 'versions' ? (
         <WorkflowVersionsTab />
       ) : (
         <>
-          {/* Main Resizable 3-pane Editor Split */}
-          <div className="relative flex-1 min-h-[140px] overflow-hidden flex">
-            {/* Left Node Palette (Docked) */}
-            {!paletteCollapsed && (
-              <>
-                <aside
-                  style={{ width: paletteWidth }}
-                  data-testid="node-palette-pane"
-                  className="shrink-0 border-r border-[var(--rf-line)] bg-[var(--rf-panel)] flex flex-col min-h-0 overflow-hidden"
-                  aria-label="Node palette"
+          {/* Full-size Canvas Host with Floating Overlay Panels (Section D) */}
+          <div className="relative flex-1 min-h-[140px] overflow-hidden">
+            {/* Full-size React Flow Canvas — NEVER resized by side panels */}
+            <main
+              ref={canvasContainerRef}
+              className="absolute inset-0 w-full h-full overflow-hidden bg-[var(--rf-bg)]"
+              data-testid="workflow-canvas"
+            >
+              {canvasReady && workflow && (
+                <ReactFlowProvider>
+                  <FlowCanvasInner
+                    workflowId={workflow.id}
+                    localNodes={localNodes}
+                    rfEdges={rfEdges}
+                    dotStyle={dotStyle}
+                    fitViewNonce={fitViewNonce}
+                    hasNodes={workflow.nodes.length > 0}
+                    hasTrigger={hasTrigger}
+                    leftOverlayOffset={leftOverlayOffset}
+                    rightOverlayOffset={rightOverlayOffset}
+                    measuredMapRef={measuredMapRef}
+                    onNodesChange={onNodesChange}
+                    onNodeDragStart={onNodeDragStart}
+                    onNodeDragStop={onNodeDragStop}
+                    onEdgesChange={onEdgesChange}
+                    onConnect={onConnect}
+                    onSelectNode={(nodeId) => {
+                      setSelectedEdgeId(null);
+                      setSelectedNodeId(nodeId);
+                      setQuickAddAnchor(null);
+                      if (inspectorCollapsed) openInspectorPeek();
+                    }}
+                    onSelectEdge={(edgeId) => {
+                      setSelectedNodeId(null);
+                      setSelectedEdgeId(edgeId);
+                      setQuickAddAnchor(null);
+                    }}
+                    onDoubleClickNode={(nodeId) => {
+                      const wfNode = workflow.nodes.find((n) => n.id === nodeId);
+                      if (wfNode?.data.type === 'javascript') {
+                        setSelectedNodeId(wfNode.id);
+                        setJsEditorNodeId(wfNode.id);
+                      }
+                    }}
+                    onPaneClear={() => {
+                      setSelectedNodeId(null);
+                      setSelectedEdgeId(null);
+                      setLogicMenuOpen(false);
+                      setQuickAddAnchor(null);
+                      if (inspectorCollapsed) setInspectorPeekOpen(false);
+                    }}
+                  />
+                </ReactFlowProvider>
+              )}
+
+              {/* Empty Canvas Trigger-First Start Picker (Section C — NO "Add Target directly" bypass) */}
+              {isEmptyCanvas && (
+                <div
+                  className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center p-6"
+                  data-testid="blank-canvas-overlay"
                 >
-                  <div className="p-2 border-b border-[var(--rf-line)] flex items-center gap-1.5">
-                    <div className="relative flex-1 min-w-0">
-                      <Search className="w-3.5 h-3.5 absolute left-2 top-2 text-[var(--rf-mut)]" aria-hidden="true" />
-                      <input
-                        type="text"
-                        value={paletteSearch}
-                        onChange={(e) => setPaletteSearch(e.target.value)}
-                        placeholder="Search nodes..."
-                        aria-label="Search node palette"
-                        className="w-full pl-7 pr-2 py-1 rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] text-[11.5px] text-[var(--rf-fg)] focus:border-[var(--rf-accent)] focus:outline-none"
-                      />
+                  <div
+                    data-testid="start-step-picker"
+                    className="pointer-events-auto w-full max-w-md rounded-xl border border-[var(--rf-line)] bg-[var(--rf-panel)]/95 backdrop-blur-sm px-5 py-5 shadow-xl"
+                  >
+                    <div>
+                      <h2 className="text-[14.5px] font-semibold text-[var(--rf-fg)]">Add a trigger to start</h2>
+                      <p className="mt-0.5 text-[12px] text-[var(--rf-mut)]">
+                        Choose how this reconnaissance workflow is triggered.
+                      </p>
                     </div>
+
+                    <div className="mt-3.5 grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => addNode('trigger_manual', { x: 120, y: 180 })}
+                        data-testid="start-trigger-manual"
+                        className="text-left rounded-lg border border-[var(--rf-line)] bg-[var(--rf-bg)] p-2.5 hover:border-[var(--rf-accent)] transition-colors group"
+                      >
+                        <div className="flex items-center gap-1.5 font-mono text-[12px] font-medium text-[var(--rf-fg)] group-hover:text-[var(--rf-accent)]">
+                          <Play className="w-3.5 h-3.5 text-[var(--rf-accent)] shrink-0" aria-hidden="true" />
+                          Manual
+                        </div>
+                        <div className="mt-1 text-[10.5px] text-[var(--rf-mut)]">Run on demand from the toolbar</div>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => addNode('trigger_schedule', { x: 120, y: 180 })}
+                        data-testid="start-trigger-schedule"
+                        className="text-left rounded-lg border border-[var(--rf-line)] bg-[var(--rf-bg)] p-2.5 hover:border-[var(--rf-accent)] transition-colors group"
+                      >
+                        <div className="flex items-center gap-1.5 font-mono text-[12px] font-medium text-[var(--rf-fg)] group-hover:text-[var(--rf-accent)]">
+                          <Clock className="w-3.5 h-3.5 text-[var(--rf-accent)] shrink-0" aria-hidden="true" />
+                          Schedule
+                        </div>
+                        <div className="mt-1 text-[10.5px] text-[var(--rf-mut)]">Run on a signed cron cadence</div>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => addNode('trigger_webhook', { x: 120, y: 180 })}
+                        data-testid="start-trigger-webhook"
+                        className="text-left rounded-lg border border-[var(--rf-line)] bg-[var(--rf-bg)] p-2.5 hover:border-[var(--rf-accent)] transition-colors group"
+                      >
+                        <div className="flex items-center gap-1.5 font-mono text-[12px] font-medium text-[var(--rf-fg)] group-hover:text-[var(--rf-accent)]">
+                          <Webhook className="w-3.5 h-3.5 text-[var(--rf-accent)] shrink-0" aria-hidden="true" />
+                          Webhook
+                        </div>
+                        <div className="mt-1 text-[10.5px] text-[var(--rf-mut)]">Signed HTTP POST with HMAC</div>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => addNode('trigger_telegram', { x: 120, y: 180 })}
+                        data-testid="start-trigger-telegram"
+                        className="text-left rounded-lg border border-[var(--rf-line)] bg-[var(--rf-bg)] p-2.5 hover:border-[var(--rf-accent)] transition-colors group"
+                      >
+                        <div className="flex items-center gap-1.5 font-mono text-[12px] font-medium text-[var(--rf-fg)] group-hover:text-[var(--rf-accent)]">
+                          <Send className="w-3.5 h-3.5 text-[var(--rf-accent)] shrink-0" aria-hidden="true" />
+                          Telegram
+                        </div>
+                        <div className="mt-1 text-[10.5px] text-[var(--rf-mut)]">Allowlisted /recon bot command</div>
+                      </button>
+                    </div>
+
+                    <div className="mt-2.5 rounded-lg border border-dashed border-[var(--rf-line)]/80 bg-[var(--rf-bg)]/50 px-2.5 py-2 flex items-center justify-between gap-2 opacity-70">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <MessageSquare className="w-3.5 h-3.5 text-[var(--rf-mut)] shrink-0" aria-hidden="true" />
+                        <span className="font-mono text-[11px] text-[var(--rf-mut)] truncate">
+                          WhatsApp — Coming soon (Needs Meta business setup)
+                        </span>
+                      </div>
+                      <span className="font-mono text-[9.5px] uppercase text-[var(--rf-mut)] shrink-0">Soon</span>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* Grouped Issues Panel */}
+              {logicMenuOpen && issueGroups.length > 0 && (
+                <div
+                  data-testid="workflow-logic-popover"
+                  style={{ right: `${rightOverlayOffset + 12}px` }}
+                  className="absolute top-3 z-40 w-[390px] max-w-[calc(100%-24px)] rounded-lg border border-[var(--rf-line)] bg-[var(--rf-panel)] shadow-2xl overflow-hidden"
+                >
+                  <div className="px-3.5 py-2.5 border-b border-[var(--rf-line)] flex items-center justify-between gap-2">
+                    <span className="font-mono text-[11px] uppercase tracking-wider text-[var(--rf-fg)] font-semibold">
+                      Workflow issues ({issueGroups.length})
+                    </span>
                     <button
                       type="button"
-                      onClick={() => {
-                        setPaletteCollapsed(true);
-                        setPalettePeekOpen(false);
-                      }}
-                      title="Minimize node palette"
-                      aria-label="Minimize node palette"
-                      data-testid="minimize-palette-btn"
-                      className="p-1.5 rounded-md text-[var(--rf-mut)] hover:text-[var(--rf-fg)] hover:bg-[var(--rf-panel2)] transition-colors shrink-0"
+                      onClick={() => setLogicMenuOpen(false)}
+                      aria-label="Close issues panel"
+                      className="text-[var(--rf-mut)] hover:text-[var(--rf-fg)]"
                     >
-                      <PanelLeftClose className="w-3.5 h-3.5" aria-hidden="true" />
+                      <X className="w-3.5 h-3.5" />
                     </button>
                   </div>
-                  <div className="flex-1 overflow-y-auto p-2 space-y-2.5">
-                    {NODE_PALETTE_CATEGORIES.map((cat) => {
-                      const items = filteredPlugins.filter((p) => (p.paletteCategory ?? 'Utilities') === cat);
-                      if (items.length === 0) return null;
-                      return (
-                        <div key={cat} data-testid={`palette-cat-${cat.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`}>
-                          <div className="font-mono text-[10px] uppercase tracking-wider text-[var(--rf-mut)] mb-1 px-0.5 flex items-center justify-between">
-                            <span>{cat}</span>
-                            <span className="opacity-60">{items.length}</span>
-                          </div>
-                          <div className="space-y-1">
-                            {items.map((p) => {
-                              const bin = p.tool?.binary;
-                              const isMissingOnSrv = Boolean(
-                                p.requiresServer &&
-                                  bin &&
-                                  defaultPaletteServer &&
-                                  !defaultPaletteServer.tools[bin]?.installed,
-                              );
+                  <div className="max-h-80 overflow-y-auto divide-y divide-[var(--rf-line)]/70">
+                    {issueGroups.map((group) => (
+                      <div
+                        key={group.id}
+                        data-testid={`issue-group-${group.cause}`}
+                        className="p-3 space-y-1.5"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <span
+                            className={`text-[12px] font-medium leading-snug ${
+                              group.severity === 'blocking' ? 'text-[var(--rf-bad)]' : 'text-[var(--rf-warn)]'
+                            }`}
+                          >
+                            {group.title}
+                          </span>
+                          <span className="font-mono text-[9.5px] uppercase text-[var(--rf-mut)] shrink-0">
+                            {group.severity}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-[var(--rf-mut)] leading-snug">{group.fixHint}</p>
+
+                        {group.nodeIds.length > 0 && workflow && (
+                          <div className="flex flex-wrap gap-1 pt-0.5">
+                            {group.nodeIds.slice(0, 6).map((nid) => {
+                              const node = workflow.nodes.find((n) => n.id === nid);
                               return (
-                                <div
-                                  key={p.type}
-                                  className="rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] hover:border-[var(--rf-accent)] transition-colors"
+                                <button
+                                  key={nid}
+                                  type="button"
+                                  onClick={() => {
+                                    setSelectedNodeId(nid);
+                                    if (inspectorCollapsed) openInspectorPeek();
+                                    setLogicMenuOpen(false);
+                                  }}
+                                  className="px-1.5 py-0.5 rounded border border-[var(--rf-line)] bg-[var(--rf-bg)] font-mono text-[10px] text-[var(--rf-fg)] hover:border-[var(--rf-accent)]"
                                 >
-                                  <button
-                                    type="button"
-                                    onClick={() => addNode(p.type)}
-                                    data-testid={`palette-node-${p.type}`}
-                                    className="w-full text-left px-2 py-1.5 group"
-                                  >
-                                    <div className="flex items-center justify-between gap-1">
-                                      <span className="font-mono text-[11.5px] font-medium text-[var(--rf-fg)] group-hover:text-[var(--rf-accent)] truncate">
-                                        {p.label}
-                                      </span>
-                                      <RiskBadge riskClass={p.riskClass} compact />
-                                    </div>
-                                    <div className="text-[10px] text-[var(--rf-mut)] line-clamp-1 mt-0.5">
-                                      {p.description}
-                                    </div>
-                                  </button>
-                                  {isMissingOnSrv && defaultPaletteServer && bin && (
-                                    <div className="px-2 pb-1.5 flex items-center justify-between gap-1 text-[9.5px] font-mono">
-                                      <span className="text-[var(--rf-warn)]">not installed</span>
-                                      <button
-                                        type="button"
-                                        onClick={() => void updateServerTool(defaultPaletteServer.id, bin)}
-                                        className="inline-flex items-center gap-0.5 text-[var(--rf-accent)] hover:underline truncate"
-                                        title={`Install ${bin} on ${defaultPaletteServer.name}`}
-                                      >
-                                        <Wrench className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
-                                        <span className="truncate">Install on {defaultPaletteServer.name}</span>
-                                      </button>
-                                    </div>
-                                  )}
-                                </div>
+                                  {node?.data.label ?? nid}
+                                </button>
                               );
                             })}
+                            {group.nodeIds.length > 6 && (
+                              <span className="px-1.5 py-0.5 font-mono text-[10px] text-[var(--rf-mut)]">
+                                +{group.nodeIds.length - 6} more
+                              </span>
+                            )}
                           </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </aside>
+                        )}
 
-                {/* Left Pane Resize Slider */}
+                        {group.fixAction && (
+                          <div className="pt-1">
+                            <button
+                              type="button"
+                              onClick={() => handleFixIssueGroup(group)}
+                              data-testid={`issue-group-fix-${group.cause}`}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] text-[11px] font-medium hover:brightness-105 transition-all"
+                            >
+                              {group.fixAction.type === 'assign_server_bulk'
+                                ? 'Assign server to unassigned nodes'
+                                : group.fixAction.type === 'install_tools'
+                                  ? `Install ${group.fixAction.tools.length === 1 ? group.fixAction.tools[0] : `${group.fixAction.tools.length} tools`}`
+                                  : group.fixAction.type === 'open_api_keys'
+                                    ? 'Configure API keys'
+                                    : group.fixAction.type === 'open_scope'
+                                      ? 'Open Scope settings'
+                                      : 'Inspect node'}
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Quick Add from Handle Popover */}
+              {quickAddAnchor && (
+                <QuickAddPopover
+                  anchor={quickAddAnchor}
+                  sourceNode={quickAddSourceNode}
+                  onSelect={(pluginType) => {
+                    addNodeAndConnect({
+                      type: pluginType,
+                      position: {
+                        x: snapToGrid(quickAddAnchor.flowX),
+                        y: snapToGrid(quickAddAnchor.flowY),
+                      },
+                      sourceNodeId: quickAddAnchor.sourceNodeId,
+                      sourceHandle: quickAddAnchor.sourceHandle,
+                    });
+                    setQuickAddAnchor(null);
+                  }}
+                  onClose={() => setQuickAddAnchor(null)}
+                />
+              )}
+            </main>
+
+            {/* Left Node Palette — Floating Overlay (Section D) */}
+            {!paletteCollapsed && (
+              <aside
+                style={{ width: paletteWidth }}
+                data-testid="node-palette-pane"
+                className="absolute top-0 bottom-0 left-0 z-30 border-r border-[var(--rf-line)] bg-[var(--rf-panel)]/98 backdrop-blur-sm shadow-xl flex flex-col min-h-0 overflow-hidden"
+                aria-label="Node palette"
+              >
+                <div className="p-2 border-b border-[var(--rf-line)] flex items-center gap-1.5">
+                  <div className="relative flex-1 min-w-0">
+                    <Search className="w-3.5 h-3.5 absolute left-2 top-2 text-[var(--rf-mut)]" aria-hidden="true" />
+                    <input
+                      type="text"
+                      value={paletteSearch}
+                      onChange={(e) => setPaletteSearch(e.target.value)}
+                      placeholder={hasTrigger ? 'Search nodes...' : 'Search triggers...'}
+                      aria-label="Search node palette"
+                      className="w-full pl-7 pr-2 py-1 rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] text-[11.5px] text-[var(--rf-fg)] focus:border-[var(--rf-accent)] focus:outline-none"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPaletteCollapsed(true);
+                      setPalettePeekOpen(false);
+                    }}
+                    title="Hide node palette"
+                    aria-label="Hide node palette"
+                    data-testid="minimize-palette-btn"
+                    className="p-1.5 rounded-md text-[var(--rf-mut)] hover:text-[var(--rf-fg)] hover:bg-[var(--rf-panel2)] transition-colors shrink-0"
+                  >
+                    <PanelLeftClose className="w-3.5 h-3.5" aria-hidden="true" />
+                  </button>
+                </div>
+                {renderPaletteBody(false)}
+
+                {/* Right-edge Resize Handle inside floating panel */}
                 <div
                   role="separator"
                   aria-orientation="vertical"
@@ -1083,25 +2171,22 @@ export function WorkflowEditor() {
                   data-testid="resize-palette-handle"
                   onPointerDown={(e) => startResize('left', e)}
                   title="Drag to resize node palette"
-                  className={`w-1.5 -ml-[3px] shrink-0 cursor-col-resize z-20 relative group transition-colors ${
+                  className={`absolute top-0 bottom-0 right-0 w-1.5 cursor-col-resize z-40 transition-colors ${
                     resizingSide === 'left' ? 'bg-[var(--rf-accent)]/60' : 'hover:bg-[var(--rf-accent)]/40'
                   }`}
                 />
-              </>
+              </aside>
             )}
 
-            {/* Left Minimized Short Drawer + Hover-Peek Overlay */}
+            {/* Left Collapsed Tab + Hover-Peek Overlay */}
             {paletteCollapsed && (
               <>
-                {/* Invisible left-edge proximity sensor strip */}
                 <div
                   onMouseEnter={openPalettePeek}
                   onMouseLeave={schedulePalettePeekClose}
                   data-testid="palette-edge-sensor"
-                  className="absolute left-0 inset-y-0 w-4 z-20"
+                  className="absolute left-0 inset-y-0 w-3 z-20"
                 />
-
-                {/* Visible short floating drawer tab on the left edge */}
                 <button
                   type="button"
                   onMouseEnter={openPalettePeek}
@@ -1122,10 +2207,8 @@ export function WorkflowEditor() {
                     Nodes
                   </span>
                 </button>
-
-                {/* Hover-Peek Sliding Node Palette Drawer */}
                 <aside
-                  style={{ width: Math.max(188, paletteWidth) }}
+                  style={{ width: Math.max(204, paletteWidth) }}
                   onMouseEnter={openPalettePeek}
                   onMouseLeave={schedulePalettePeekClose}
                   data-testid="palette-peek-drawer"
@@ -1148,7 +2231,7 @@ export function WorkflowEditor() {
                           paletteSearchFocusedRef.current = false;
                         }}
                         onChange={(e) => setPaletteSearch(e.target.value)}
-                        placeholder="Search nodes..."
+                        placeholder={hasTrigger ? 'Search nodes...' : 'Search triggers...'}
                         aria-label="Search node palette"
                         className="w-full pl-7 pr-2 py-1 rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] text-[11.5px] text-[var(--rf-fg)] focus:border-[var(--rf-accent)] focus:outline-none"
                       />
@@ -1167,211 +2250,19 @@ export function WorkflowEditor() {
                       <PanelLeftOpen className="w-3.5 h-3.5" aria-hidden="true" />
                     </button>
                   </div>
-                  <div className="flex-1 overflow-y-auto p-2 space-y-2.5">
-                    {NODE_PALETTE_CATEGORIES.map((cat) => {
-                      const items = filteredPlugins.filter((p) => (p.paletteCategory ?? 'Utilities') === cat);
-                      if (items.length === 0) return null;
-                      return (
-                        <div key={cat}>
-                          <div className="font-mono text-[10px] uppercase tracking-wider text-[var(--rf-mut)] mb-1 px-0.5 flex items-center justify-between">
-                            <span>{cat}</span>
-                            <span className="opacity-60">{items.length}</span>
-                          </div>
-                          <div className="space-y-1">
-                            {items.map((p) => (
-                              <button
-                                key={p.type}
-                                type="button"
-                                onClick={() => addNode(p.type)}
-                                className="w-full text-left rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-2 py-1.5 hover:border-[var(--rf-accent)] transition-colors group"
-                              >
-                                <div className="flex items-center justify-between gap-1">
-                                  <span className="font-mono text-[11.5px] font-medium text-[var(--rf-fg)] group-hover:text-[var(--rf-accent)] truncate">
-                                    {p.label}
-                                  </span>
-                                  <RiskBadge riskClass={p.riskClass} compact />
-                                </div>
-                                <div className="text-[10px] text-[var(--rf-mut)] line-clamp-1 mt-0.5">{p.description}</div>
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
+                  {renderPaletteBody(true)}
                 </aside>
               </>
             )}
 
-            {/* Center React Flow Canvas */}
-            <main
-              ref={canvasContainerRef}
-              className="relative flex-1 min-w-0 min-h-[140px] w-full h-full overflow-hidden bg-[var(--rf-bg)]"
-              data-testid="workflow-canvas"
-            >
-              {canvasReady && (
-                <div className="absolute inset-0 w-full h-full">
-                  <ReactFlow
-                    nodes={localNodes}
-                    edges={rfEdges}
-                    nodeTypes={nodeTypes}
-                    edgeTypes={edgeTypes}
-                    onNodesChange={onNodesChange}
-                    onNodeDragStart={onNodeDragStart}
-                    onNodeDragStop={onNodeDragStop}
-                    onEdgesChange={onEdgesChange}
-                    onConnect={onConnect}
-                    onNodeClick={(_e, node) => {
-                      setSelectedEdgeId(null);
-                      setSelectedNodeId(node.id);
-                      if (inspectorCollapsed) openInspectorPeek();
-                    }}
-                    onEdgeClick={(_e, edge) => {
-                      setSelectedNodeId(null);
-                      setSelectedEdgeId(edge.id);
-                    }}
-                    onNodeDoubleClick={(_e, node) => {
-                      const wfNode = workflow?.nodes.find((n) => n.id === node.id);
-                      if (wfNode?.data.type === 'javascript') {
-                        setSelectedNodeId(wfNode.id);
-                        setJsEditorNodeId(wfNode.id);
-                      }
-                    }}
-                    onPaneClick={() => {
-                      setSelectedNodeId(null);
-                      setSelectedEdgeId(null);
-                      setLogicMenuOpen(false);
-                    }}
-                    deleteKeyCode={['Backspace', 'Delete']}
-                    edgesFocusable
-                    minZoom={0.2}
-                    maxZoom={2}
-                    defaultViewport={{ x: 60, y: 60, zoom: DEFAULT_CANVAS_ZOOM }}
-                    fitView={Boolean(workflow && workflow.nodes.length > 0)}
-                    fitViewOptions={{ padding: 0.2, minZoom: 0.25, maxZoom: DEFAULT_CANVAS_ZOOM }}
-                  >
-                    {dotStyle && (
-                      <Background
-                        variant={BackgroundVariant.Dots}
-                        gap={20}
-                        size={dotStyle.size}
-                        color={dotStyle.color}
-                      />
-                    )}
-                    <Controls showInteractive={false} />
-                    <CanvasZoomBadge />
-                    <CanvasAutoFit fitKey={fitKey} />
-                    <MiniMap
-                      pannable
-                      zoomable
-                      nodeColor="var(--rf-line)"
-                      maskColor="rgba(12, 18, 24, 0.55)"
-                    />
-                  </ReactFlow>
-                </div>
-              )}
-
-              {workflow && workflow.nodes.length === 0 && (
-                <div
-                  className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center p-6"
-                  data-testid="blank-canvas-overlay"
-                >
-                  <div className="pointer-events-auto max-w-sm rounded-lg border border-[var(--rf-line)] bg-[var(--rf-panel)]/95 backdrop-blur-sm px-6 py-5 text-center shadow-xl">
-                    <h2 className="text-[14.5px] font-semibold text-[var(--rf-fg)]">Blank workflow</h2>
-                    <p className="mt-1.5 text-[12.5px] text-[var(--rf-mut)] leading-relaxed">
-                      A <strong className="text-[var(--rf-fg)]">Target</strong> node is required to initiate reconnaissance. Add one below, then connect recon tools from the left palette.
-                    </p>
-                    <div className="mt-4 flex items-center justify-center">
-                      <button
-                        type="button"
-                        onClick={() => addNode('target', { x: 140, y: 180 })}
-                        data-testid="blank-canvas-add-target-btn"
-                        className="px-3.5 py-1.5 rounded-md bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] text-[12.5px] font-medium hover:brightness-105 transition-all"
-                      >
-                        Add Target node
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              )}
-
-              {logicMenuOpen && dagValidation && (dagValidation.errors.length > 0 || dagValidation.warnings.length > 0) && (
-                <div
-                  data-testid="workflow-logic-popover"
-                  className="absolute top-3 right-3 z-30 w-[360px] max-w-[calc(100%-24px)] rounded-lg border border-[var(--rf-line)] bg-[var(--rf-panel)] shadow-2xl overflow-hidden"
-                >
-                  <div className="px-3.5 py-2.5 border-b border-[var(--rf-line)] flex items-center justify-between gap-2">
-                    <span className="font-mono text-[11px] uppercase tracking-wider text-[var(--rf-fg)] font-semibold">
-                      Workflow logic checks
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => setLogicMenuOpen(false)}
-                      aria-label="Close logic checks"
-                      className="text-[var(--rf-mut)] hover:text-[var(--rf-fg)]"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                  <div className="max-h-72 overflow-y-auto divide-y divide-[var(--rf-line)]/70">
-                    {dagValidation.errors.map((err, idx) => (
-                      <div key={`${err.code}-${err.nodeId ?? idx}`} className="p-3 space-y-1">
-                        <div className="flex items-start justify-between gap-2">
-                          <span className="text-[12px] font-medium text-[var(--rf-bad)] leading-snug">
-                            {err.message}
-                          </span>
-                          <span className="font-mono text-[9.5px] uppercase text-[var(--rf-mut)] shrink-0">
-                            {err.code.replace(/_/g, ' ')}
-                          </span>
-                        </div>
-                        <p className="text-[11.5px] text-[var(--rf-mut)] leading-snug">{err.fixHint}</p>
-                        {(err.code === 'EMPTY_WORKFLOW' || err.code === 'MISSING_TARGET_NODE') && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              addNode('target', { x: 100, y: 160 });
-                              setLogicMenuOpen(false);
-                            }}
-                            className="mt-1 inline-flex items-center px-2 py-0.5 rounded bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] text-[11px] font-medium hover:brightness-105"
-                          >
-                            + Add Target node
-                          </button>
-                        )}
-                        {err.nodeId && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setSelectedNodeId(err.nodeId!);
-                              setLogicMenuOpen(false);
-                            }}
-                            className="mt-1 inline-flex items-center px-2 py-0.5 rounded border border-[var(--rf-line)] bg-[var(--rf-bg)] text-[11px] text-[var(--rf-fg)] hover:border-[var(--rf-accent)]"
-                          >
-                            Inspect node
-                          </button>
-                        )}
-                      </div>
-                    ))}
-                    {dagValidation.warnings.map((warn, idx) => (
-                      <div key={`${warn.code}-${idx}`} className="p-3 space-y-1">
-                        <div className="text-[12px] font-medium text-[var(--rf-warn)] leading-snug">{warn.message}</div>
-                        <p className="text-[11.5px] text-[var(--rf-mut)] leading-snug">{warn.fixHint}</p>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              {servers.length === 0 && !logicMenuOpen && workflow && workflow.nodes.length > 0 && (
-                <div className="absolute top-3 left-1/2 -translate-x-1/2 rounded-md border border-[var(--rf-warn)]/60 bg-[var(--rf-panel)] px-3 py-1.5 text-[12px] text-[var(--rf-warn)]">
-                  No servers connected yet. Add a server before running tool nodes.
-                </div>
-              )}
-            </main>
-
-            {/* Right Node Inspector (Docked) */}
+            {/* Right Node Inspector — Floating Overlay (Section D) */}
             {!inspectorCollapsed && (
-              <>
-                {/* Right Pane Resize Slider */}
+              <div
+                style={{ width: inspectorWidth }}
+                data-testid="inspector-pane"
+                className="absolute top-0 bottom-0 right-0 z-30 shadow-2xl overflow-hidden"
+              >
+                {/* Left-edge Resize Handle inside floating inspector */}
                 <div
                   role="separator"
                   aria-orientation="vertical"
@@ -1379,46 +2270,39 @@ export function WorkflowEditor() {
                   data-testid="resize-inspector-handle"
                   onPointerDown={(e) => startResize('right', e)}
                   title="Drag to resize inspector"
-                  className={`w-1.5 -mr-[3px] shrink-0 cursor-col-resize z-20 relative transition-colors ${
+                  className={`absolute top-0 bottom-0 left-0 w-1.5 cursor-col-resize z-40 transition-colors ${
                     resizingSide === 'right' ? 'bg-[var(--rf-accent)]/60' : 'hover:bg-[var(--rf-accent)]/40'
                   }`}
                 />
-                <div
-                  style={{ width: inspectorWidth }}
-                  data-testid="inspector-pane"
-                  className="shrink-0 min-h-0 h-full overflow-hidden"
-                >
-                  <NodeInspector
-                    headerAction={
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setInspectorCollapsed(true);
-                          setInspectorPeekOpen(false);
-                        }}
-                        title="Minimize inspector"
-                        aria-label="Minimize inspector"
-                        data-testid="minimize-inspector-btn"
-                        className="p-1 rounded text-[var(--rf-mut)] hover:text-[var(--rf-fg)] hover:bg-[var(--rf-panel2)] transition-colors"
-                      >
-                        <PanelRightClose className="w-3.5 h-3.5" aria-hidden="true" />
-                      </button>
-                    }
-                  />
-                </div>
-              </>
+                <NodeInspector
+                  headerAction={
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setInspectorCollapsed(true);
+                        setInspectorPeekOpen(false);
+                      }}
+                      title="Hide inspector"
+                      aria-label="Hide inspector"
+                      data-testid="minimize-inspector-btn"
+                      className="p-1 rounded text-[var(--rf-mut)] hover:text-[var(--rf-fg)] hover:bg-[var(--rf-panel2)] transition-colors"
+                    >
+                      <PanelRightClose className="w-3.5 h-3.5" aria-hidden="true" />
+                    </button>
+                  }
+                />
+              </div>
             )}
 
-            {/* Right Minimized Short Drawer + Hover-Peek Overlay */}
+            {/* Right Collapsed Tab + Hover-Peek Overlay */}
             {inspectorCollapsed && (
               <>
                 <div
                   onMouseEnter={openInspectorPeek}
                   onMouseLeave={scheduleInspectorPeekClose}
                   data-testid="inspector-edge-sensor"
-                  className="absolute right-0 inset-y-0 w-4 z-20"
+                  className="absolute right-0 inset-y-0 w-3 z-20"
                 />
-
                 <button
                   type="button"
                   onMouseEnter={openInspectorPeek}
@@ -1436,12 +2320,11 @@ export function WorkflowEditor() {
                 >
                   <ChevronLeft className="w-3.5 h-3.5" aria-hidden="true" />
                   <span className="font-mono text-[9px] uppercase tracking-widest [writing-mode:vertical-rl]">
-                    Tools
+                    Inspector
                   </span>
                 </button>
-
                 <div
-                  style={{ width: Math.max(260, inspectorWidth) }}
+                  style={{ width: Math.max(276, inspectorWidth) }}
                   onMouseEnter={openInspectorPeek}
                   onMouseLeave={scheduleInspectorPeekClose}
                   data-testid="inspector-peek-drawer"
@@ -1476,7 +2359,118 @@ export function WorkflowEditor() {
         </>
       )}
 
-      {/* Floating JavaScript Advanced Editor Window (portaled over the canvas) */}
+      {/* Bulk Assign Server Dialog (Section E3) */}
+      {assignServerModalOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-black/55 backdrop-blur-[1px] flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Assign server to unassigned tool nodes"
+          data-testid="bulk-assign-server-modal"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setAssignServerModalOpen(false);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') setAssignServerModalOpen(false);
+          }}
+        >
+          <div className="w-full max-w-md rounded-xl border border-[var(--rf-line)] bg-[var(--rf-panel)] shadow-2xl overflow-hidden">
+            <div className="px-4 py-3 border-b border-[var(--rf-line)] flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Server className="w-4 h-4 text-[var(--rf-accent)]" aria-hidden="true" />
+                <h2 className="text-[14px] font-semibold text-[var(--rf-fg)]">
+                  Assign execution server
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAssignServerModalOpen(false)}
+                aria-label="Close server assignment dialog"
+                className="p-1 rounded text-[var(--rf-mut)] hover:text-[var(--rf-fg)]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-4 space-y-3.5">
+              <p className="text-[12.5px] text-[var(--rf-mut)] leading-relaxed">
+                <strong className="text-[var(--rf-fg)]">{unassignedToolNodes.length}</strong> tool{' '}
+                {unassignedToolNodes.length === 1 ? 'node has' : 'nodes have'} no server assigned yet. Choose a server
+                to bind directly to each of them.
+              </p>
+
+              {servers.length === 0 ? (
+                <div className="rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] p-3 text-[12px] text-[var(--rf-mut)] space-y-2.5">
+                  <p>No execution servers are connected yet. Add an SSH or Agent server first.</p>
+                  <div className="flex items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setAssignServerModalOpen(false)}
+                      className="px-3 py-1.5 rounded border border-[var(--rf-line)] text-[12px] text-[var(--rf-mut)] hover:text-[var(--rf-fg)]"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAssignServerModalOpen(false);
+                        setView('servers');
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] text-[12px] font-medium"
+                    >
+                      Connect a server
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <>
+                  <label className="block text-[12px] font-medium text-[var(--rf-mut)]">
+                    Target server (BYOS)
+                    <select
+                      aria-label="Choose server to apply"
+                      data-testid="bulk-assign-server-select"
+                      value={bulkServerId}
+                      onChange={(e) => setBulkServerId(e.target.value)}
+                      className="mt-1 block w-full rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-2.5 py-2 font-mono text-[12.5px] text-[var(--rf-fg)] focus:border-[var(--rf-accent)] focus:outline-none"
+                    >
+                      {servers.map((srv) => (
+                        <option key={srv.id} value={srv.id}>
+                          {srv.name} ({srv.host})
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+
+                  <div className="flex items-center justify-end gap-2 pt-2">
+                    <button
+                      type="button"
+                      onClick={() => setAssignServerModalOpen(false)}
+                      className="px-3 py-1.5 rounded border border-[var(--rf-line)] text-[12px] text-[var(--rf-mut)] hover:text-[var(--rf-fg)]"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!bulkServerId || unassignedToolNodes.length === 0}
+                      data-testid="bulk-assign-apply-btn"
+                      onClick={() => {
+                        if (!bulkServerId) return;
+                        bulkAssignServerToUnassignedNodes(bulkServerId);
+                      }}
+                      className="px-3.5 py-1.5 rounded bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] text-[12px] font-medium hover:brightness-105 disabled:opacity-40"
+                    >
+                      Apply to all {unassignedToolNodes.length}{' '}
+                      {unassignedToolNodes.length === 1 ? 'node' : 'nodes'}
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Floating JavaScript Advanced Editor Window */}
       {activeJsEditorNode && (
         <JavaScriptInspectorModal
           node={activeJsEditorNode}

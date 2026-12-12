@@ -14,6 +14,8 @@ Extended passive archive URL harvesting across Wayback Machine, Common Crawl, Al
 - **Input item types:** `domain`, `host`
 - **Output item type:** `url`
 - **Default rate limit:** 2
+- **Base risk:** Passive
+- **Options that raise risk:** None (risk does not change with options).
 
 ## Options
 

@@ -1,6 +1,6 @@
 # WAFW00F (`wafw00f`)
 
-> **Category:** Fingerprint · **Risk:** Active-light · **Execution:** `cli` · **Binary:** `wafw00f`
+> **Category:** Fingerprint · **Risk:** Active · **Execution:** `cli` · **Binary:** `wafw00f`
 
 Identifies Web Application Firewalls (Cloudflare, AWS WAF, Akamai, Imperva, etc.) protecting target web services.
 
@@ -14,6 +14,8 @@ Identifies Web Application Firewalls (Cloudflare, AWS WAF, Akamai, Imperva, etc.
 - **Input item types:** `host`, `url`
 - **Output item type:** `tech`
 - **Default rate limit:** 10
+- **Base risk:** Active
+- **Options that raise risk:** None (risk does not change with options).
 
 ## Options
 

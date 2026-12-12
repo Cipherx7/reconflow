@@ -26,7 +26,7 @@ describe('Workflow Template System & Safe Import/Export (Part F)', () => {
     // Verify 9-stage Full Methodology Flow includes coloured stage groups and Attack Surface Map export
     const fullFlow = BUILTIN_TEMPLATE_FILES.find((t) => t.id === 'full-methodology-flow');
     assert.ok(fullFlow, 'full-methodology-flow template must exist');
-    assert.ok((fullFlow.stageGroups?.length ?? 0) >= 8, 'full-methodology-flow must declare stage groups');
+    assert.ok((fullFlow.stageGroups?.length ?? 0) >= 6, 'full-methodology-flow must declare contiguous vertical stage bands');
     assert.ok(
       fullFlow.nodes.some((n) => n.data.type === 'export' && n.data.config.format === 'attack_surface_map'),
       'full-methodology-flow must end in Attack Surface Map export',

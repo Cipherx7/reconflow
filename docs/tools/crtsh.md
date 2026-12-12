@@ -14,6 +14,8 @@ Built-in HTTPS Certificate Transparency log query against crt.sh (no shell or CL
 - **Input item types:** `domain`, `host`
 - **Output item type:** `host`
 - **Default rate limit:** 1
+- **Base risk:** Passive
+- **Options that raise risk:** None (risk does not change with options).
 
 ## Options
 

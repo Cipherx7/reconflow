@@ -102,20 +102,28 @@ test('db.updateWorkflowSettings propagates defaultServerId to all server-requiri
     scope: structuredClone(tpl.scope),
   });
 
-  const updated = db.updateWorkflowSettings(wsId, wf.id, {
+  // Saving unrelated settings leaves existing per-node server bindings intact
+  const updatedUnrelated = db.updateWorkflowSettings(wsId, wf.id, {
     ...wf.settings!,
+    passiveOnly: true,
+    defaultRate: 25,
+  });
+  assert.ok(updatedUnrelated);
+  assert.equal(updatedUnrelated.settings?.passiveOnly, true);
+  assert.equal(updatedUnrelated.settings?.defaultRate, 25);
+  assert.equal(updatedUnrelated.nodes.find((n) => n.data.type === 'target')?.data.serverId, null);
+  assert.equal(updatedUnrelated.nodes.find((n) => n.data.type === 'subfinder')?.data.serverId, s1.id);
+
+  // Changing defaultServerId propagates s2.id to all server-requiring CLI nodes; Target stays null
+  const updatedServer = db.updateWorkflowSettings(wsId, wf.id, {
+    ...updatedUnrelated.settings!,
     defaultServerId: s2.id,
   });
-  assert.ok(updated);
-  assert.equal(updated.settings?.defaultServerId, s2.id);
-
-  // Every tool node that requires a server must now point to s2.id; Target/Export stay null
-  const targetNode = updated.nodes.find((n) => n.data.type === 'target');
-  const subfinderNode = updated.nodes.find((n) => n.data.type === 'subfinder');
-  const nucleiNode = updated.nodes.find((n) => n.data.type === 'nuclei');
-  assert.equal(targetNode?.data.serverId, null);
-  assert.equal(subfinderNode?.data.serverId, s2.id);
-  assert.equal(nucleiNode?.data.serverId, s2.id);
+  assert.ok(updatedServer);
+  assert.equal(updatedServer.settings?.defaultServerId, s2.id);
+  assert.equal(updatedServer.nodes.find((n) => n.data.type === 'target')?.data.serverId, null);
+  assert.equal(updatedServer.nodes.find((n) => n.data.type === 'subfinder')?.data.serverId, s2.id);
+  assert.equal(updatedServer.nodes.find((n) => n.data.type === 'httpx')?.data.serverId, s2.id);
 });
 
 test('Weighted progress parser, indeterminate detection, and moving-average ETA', () => {
@@ -227,7 +235,6 @@ test('Workflow display status derivation covers running, failed, scheduled, comp
       notifyChannels: [],
       authorizedAckAt: '2026-11-29T00:00:00Z',
       authorizedAckBy: DEFAULT_USER_EMAIL,
-      defaultServerId: null,
     },
     updatedAt: '2026-11-29T00:00:00Z',
   };

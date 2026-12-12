@@ -6,7 +6,7 @@ export const javascriptManifest: NodeManifest = validateNodeManifest({
   description: 'Sandboxed JavaScript transform node with strict JSON envelope validation and zero network/filesystem access.',
   category: 'Utilities',
   legacyCategory: 'Transform',
-  riskClass: 'passive',
+  riskClass: 'none',
   binary: null,
   executionKind: 'local',
   manDocUrl: 'reconflow://docs/javascript',

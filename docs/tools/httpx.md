@@ -1,6 +1,6 @@
 # httpx (`httpx`)
 
-> **Category:** Resolve and probe · **Risk:** Active-light · **Execution:** `cli` · **Binary:** `httpx`
+> **Category:** Resolve and probe · **Risk:** Active · **Execution:** `cli` · **Binary:** `httpx`
 
 Fast HTTP/HTTPS probing, status codes, title, technology fingerprinting, TLS/JARM, ASN, CDN, and favicon hash extraction.
 
@@ -14,6 +14,8 @@ Fast HTTP/HTTPS probing, status codes, title, technology fingerprinting, TLS/JAR
 - **Input item types:** `domain`, `host`, `url`, `port`
 - **Output item type:** `url`
 - **Default rate limit:** 150 (hard cap: 1000)
+- **Base risk:** Active
+- **Options that raise risk:** None (risk does not change with options).
 
 ## Options
 

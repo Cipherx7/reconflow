@@ -1,6 +1,6 @@
 # JS File Finder (`js_finder`)
 
-> **Category:** JavaScript · **Risk:** Active-light · **Execution:** `cli` · **Binary:** `subjs`
+> **Category:** JavaScript · **Risk:** Active · **Execution:** `cli` · **Binary:** `subjs`
 
 Unified JavaScript file discovery node supporting both subjs and getJS engines to collect .js asset URLs from live hosts.
 
@@ -14,6 +14,8 @@ Unified JavaScript file discovery node supporting both subjs and getJS engines t
 - **Input item types:** `host`, `url`
 - **Output item type:** `url`
 - **Default rate limit:** 20
+- **Base risk:** Active
+- **Options that raise risk:** None (risk does not change with options).
 
 ## Options
 

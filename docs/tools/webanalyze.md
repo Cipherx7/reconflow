@@ -1,6 +1,6 @@
 # webanalyze (`webanalyze`)
 
-> **Category:** Fingerprint · **Risk:** Active-light · **Execution:** `cli` · **Binary:** `webanalyze`
+> **Category:** Fingerprint · **Risk:** Active · **Execution:** `cli` · **Binary:** `webanalyze`
 
 Go port of Wappalyzer fingerprinting web frameworks, CMS platforms, JS libraries, and server stacks in JSON.
 
@@ -14,6 +14,8 @@ Go port of Wappalyzer fingerprinting web frameworks, CMS platforms, JS libraries
 - **Input item types:** `host`, `url`
 - **Output item type:** `tech`
 - **Default rate limit:** 10
+- **Base risk:** Active
+- **Options that raise risk:** None (risk does not change with options).
 
 ## Options
 

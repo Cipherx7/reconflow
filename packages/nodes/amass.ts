@@ -11,6 +11,27 @@ export const amassManifest: NodeManifest = validateNodeManifest({
   category: 'Sources',
   legacyCategory: 'Recon',
   riskClass: 'passive',
+  riskRules: [
+    {
+      optionKey: 'mode',
+      when: 'equals',
+      value: 'active',
+      raisesTo: 'active',
+      reason: 'Active mode is on',
+    },
+    {
+      optionKey: 'noBrute',
+      when: 'falsy',
+      raisesTo: 'active',
+      reason: 'Brute force is on',
+    },
+    {
+      optionKey: 'noAlts',
+      when: 'falsy',
+      raisesTo: 'active',
+      reason: 'Alterations are on',
+    },
+  ],
   binary: 'amass',
   executionKind: 'cli',
   manDocUrl: 'https://github.com/owasp-amass/amass/blob/master/doc/user_guide.md',

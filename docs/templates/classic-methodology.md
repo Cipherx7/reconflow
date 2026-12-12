@@ -1,6 +1,6 @@
 # Classic Methodology
 
-> **ID:** `classic-methodology` · **Version:** `undefined` · **Category:** Methodology · **Difficulty:** intermediate · **Risk:** Third-party (opt-in) · **Est. Runtime:** undefined
+> **ID:** `classic-methodology` · **Version:** `undefined` · **Category:** Methodology · **Difficulty:** intermediate · **Risk:** Third-party probe (opt-in) · **Est. Runtime:** undefined
 
 Balanced end-to-end methodology: multi-source subdomains (Subfinder + Amass + DNSRecon) -> Merge -> HTTPX -> GAU -> Noise Filter -> Safe-mode Nuclei -> Attack Surface Map.
 

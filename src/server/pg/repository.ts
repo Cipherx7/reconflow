@@ -26,6 +26,7 @@ import type {
   WorkspaceStore,
 } from '../../../packages/core/providers';
 import { DEFAULT_RATE_LIMITS, RevisionConflictError } from '../db';
+import { applyDefaultServerToWorkflowNodes } from '../../shared/dag';
 import { computeCanonicalVersionHash } from '../../shared/versioning';
 import type {
   ActivityEntry,
@@ -577,7 +578,6 @@ export function createPostgresProvider(options: PostgresProviderOptions): ReconF
       workspaceId: string,
       workflowId: string,
       settings: WorkflowSettings,
-      opts?: { applyDefaultServerToNodes?: boolean },
     ): Promise<WorkflowGraph | null> {
       const ctx = forWorkspace(workspaceId);
       return ctx.withTransaction(async (client) => {
@@ -590,21 +590,20 @@ export function createPostgresProvider(options: PostgresProviderOptions): ReconF
         const nextRev = (existing.draftRevision ?? existing.revision ?? 1) + 1;
         const now = new Date().toISOString();
 
-        const updatedNodes =
-          opts?.applyDefaultServerToNodes && settings.defaultServerId
-            ? existing.nodes.map((n) => ({
-                ...n,
-                data: {
-                  ...n.data,
-                  serverId: n.data.serverId ?? settings.defaultServerId,
-                },
-              }))
+        const prevDefaultServerId = existing.settings?.defaultServerId ?? null;
+        const nextDefaultServerId = settings.defaultServerId ?? null;
+        const nextNodes =
+          nextDefaultServerId !== prevDefaultServerId
+            ? applyDefaultServerToWorkflowNodes(existing.nodes, nextDefaultServerId, prevDefaultServerId)
             : existing.nodes;
 
         const nextWf: WorkflowGraph = {
           ...existing,
-          nodes: updatedNodes,
-          settings,
+          nodes: nextNodes,
+          settings: {
+            ...settings,
+            defaultServerId: nextDefaultServerId,
+          },
           scope: {
             ...existing.scope,
             inScope: [...settings.scopeIn],

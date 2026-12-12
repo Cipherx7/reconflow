@@ -2,7 +2,8 @@ import { z } from 'zod';
 import { FORBIDDEN_NUCLEI_TAGS } from './safeCommand';
 
 export const TargetConfigSchema = z.object({
-  targets: z.string().min(1, 'At least one target domain or wildcard is required').max(10000),
+  targetSource: z.enum(['fixed', 'trigger', 'both']).default('fixed'),
+  targets: z.string().max(10000).default('example.com'),
   expandWildcards: z.boolean().default(true),
   deduplicate: z.boolean().default(true),
 });
@@ -228,6 +229,11 @@ export const NotifyChannelSchema = z.object({
   endpointUrl: z.string().max(500).default(''),
 });
 
+export const GlobalRetentionSchema = z.object({
+  maxRunsPerWorkflow: z.coerce.number().int().min(10).max(5000).default(200),
+  maxRunAgeDays: z.coerce.number().int().min(1).max(3650).default(90),
+});
+
 export const WorkflowSettingsSchema = z.object({
   scopeIn: z.array(z.string().min(1).max(255)).max(500),
   scopeOut: z.array(z.string().min(1).max(255)).max(500),
@@ -236,15 +242,13 @@ export const WorkflowSettingsSchema = z.object({
   nodeTimeoutMin: z.coerce.number().int().min(1).max(720).default(15),
   runTimeoutMin: z.coerce.number().int().min(5).max(2880).default(180),
   schedule: z.string().min(1).max(64).default('manual'),
+  defaultServerId: z.string().max(128).nullable().optional().default(null),
   schedulePinnedVersionId: z.string().max(128).nullable().optional().default(null),
   skipNextScheduledAt: z.string().nullable().optional().default(null),
-  runRetentionMaxCount: z.coerce.number().int().min(10).max(5000).optional().default(200),
-  runRetentionMaxDays: z.coerce.number().int().min(1).max(3650).optional().default(90),
   notifyOnNew: z.boolean().default(true),
   notifyChannels: z.array(NotifyChannelSchema).max(8).default([]),
   authorizedAckAt: z.string().nullable().default(null),
   authorizedAckBy: z.string().nullable().default(null),
-  defaultServerId: z.string().nullable().default(null),
   passiveOnly: z.boolean().optional().default(false),
 });
 
@@ -257,6 +261,7 @@ export const StageGroupSchema = z.object({
   y: z.number(),
   width: z.number().min(80),
   height: z.number().min(80),
+  nodeIds: z.array(z.string().min(1).max(64)).optional(),
 });
 
 export const EphemeralApiKeysSchema = z.record(z.string().min(1).max(64), z.string().max(4096));

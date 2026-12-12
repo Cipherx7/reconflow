@@ -1,6 +1,6 @@
 # Nikto (Safe Tuning) (`nikto`)
 
-> **Category:** Checks · **Risk:** Active-light · **Execution:** `cli` · **Binary:** `nikto`
+> **Category:** Checks · **Risk:** Active · **Execution:** `cli` · **Binary:** `nikto`
 
 Web server misconfiguration & info-disclosure checker strictly restricted to safe tuning codes (1, 2, 3, b). Off in default templates.
 
@@ -14,6 +14,8 @@ Web server misconfiguration & info-disclosure checker strictly restricted to saf
 - **Input item types:** `host`, `url`, `port`
 - **Output item type:** `finding`
 - **Default rate limit:** 10
+- **Base risk:** Active
+- **Options that raise risk:** None (risk does not change with options).
 - **Install notes:** Cloned to /opt/nikto with wrapper /usr/local/bin/nikto invoking /opt/nikto/program/nikto.pl.
 
 ## Options

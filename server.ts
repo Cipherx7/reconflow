@@ -21,6 +21,14 @@ import { buildTemplates } from './src/shared/templates';
 import { validateScheduleExpression } from './src/shared/cron';
 import { buildAgentInstallCommands, isGitHubPlaceholderReleaseUrl } from './src/shared/serverReachability';
 import { RunsQueryInputSchema } from './src/shared/runsQuery';
+import {
+  formatSafeChatReply,
+  isTelegramChatAllowed,
+  maskTriggerSourceId,
+  parseTelegramCommand,
+  safeTimingEqualHex,
+  verifyWebhookRequest,
+} from './packages/nodes/triggerSecurity';
 import type { ServerInstallLogEntry } from './src/shared/types';
 import { runJsInNodeSandbox } from './src/server/jsSandboxNode';
 import {
@@ -249,7 +257,18 @@ async function bootstrap() {
     next();
   });
 
-  app.use(express.json({ limit: '1mb' }));
+  interface RawBodyRequest extends express.Request {
+    rawBody?: string;
+  }
+
+  app.use(
+    express.json({
+      limit: '1mb',
+      verify: (req, _res, buf) => {
+        (req as RawBodyRequest).rawBody = buf.toString('utf8');
+      },
+    }),
+  );
 
   const apiLimiter = createRateLimiter(360, 60_000);
   const authLimiter = createRateLimiter(30, 60_000);
@@ -650,6 +669,210 @@ async function bootstrap() {
       db.deleteSession(authHeader.slice(7).trim());
     }
     res.json({ ok: true });
+  });
+
+  // ---- Public signed Trigger receivers (Webhook & Telegram — authenticated via HMAC/secret, NOT session cookies) ----
+  const webhookNoncesByWorkflow = new Map<string, Map<string, number>>();
+  const webhookRateBucketsByWorkflow = new Map<string, number[]>();
+
+  function redactRequestHeaders(headers: express.Request['headers']): Record<string, string> {
+    const out: Record<string, string> = {};
+    for (const [key, val] of Object.entries(headers)) {
+      const lower = key.toLowerCase();
+      if (
+        lower.includes('secret') ||
+        lower.includes('signature') ||
+        lower.includes('authorization') ||
+        lower.includes('cookie') ||
+        lower.includes('token') ||
+        lower.includes('key')
+      ) {
+        out[key] = '[REDACTED]';
+      } else {
+        out[key] = Array.isArray(val) ? val.join(', ') : String(val ?? '');
+      }
+    }
+    return out;
+  }
+
+  app.post('/api/webhooks/:token', async (req: RawBodyRequest, res) => {
+    const token = String(req.params.token ?? '').trim();
+    const record = token ? db.getWorkflowWebhookByToken(token) : null;
+    if (!record) {
+      res.status(404).json({ error: 'Webhook endpoint not found' });
+      return;
+    }
+
+    const workflow = db.getWorkflow(record.workspaceId, record.workflowId);
+    if (!workflow) {
+      res.status(404).json({ error: 'Target workflow no longer exists' });
+      return;
+    }
+
+    const webhookNode = workflow.nodes.find((n) => n.data.type === 'trigger_webhook');
+    const authMode = webhookNode?.data.config?.authMode === 'secret_header' ? 'secret_header' : 'hmac_sha256';
+    const maxBodyKb = Number(webhookNode?.data.config?.maxBodyKb ?? 64);
+    const rateLimitPerMin = Number(webhookNode?.data.config?.rateLimitPerMin ?? 10);
+    const replayWindowSec = Number(webhookNode?.data.config?.replayWindowSec ?? 300);
+    const allowPayloadTargets = Boolean(webhookNode?.data.config?.allowPayloadTargets);
+
+    let nonces = webhookNoncesByWorkflow.get(record.workflowId);
+    if (!nonces) {
+      nonces = new Map<string, number>();
+      webhookNoncesByWorkflow.set(record.workflowId, nonces);
+    }
+    let rateBucket = webhookRateBucketsByWorkflow.get(record.workflowId);
+    if (!rateBucket) {
+      rateBucket = [];
+      webhookRateBucketsByWorkflow.set(record.workflowId, rateBucket);
+    }
+
+    const rawBody = req.rawBody ?? (typeof req.body === 'string' ? req.body : JSON.stringify(req.body ?? {}));
+    const redactedHeaders = redactRequestHeaders(req.headers);
+    const sourceIp = req.ip ?? req.socket.remoteAddress ?? null;
+
+    const verified = verifyWebhookRequest({
+      rawBody,
+      headers: req.headers,
+      secret: record.secret,
+      authMode,
+      maxBodyBytes: Math.max(1, maxBodyKb) * 1024,
+      replayWindowSec: Math.max(30, replayWindowSec),
+      seenNonces: nonces,
+      rateBucket,
+      rateLimitPerMin: Math.max(1, rateLimitPerMin),
+    });
+
+    if (!verified.ok) {
+      db.appendWebhookRequestLog({
+        workspaceId: record.workspaceId,
+        workflowId: record.workflowId,
+        statusCode: verified.statusCode,
+        accepted: false,
+        reason: verified.reason ?? 'Rejected',
+        sourceIp,
+        redactedHeaders,
+        payloadBytes: Buffer.byteLength(rawBody, 'utf8'),
+      });
+      res.status(verified.statusCode).json({ error: verified.reason ?? 'Webhook request rejected' });
+      return;
+    }
+
+    const payloadTargets = allowPayloadTargets ? (verified.targets ?? []) : [];
+    const scopeInCount = (workflow.scope?.inScope ?? []).filter((s) => s.trim().length > 0).length;
+    if (allowPayloadTargets && scopeInCount === 0) {
+      db.appendWebhookRequestLog({
+        workspaceId: record.workspaceId,
+        workflowId: record.workflowId,
+        statusCode: 400,
+        accepted: false,
+        reason: 'Workflow accepts webhook targets but has an empty in-scope allowlist',
+        sourceIp,
+        redactedHeaders,
+        payloadBytes: Buffer.byteLength(rawBody, 'utf8'),
+      });
+      res.status(400).json({ error: 'Workflow Scope is empty; cannot accept trigger-supplied targets.' });
+      return;
+    }
+
+    try {
+      const run = await startWorkflowRun({
+        workspaceId: record.workspaceId,
+        userId: 'trigger:webhook',
+        userEmail: 'webhook@reconflow.local',
+        graph: workflow,
+        trigger: 'webhook',
+        triggerSourceId: `wh:${maskTriggerSourceId(record.token)}`,
+        triggerPayloadTargets: payloadTargets,
+      });
+      db.appendWebhookRequestLog({
+        workspaceId: record.workspaceId,
+        workflowId: record.workflowId,
+        statusCode: 202,
+        accepted: true,
+        reason: `Accepted (${payloadTargets.length} payload target(s))`,
+        sourceIp,
+        redactedHeaders,
+        payloadBytes: Buffer.byteLength(rawBody, 'utf8'),
+        runId: run.id,
+      });
+      res.status(202).json({ ok: true, runId: run.id, status: run.status });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to start workflow';
+      db.appendWebhookRequestLog({
+        workspaceId: record.workspaceId,
+        workflowId: record.workflowId,
+        statusCode: 400,
+        accepted: false,
+        reason: msg.slice(0, 240),
+        sourceIp,
+        redactedHeaders,
+        payloadBytes: Buffer.byteLength(rawBody, 'utf8'),
+      });
+      res.status(400).json({ error: msg });
+    }
+  });
+
+  app.post('/api/triggers/telegram/:token', async (req: RawBodyRequest, res) => {
+    const token = String(req.params.token ?? '').trim();
+    const record = token ? db.getWorkflowWebhookByToken(token) : null;
+    if (!record) {
+      res.status(404).json({ error: 'Telegram trigger endpoint not found' });
+      return;
+    }
+    const secretHeader = String(req.headers['x-telegram-bot-api-secret-token'] ?? '').trim();
+    if (!secretHeader || !safeTimingEqualHex(secretHeader, record.secret)) {
+      res.status(401).json({ error: 'Invalid Telegram webhook secret token' });
+      return;
+    }
+    const workflow = db.getWorkflow(record.workspaceId, record.workflowId);
+    if (!workflow) {
+      res.status(404).json({ error: 'Workflow not found' });
+      return;
+    }
+    const tgNode = workflow.nodes.find((n) => n.data.type === 'trigger_telegram');
+    const allowedChatIds = String(tgNode?.data.config?.allowedChatIds ?? '');
+    const commandPrefix = String(tgNode?.data.config?.commandPrefix ?? '/recon');
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const message = (body.message ?? body.edited_message) as Record<string, unknown> | undefined;
+    const chat = message?.chat as Record<string, unknown> | undefined;
+    const chatId = chat?.id;
+    const text = String(message?.text ?? '');
+
+    if (chatId === undefined || chatId === null || !isTelegramChatAllowed(String(chatId), allowedChatIds)) {
+      res.status(403).json({ error: 'Chat ID is not in the required allowlist' });
+      return;
+    }
+    const parsedCmd = parseTelegramCommand(text, commandPrefix);
+    if (!parsedCmd.ok) {
+      res.status(400).json({ error: parsedCmd.reason ?? 'Invalid command' });
+      return;
+    }
+    const scopeInCount = (workflow.scope?.inScope ?? []).filter((s) => s.trim().length > 0).length;
+    if (scopeInCount === 0) {
+      res.status(400).json({ error: 'Workflow Scope is empty; add authorized domains before triggering from Telegram.' });
+      return;
+    }
+    try {
+      const run = await startWorkflowRun({
+        workspaceId: record.workspaceId,
+        userId: 'trigger:telegram',
+        userEmail: 'telegram@reconflow.local',
+        graph: workflow,
+        trigger: 'telegram',
+        triggerSourceId: `tg:${maskTriggerSourceId(String(chatId))}`,
+        triggerPayloadTargets: parsedCmd.targets,
+      });
+      const reply = formatSafeChatReply({
+        phase: 'started',
+        workflowName: workflow.name,
+        runId: run.id,
+      });
+      res.status(202).json({ ok: true, runId: run.id, reply });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to trigger workflow' });
+    }
   });
 
   // ---- Protected API middleware ----
@@ -1100,7 +1323,7 @@ async function bootstrap() {
       targetLabel: z.string().max(120).optional(),
       settings: WorkflowSettingsSchema,
       clientTabId: z.string().max(120).optional(),
-      applyDefaultServerToNodes: z.boolean().optional(),
+      applyDefaultServerToAllNodes: z.boolean().optional(),
     });
     const parsed = bodySchema.safeParse(req.body);
     if (!parsed.success) {
@@ -1122,7 +1345,7 @@ async function bootstrap() {
         description: parsed.data.description,
         targetLabel: parsed.data.targetLabel,
         clientTabId: parsed.data.clientTabId ?? headerTabId,
-        applyDefaultServerToNodes: parsed.data.applyDefaultServerToNodes,
+        applyDefaultServerToAllNodes: parsed.data.applyDefaultServerToAllNodes,
       },
     );
     if (!updated) {
@@ -2276,13 +2499,83 @@ async function bootstrap() {
     metadata: z.record(z.string(), z.unknown()).optional(),
   });
 
+  // ---- Workflow Webhook Trigger management (authenticated) ----
+  app.get('/api/workflows/:id/webhook', (req: AuthenticatedRequest, res) => {
+    const wf = db.getWorkflow(req.user!.workspaceId, String(req.params.id));
+    if (!wf) {
+      res.status(404).json({ error: 'Workflow not found' });
+      return;
+    }
+    const wh = db.getOrCreateWorkflowWebhook(req.user!.workspaceId, wf.id);
+    const logs = db.listWebhookRequestLogs(req.user!.workspaceId, wf.id, 25);
+    res.json({
+      workflowId: wh.workflowId,
+      token: wh.token,
+      webhookPath: `/api/webhooks/${wh.token}`,
+      telegramWebhookPath: `/api/triggers/telegram/${wh.token}`,
+      secretMasked: wh.secretMasked,
+      newlyCreatedSecret: wh.newlyCreatedSecret,
+      createdAt: wh.createdAt,
+      rotatedAt: wh.rotatedAt,
+      logs,
+    });
+  });
+
+  app.post('/api/workflows/:id/webhook/rotate', (req: AuthenticatedRequest, res) => {
+    const wf = db.getWorkflow(req.user!.workspaceId, String(req.params.id));
+    if (!wf) {
+      res.status(404).json({ error: 'Workflow not found' });
+      return;
+    }
+    const rotated = db.rotateWorkflowWebhookSecret(req.user!.workspaceId, wf.id);
+    res.json({
+      workflowId: rotated.workflowId,
+      token: rotated.token,
+      webhookPath: `/api/webhooks/${rotated.token}`,
+      telegramWebhookPath: `/api/triggers/telegram/${rotated.token}`,
+      secret: rotated.secret,
+      secretMasked: rotated.secretMasked,
+      rotatedAt: rotated.rotatedAt,
+    });
+  });
+
+  app.get('/api/workflows/:id/webhook/logs', (req: AuthenticatedRequest, res) => {
+    const wf = db.getWorkflow(req.user!.workspaceId, String(req.params.id));
+    if (!wf) {
+      res.status(404).json({ error: 'Workflow not found' });
+      return;
+    }
+    res.json({ logs: db.listWebhookRequestLogs(req.user!.workspaceId, wf.id, 50) });
+  });
+
   app.get('/api/runs', (req: AuthenticatedRequest, res) => {
     const parsed = RunsQueryInputSchema.safeParse(req.query);
     if (!parsed.success) {
       res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid runs filter query' });
       return;
     }
-    const result = db.queryRuns(req.user!.workspaceId, parsed.data);
+    const wsId = req.user!.workspaceId;
+    // Server-side workflow lock enforcement: verify every requested workflowId belongs to this workspace
+    const requestedWfIds = Array.from(
+      new Set([...(parsed.data.workflowIds ?? []), ...(parsed.data.workflowId ? [parsed.data.workflowId] : [])]),
+    );
+    if (requestedWfIds.length > 0) {
+      const ownedWfIds = requestedWfIds.filter((wfId) => Boolean(db.getWorkflow(wsId, wfId)));
+      if (ownedWfIds.length === 0) {
+        res.json({
+          runs: [],
+          total: 0,
+          limit: parsed.data.limit,
+          offset: parsed.data.offset,
+          hasMore: false,
+          nextOffset: null,
+        });
+        return;
+      }
+      parsed.data.workflowIds = ownedWfIds;
+      parsed.data.workflowId = ownedWfIds.length === 1 ? ownedWfIds[0] : undefined;
+    }
+    const result = db.queryRuns(wsId, parsed.data);
     res.json(result);
   });
 
@@ -2302,7 +2595,7 @@ async function bootstrap() {
       mode: z.enum(['all', 'from_node', 'single_node']).optional().default('all'),
       targetNodeId: z.string().optional(),
       pinnedInput: z.array(ReconItemPayloadSchema).optional(),
-      trigger: z.enum(['manual', 'schedule', 'api']).optional().default('manual'),
+      trigger: z.enum(['manual', 'schedule', 'webhook', 'telegram', 'whatsapp', 'api']).optional().default('manual'),
       ephemeralServerSecrets: EphemeralSecretMapSchema.optional(),
       ephemeralApiKeys: EphemeralApiKeysSchema.optional(),
       passiveOnly: z.boolean().optional(),
@@ -2496,7 +2789,23 @@ async function bootstrap() {
     res.json({
       settings: db.getSettings(req.user!.workspaceId),
       auditLogs: db.listAuditLogs(req.user!.workspaceId, 100),
+      migrationReport: db.getMigrationReport(),
     });
+  });
+
+  app.post('/api/settings/retention/dry-run', (req: AuthenticatedRequest, res) => {
+    const parsed = z
+      .object({
+        maxRunsPerWorkflow: z.coerce.number().int().min(10).max(5000),
+        maxRunAgeDays: z.coerce.number().int().min(1).max(3650),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid retention settings' });
+      return;
+    }
+    const preview = db.previewRetentionDryRun(req.user!.workspaceId, parsed.data);
+    res.json(preview);
   });
 
   app.put('/api/settings', (req: AuthenticatedRequest, res) => {
@@ -2513,6 +2822,12 @@ async function bootstrap() {
             defaultTimeoutSec: z.number().int().min(30).max(3600),
             maxOutputMb: z.number().int().min(1).max(100),
             perServerConcurrency: z.number().int().min(1).max(16),
+          })
+          .optional(),
+        retention: z
+          .object({
+            maxRunsPerWorkflow: z.coerce.number().int().min(10).max(5000),
+            maxRunAgeDays: z.coerce.number().int().min(1).max(3650),
           })
           .optional(),
       })
@@ -2537,7 +2852,7 @@ async function bootstrap() {
       serverId: null,
       serverName: null,
       action: 'settings.update',
-      commandRedacted: `transport=${updated.transportMode}, perServerConcurrency=${updated.rateLimits.perServerConcurrency}`,
+      commandRedacted: `transport=${updated.transportMode}, perServerConcurrency=${updated.rateLimits.perServerConcurrency}, retention=${updated.retention.maxRunsPerWorkflow}runs/${updated.retention.maxRunAgeDays}d`,
     });
     res.json({ settings: updated });
   });

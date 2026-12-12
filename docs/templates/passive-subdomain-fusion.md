@@ -1,6 +1,6 @@
 # Passive Subdomain Fusion
 
-> **ID:** `passive-subdomain-fusion` · **Version:** `undefined` · **Category:** Discovery · **Difficulty:** beginner · **Risk:** Third-party (opt-in) · **Est. Runtime:** undefined
+> **ID:** `passive-subdomain-fusion` · **Version:** `undefined` · **Category:** Discovery · **Difficulty:** beginner · **Risk:** Third-party probe (opt-in) · **Est. Runtime:** undefined
 
 Zero-touch passive discovery combining Subfinder, Amass (passive), Assetfinder, crt.sh, Chaos, and Shodan DNS with source-provenance deduplication.
 

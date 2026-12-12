@@ -1,6 +1,6 @@
 # gf (Classify Params) (`gf`)
 
-> **Category:** Params · **Risk:** Passive · **Execution:** `cli` · **Binary:** `gf`
+> **Category:** Params · **Risk:** None (local / control) · **Execution:** `cli` · **Binary:** `gf`
 
 Offline regex classifier grouping parameterized URLs by vulnerability class (ssrf, redirect, idor, lfi, etc.) — classification only, never sends payloads.
 
@@ -13,6 +13,8 @@ Offline regex classifier grouping parameterized URLs by vulnerability class (ssr
 - **Verified on:** `2026-12-09` (version `latest`)
 - **Input item types:** `url`, `endpoint`, `param`
 - **Output item type:** `param`
+- **Base risk:** None (local / control)
+- **Options that raise risk:** None (risk does not change with options).
 
 ## Options
 

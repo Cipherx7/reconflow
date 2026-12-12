@@ -97,13 +97,10 @@ function createWorkspaceAndAuthorizedWorkflow(suffix: string): {
       runTimeoutMin: 240,
       schedule: 'manual',
       schedulePinnedVersionId: null,
-      runRetentionMaxCount: 200,
-      runRetentionMaxDays: 90,
       notifyOnNew: true,
       notifyChannels: [],
       authorizedAckAt: '2026-11-30T00:00:00Z',
       authorizedAckBy: DEFAULT_USER_EMAIL,
-      defaultServerId: srv.id,
     },
   };
 

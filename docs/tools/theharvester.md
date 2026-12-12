@@ -13,6 +13,8 @@ OSINT gathering for subdomains, emails, and hostnames across public search and t
 - **Verified on:** `2026-12-09` (version `4.6.x`)
 - **Input item types:** `domain`, `host`
 - **Output item type:** `host`
+- **Base risk:** Passive
+- **Options that raise risk:** `dnsLookup` → **Active** (DNS resolution (-n) is on); `dnsBrute` → **Active** (DNS brute-force (-c) is on); `virtualHost` → **Active** (Virtual host check (-v) is on); `takeOver` → **Active** (Takeover check (-t) is on)
 
 ## Options
 
@@ -33,7 +35,9 @@ OSINT gathering for subdomains, emails, and hostnames across public search and t
 | Option | Flag | Type | Default | Description |
 | --- | --- | --- | --- | --- |
 | `dnsLookup` (DNS resolution (-n)) | `-n` | `bool` | `false` | Enable active DNS lookup on discovered hosts. |
-| `virtualHost` (Virtual host check (-v)) | `-v` | `bool` | `false` | Verify hostnames via DNS resolution and virtual-host search. |
+| `dnsBrute` (DNS brute-force (-c)) | `-c` | `bool` | `false` | Perform DNS brute-force on the target domain (raises risk to Active). |
+| `virtualHost` (Virtual host check (-v)) | `-v` | `bool` | `false` | Verify hostnames via DNS resolution and virtual-host search (raises risk to Active). |
+| `takeOver` (Takeover check (-t)) | `-t` | `bool` | `false` | Check discovered hosts for subdomain takeover fingerprints (raises risk to Active). |
 
 ## Fixed JSON Output Schema
 

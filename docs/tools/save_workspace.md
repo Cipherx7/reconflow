@@ -1,6 +1,6 @@
 # Save Snapshot & Diff (`save_workspace`)
 
-> **Category:** Utilities · **Risk:** Passive · **Execution:** `local`
+> **Category:** Utilities · **Risk:** None (local / control) · **Execution:** `local`
 
 Saves the run output as a workspace baseline snapshot and computes newly discovered vs removed assets.
 
@@ -13,6 +13,8 @@ Saves the run output as a workspace baseline snapshot and computes newly discove
 - **Verified on:** `2026-12-09` (version `1.0.0`)
 - **Input item types:** `domain`, `host`, `url`, `endpoint`, `param`, `port`, `tech`, `finding`, `secret`, `screenshot`, `asn`
 - **Output item type:** `host`
+- **Base risk:** None (local / control)
+- **Options that raise risk:** None (risk does not change with options).
 
 ## Options
 

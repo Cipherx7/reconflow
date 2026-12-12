@@ -1,6 +1,6 @@
 # subzy (`subzy`)
 
-> **Category:** Takeover and hijack · **Risk:** Active-light · **Execution:** `cli` · **Binary:** `subzy`
+> **Category:** Takeover and hijack · **Risk:** Active · **Execution:** `cli` · **Binary:** `subzy`
 
 Read-only subdomain takeover fingerprint checker (detects dangling CNAMEs and unclaimed SaaS endpoints; never claims resources).
 
@@ -14,6 +14,8 @@ Read-only subdomain takeover fingerprint checker (detects dangling CNAMEs and un
 - **Input item types:** `domain`, `host`
 - **Output item type:** `finding`
 - **Default rate limit:** 10
+- **Base risk:** Active
+- **Options that raise risk:** None (risk does not change with options).
 
 ## Options
 

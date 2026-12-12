@@ -350,7 +350,7 @@ export function mapEnvelopeTypeToKind(type: ItemEnvelopeType): ItemKind {
 }
 
 export function toItemEnvelope(item: ReconItem): ItemEnvelope {
-  const type = item.type ?? mapKindToEnvelopeType(item.kind);
+  const type = item.type && item.type !== 'trigger' ? item.type : mapKindToEnvelopeType(item.kind);
   const meta: Record<string, unknown> = {
     ...(item.metadata ?? {}),
     ...(item.meta ?? {}),

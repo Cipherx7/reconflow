@@ -1,6 +1,6 @@
 # Filter (`filter`)
 
-> **Category:** Utilities · **Risk:** Passive · **Execution:** `local`
+> **Category:** Utilities · **Risk:** None (local / control) · **Execution:** `local`
 
 Filter items by regex on any field, HTTP status code, CDN flag, technology stack, parameter class, or keyword list.
 
@@ -13,6 +13,8 @@ Filter items by regex on any field, HTTP status code, CDN flag, technology stack
 - **Verified on:** `2026-12-09` (version `1.0.0`)
 - **Input item types:** `domain`, `host`, `url`, `endpoint`, `param`, `port`, `tech`, `finding`, `secret`, `screenshot`, `asn`
 - **Output item type:** `host`
+- **Base risk:** None (local / control)
+- **Options that raise risk:** None (risk does not change with options).
 
 ## Options
 

@@ -10,31 +10,25 @@
   "riskSummary": "active-light",
   "stages": [
     "1. Asset Discovery",
-    "2. Probing & Fingerprinting",
-    "3. Tech Stack Analysis",
-    "4. Endpoint Harvesting",
+    "2. DNS, Ports & Live Probing",
+    "3. Crawling, Stack & JS Discovery",
+    "4. URL Dedupe & JS Archeology",
     "5. Params & Classification",
-    "6. JS Archeology",
-    "7. Infrastructure Intel",
-    "8. Automated Safe Checks",
-    "9. Attack Surface Map"
+    "6. Attack Surface Map"
   ],
   "requiredTools": ["subfinder", "amass", "assetfinder", "dnsx", "httpx", "webanalyze", "wafw00f", "gau", "katana", "uro", "gf", "arjun", "subjs", "linkfinder", "secretfinder", "naabu", "subzy", "nuclei"],
   "requiredApiKeys": [],
   "parameters": [
     { "key": "targets", "label": "Target domain(s)", "description": "Root domain(s) authorized for full reconnaissance.", "required": true, "defaultValue": "example.com" }
   ],
-  "notes": "Recon-only end-to-end flow: excludes all exploitation/fuzzing tools. SecretFinder masks all detected secrets with SHA-256 hashes. Nuclei runs strictly in Safe Mode.",
+  "notes": "Recon-only end-to-end flow: excludes all exploitation/fuzzing tools. SecretFinder masks all detected secrets with SHA-256 hashes. Nuclei runs strictly in Safe Mode. Bands are ordered strictly by left-to-right data flow.",
   "stageGroups": [
-    { "id": "sg-1", "stageNumber": 1, "label": "Asset Discovery", "color": "#22c55e", "x": 10, "y": 10, "width": 540, "height": 470 },
-    { "id": "sg-2", "stageNumber": 2, "label": "Probing & Fingerprinting", "color": "#0ea5e9", "x": 570, "y": 10, "width": 540, "height": 230 },
-    { "id": "sg-3", "stageNumber": 3, "label": "Tech Stack Analysis", "color": "#8b5cf6", "x": 570, "y": 260, "width": 540, "height": 220 },
-    { "id": "sg-4", "stageNumber": 4, "label": "Endpoint Harvesting", "color": "#f59e0b", "x": 1130, "y": 10, "width": 540, "height": 230 },
-    { "id": "sg-5", "stageNumber": 5, "label": "Params & Classification", "color": "#ec4899", "x": 1690, "y": 10, "width": 520, "height": 230 },
-    { "id": "sg-6", "stageNumber": 6, "label": "JS Archeology", "color": "#eab308", "x": 1130, "y": 260, "width": 820, "height": 220 },
-    { "id": "sg-7", "stageNumber": 7, "label": "Infrastructure Intel", "color": "#14b8a6", "x": 10, "y": 500, "width": 540, "height": 200 },
-    { "id": "sg-8", "stageNumber": 8, "label": "Safe Recon Checks", "color": "#f97316", "x": 570, "y": 500, "width": 540, "height": 200 },
-    { "id": "sg-9", "stageNumber": 9, "label": "Attack Surface Map", "color": "#38bdf8", "x": 1690, "y": 500, "width": 520, "height": 200 }
+    { "id": "sg-1", "stageNumber": 1, "label": "Asset Discovery", "color": "#22c55e", "x": 36, "y": 36, "width": 1040, "height": 960, "nodeIds": ["fm-target", "fm-subfinder", "fm-amass", "fm-crtsh", "fm-assetfinder", "fm-merge"] },
+    { "id": "sg-2", "stageNumber": 2, "label": "DNS, Ports & Probing", "color": "#0ea5e9", "x": 1100, "y": 36, "width": 660, "height": 960, "nodeIds": ["fm-dnsx", "fm-httpx", "fm-naabu", "fm-subzy"] },
+    { "id": "sg-3", "stageNumber": 3, "label": "Crawl & Stack", "color": "#f59e0b", "x": 1784, "y": 36, "width": 280, "height": 960, "nodeIds": ["fm-gau", "fm-katana", "fm-jsfinder", "fm-webanalyze", "fm-wafw00f", "fm-nuclei"] },
+    { "id": "sg-4", "stageNumber": 4, "label": "Dedupe & JS", "color": "#eab308", "x": 2088, "y": 36, "width": 280, "height": 960, "nodeIds": ["fm-uro", "fm-linkfinder", "fm-secretfinder"] },
+    { "id": "sg-5", "stageNumber": 5, "label": "Params & Triage", "color": "#ec4899", "x": 2392, "y": 36, "width": 280, "height": 960, "nodeIds": ["fm-gf", "fm-arjun"] },
+    { "id": "sg-6", "stageNumber": 6, "label": "Attack Surface Map", "color": "#38bdf8", "x": 2696, "y": 36, "width": 660, "height": 960, "nodeIds": ["fm-final-merge", "fm-export"] }
   ],
   "scope": {
     "inScope": ["*.example.com", "example.com"],

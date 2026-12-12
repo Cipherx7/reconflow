@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Bell, CalendarClock, CheckCircle2, KeyRound, Pin, Plus, RefreshCw, ShieldAlert, ShieldCheck, Trash2 } from 'lucide-react';
+import { Bell, CalendarClock, CheckCircle2, KeyRound, Pin, Plus, RefreshCw, Server, ShieldAlert, ShieldCheck, Trash2 } from 'lucide-react';
+import { isServerRequiringNode } from '../shared/dag';
 import { ScopeEngine } from '../shared/scope';
 import {
   describeSchedule,
@@ -21,12 +22,14 @@ export function WorkflowSettingsPanel() {
   const revokeScheduleGrant = useReconStore((s) => s.revokeScheduleGrant);
   const user = useReconStore((s) => s.user);
   const saveWorkflowSettings = useReconStore((s) => s.saveWorkflowSettings);
+  const setView = useReconStore((s) => s.setView);
   const setToast = useReconStore((s) => s.setToast);
 
   const [name, setName] = useState('');
   const [targetLabel, setTargetLabel] = useState('');
   const [description, setDescription] = useState('');
   const [scopeOutText, setScopeOutText] = useState('');
+  const [defaultServerId, setDefaultServerId] = useState<string | null>(null);
   const [defaultRate, setDefaultRate] = useState(50);
   const [concurrencyPerServer, setConcurrencyPerServer] = useState(3);
   const [nodeTimeoutMin, setNodeTimeoutMin] = useState(30);
@@ -35,11 +38,9 @@ export function WorkflowSettingsPanel() {
   const [schedulePinnedVersionId, setSchedulePinnedVersionId] = useState<string>('');
   const [grantServerId, setGrantServerId] = useState<string>('');
   const [grantBusy, setGrantBusy] = useState(false);
-  const [runRetentionMaxCount, setRunRetentionMaxCount] = useState(200);
-  const [runRetentionMaxDays, setRunRetentionMaxDays] = useState(90);
+  const [passiveOnly, setPassiveOnly] = useState(false);
   const [notifyOnNew, setNotifyOnNew] = useState(true);
   const [notifyChannels, setNotifyChannels] = useState<NotifyChannelConfig[]>([]);
-  const [defaultServerId, setDefaultServerId] = useState<string>('');
   const [authorized, setAuthorized] = useState(false);
   const [authorizedAckAt, setAuthorizedAckAt] = useState<string | null>(null);
   const [authorizedAckBy, setAuthorizedAckBy] = useState<string | null>(null);
@@ -63,17 +64,16 @@ export function WorkflowSettingsPanel() {
     setTargetLabel(workflow.targetLabel ?? '');
     setDescription(workflow.description ?? '');
     setScopeOutText((s?.scopeOut ?? workflow.scope.outOfScope).join('\n'));
+    setDefaultServerId(s?.defaultServerId ?? null);
     setDefaultRate(s?.defaultRate ?? 50);
     setConcurrencyPerServer(s?.concurrencyPerServer ?? 3);
     setNodeTimeoutMin(s?.nodeTimeoutMin ?? 30);
     setRunTimeoutMin(s?.runTimeoutMin ?? 240);
     setSchedule(s?.schedule ?? 'manual');
     setSchedulePinnedVersionId(s?.schedulePinnedVersionId ?? '');
-    setRunRetentionMaxCount(s?.runRetentionMaxCount ?? 200);
-    setRunRetentionMaxDays(s?.runRetentionMaxDays ?? 90);
+    setPassiveOnly(Boolean(s?.passiveOnly));
     setNotifyOnNew(s?.notifyOnNew ?? true);
     setNotifyChannels(s?.notifyChannels ?? []);
-    setDefaultServerId(s?.defaultServerId ?? '');
     const isAuth = Boolean(workflow.scope.authorized && (s?.authorizedAckAt ?? workflow.scope.authorizedAt));
     setAuthorized(isAuth);
     setAuthorizedAckAt(s?.authorizedAckAt ?? workflow.scope.authorizedAt ?? null);
@@ -104,24 +104,24 @@ export function WorkflowSettingsPanel() {
     [schedule, scheduleValidation.valid],
   );
 
-  const buildSettingsPayload = (overrideDefaultServerId?: string) => {
-    const resolvedDefaultServer = overrideDefaultServerId !== undefined ? overrideDefaultServerId : defaultServerId;
+  const buildSettingsPayload = (overrideDefaultServerId?: string | null) => {
+    const resolvedDefaultServerId =
+      overrideDefaultServerId !== undefined ? overrideDefaultServerId : (defaultServerId || null);
     const settings: WorkflowSettings = {
       scopeIn: [],
       scopeOut: parsedOut,
+      defaultServerId: resolvedDefaultServerId,
       defaultRate,
       concurrencyPerServer,
       nodeTimeoutMin,
       runTimeoutMin,
       schedule: schedule.trim() || 'manual',
       schedulePinnedVersionId: schedulePinnedVersionId || null,
-      runRetentionMaxCount: Math.max(10, Math.min(5000, Number(runRetentionMaxCount) || 200)),
-      runRetentionMaxDays: Math.max(1, Math.min(3650, Number(runRetentionMaxDays) || 90)),
+      passiveOnly,
       notifyOnNew,
       notifyChannels,
       authorizedAckAt: authorized ? (authorizedAckAt ?? new Date().toISOString()) : null,
       authorizedAckBy: authorized ? (authorizedAckBy ?? user?.email ?? 'workspace-owner') : null,
-      defaultServerId: resolvedDefaultServer || null,
     };
     return {
       name: name.trim() || workflow?.name || 'Untitled workflow',
@@ -162,21 +162,20 @@ export function WorkflowSettingsPanel() {
     targetLabel,
     description,
     parsedOut,
+    defaultServerId,
     defaultRate,
     concurrencyPerServer,
     nodeTimeoutMin,
     runTimeoutMin,
     schedule,
     schedulePinnedVersionId,
-    runRetentionMaxCount,
-    runRetentionMaxDays,
+    passiveOnly,
     scheduleValidation.valid,
     notifyOnNew,
     notifyChannels,
     authorized,
     authorizedAckAt,
     authorizedAckBy,
-    defaultServerId,
     user?.email,
     saveWorkflowSettings,
     setToast,
@@ -191,32 +190,53 @@ export function WorkflowSettingsPanel() {
     };
   }, []);
 
+  const serverRequiringNodes = useMemo(
+    () => (workflow?.nodes ?? []).filter((n) => isServerRequiringNode(n.data.type)),
+    [workflow?.nodes],
+  );
+  const nodesUsingDefaultCount = useMemo(() => {
+    if (!defaultServerId) return 0;
+    return serverRequiringNodes.filter((n) => n.data.serverId === defaultServerId || !n.data.serverId).length;
+  }, [serverRequiringNodes, defaultServerId]);
+  const customOverrideCount = defaultServerId
+    ? serverRequiringNodes.length - nodesUsingDefaultCount
+    : 0;
+
   if (!workflow) return null;
 
   const markDirty = () => {
     dirtyRef.current = true;
   };
 
-  const handleDefaultServerChange = (nextServerId: string) => {
+  const handleDefaultServerChange = (nextServerId: string | null, applyToAll = false) => {
     setDefaultServerId(nextServerId);
+    if (!workflow || !scheduleValidation.valid) {
+      markDirty();
+      return;
+    }
     dirtyRef.current = false;
     const payload = buildSettingsPayload(nextServerId);
-    const chosen = nextServerId ? servers.find((s) => s.id === nextServerId) : null;
     void saveWorkflowSettings(
       workflow.id,
-      { ...payload, applyDefaultServerToNodes: Boolean(nextServerId) },
+      { ...payload, applyDefaultServerToAllNodes: applyToAll || Boolean(nextServerId) },
       { silent: true },
     )
       .then(() => {
-        setToast({
-          kind: 'ok',
-          message: chosen
-            ? `Default server set to "${chosen.name}" — applied to workflow nodes`
-            : 'Default server cleared — new nodes will use first available server',
-        });
+        const srv = nextServerId ? servers.find((s) => s.id === nextServerId) : null;
+        if (srv) {
+          setToast({
+            kind: 'ok',
+            message: `Assigned "${srv.name}" to ${serverRequiringNodes.length} tool ${serverRequiringNodes.length === 1 ? 'node' : 'nodes'}.`,
+          });
+        } else {
+          setToast({ kind: 'ok', message: 'Cleared default workflow server.' });
+        }
       })
       .catch((err) => {
-        setToast({ kind: 'err', message: err instanceof Error ? err.message : 'Failed to apply default server' });
+        setToast({
+          kind: 'err',
+          message: err instanceof Error ? err.message : 'Failed to update default server',
+        });
       });
   };
 
@@ -293,10 +313,10 @@ export function WorkflowSettingsPanel() {
           </div>
         </section>
 
-        {/* Identity & Default Server */}
+        {/* Identity & Execution Mode */}
         <section className="rounded-lg border border-[var(--rf-line)] bg-[var(--rf-panel)] p-5 space-y-4">
           <h3 className="font-mono text-[11.5px] uppercase tracking-wider text-[var(--rf-mut)]">General</h3>
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
             <label className="block text-[12px] text-[var(--rf-mut)]">
               Workflow name
               <input
@@ -316,28 +336,6 @@ export function WorkflowSettingsPanel() {
                 className="mt-1 block w-full rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-3 py-1.5 font-mono text-[12.5px] text-[var(--rf-fg)]"
               />
             </label>
-            <label className="block text-[12px] text-[var(--rf-mut)]">
-              Default server for workflow
-              <select
-                value={defaultServerId}
-                onChange={(e) => {
-                  e.stopPropagation();
-                  handleDefaultServerChange(e.target.value);
-                }}
-                data-testid="workflow-default-server-select"
-                className="mt-1 block w-full rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-3 py-1.5 text-[13px] text-[var(--rf-fg)]"
-              >
-                <option value="">First available server</option>
-                {servers.map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {s.name} ({s.host})
-                  </option>
-                ))}
-              </select>
-              <span className="mt-1 block text-[11px] text-[var(--rf-mut)]/80">
-                Applies immediately to all tool nodes in this workflow and newly added nodes.
-              </span>
-            </label>
           </div>
           <label className="block text-[12px] text-[var(--rf-mut)]">
             Description / program notes
@@ -348,6 +346,87 @@ export function WorkflowSettingsPanel() {
               className="mt-1 block w-full rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-3 py-1.5 text-[13px] text-[var(--rf-fg)]"
             />
           </label>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5 pt-2 border-t border-[var(--rf-line)]">
+            <div className="space-y-1.5">
+              <label className="block text-[12px] text-[var(--rf-mut)]">
+                <span className="inline-flex items-center gap-1.5">
+                  <Server className="w-3.5 h-3.5 text-[var(--rf-accent)]" aria-hidden="true" />
+                  Default execution server (BYOS)
+                </span>
+                <select
+                  value={defaultServerId ?? ''}
+                  onChange={(e) => {
+                    e.stopPropagation();
+                    handleDefaultServerChange(e.target.value || null, true);
+                  }}
+                  data-testid="workflow-default-server-select"
+                  className="mt-1 block w-full rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-3 py-1.5 font-mono text-[12.5px] text-[var(--rf-fg)] focus:border-[var(--rf-accent)] focus:outline-none"
+                >
+                  <option value="">None (assign per node)</option>
+                  {servers.map((srv) => (
+                    <option key={srv.id} value={srv.id}>
+                      {srv.name} ({srv.host})
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--rf-mut)]">
+                {servers.length === 0 ? (
+                  <span>
+                    No servers connected yet.{' '}
+                    <button
+                      type="button"
+                      onClick={() => setView('servers')}
+                      className="text-[var(--rf-accent)] hover:underline font-medium"
+                    >
+                      Add a server
+                    </button>
+                  </span>
+                ) : defaultServerId ? (
+                  <>
+                    <span>
+                      {customOverrideCount > 0
+                        ? `${nodesUsingDefaultCount} of ${serverRequiringNodes.length} tool nodes use this server (${customOverrideCount} custom).`
+                        : `Applied to all ${serverRequiringNodes.length} tool ${serverRequiringNodes.length === 1 ? 'node' : 'nodes'} in this workflow.`}
+                    </span>
+                    {customOverrideCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => handleDefaultServerChange(defaultServerId, true)}
+                        data-testid="workflow-apply-default-server-all-btn"
+                        className="font-mono text-[11px] text-[var(--rf-accent)] hover:underline"
+                      >
+                        Apply to all {serverRequiringNodes.length} nodes
+                      </button>
+                    )}
+                  </>
+                ) : (
+                  <span>Selecting a server assigns it to all CLI tool nodes in this workflow.</span>
+                )}
+              </div>
+            </div>
+
+            <div className="flex items-start pt-5">
+              <label className="flex items-start gap-2.5 cursor-pointer text-[12.5px] text-[var(--rf-fg)]">
+                <input
+                  type="checkbox"
+                  checked={passiveOnly}
+                  onChange={(e) => {
+                    markDirty();
+                    setPassiveOnly(e.target.checked);
+                  }}
+                  data-testid="workflow-passive-only-checkbox"
+                  className="mt-0.5 accent-[var(--rf-accent)]"
+                />
+                <span>
+                  <strong className="font-medium">Passive-only runs</strong>
+                  <span className="block text-[11.5px] text-[var(--rf-mut)] mt-0.5">
+                    When enabled, only passive and local nodes run; active and third-party probing nodes are skipped and logged.
+                  </span>
+                </span>
+              </label>
+            </div>
+          </div>
         </section>
 
         {/* Out-of-Scope Enforcement & Live Tester */}
@@ -570,7 +649,7 @@ export function WorkflowSettingsPanel() {
 
                 {(() => {
                   const agentServers = servers.filter((s) => s.connectionType === 'agent');
-                  const effectiveServerId = grantServerId || defaultServerId || agentServers[0]?.id || '';
+                  const effectiveServerId = grantServerId || agentServers[0]?.id || '';
                   const wfGrants = scheduleGrants[workflow.id] ?? [];
                   const expiringSoon = wfGrants.filter((g) => !g.revokedAt && !g.revoked && g.daysRemaining <= 7);
 
@@ -713,46 +792,6 @@ export function WorkflowSettingsPanel() {
               </div>
             </>
           )}
-        </section>
-
-        {/* Run & Version Retention */}
-        <section className="rounded-lg border border-[var(--rf-line)] bg-[var(--rf-panel)] p-5 space-y-4">
-          <div className="flex items-center justify-between gap-2">
-            <h3 className="font-mono text-[11.5px] uppercase tracking-wider text-[var(--rf-mut)]">
-              Run &amp; version retention
-            </h3>
-            <span className="font-mono text-[11px] text-[var(--rf-mut)]">Daily cleanup</span>
-          </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-            <label className="block text-[12px] text-[var(--rf-mut)]">
-              Max runs retained per workflow
-              <input
-                type="number"
-                min={10}
-                max={5000}
-                value={runRetentionMaxCount}
-                onChange={(e) => setRunRetentionMaxCount(Number(e.target.value) || 200)}
-                data-testid="retention-max-count-input"
-                className="mt-1 block w-full rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-3 py-1.5 font-mono text-[12.5px] text-[var(--rf-fg)]"
-              />
-            </label>
-            <label className="block text-[12px] text-[var(--rf-mut)]">
-              Max run age (days)
-              <input
-                type="number"
-                min={1}
-                max={3650}
-                value={runRetentionMaxDays}
-                onChange={(e) => setRunRetentionMaxDays(Number(e.target.value) || 90)}
-                data-testid="retention-max-days-input"
-                className="mt-1 block w-full rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-3 py-1.5 font-mono text-[12.5px] text-[var(--rf-fg)]"
-              />
-            </label>
-          </div>
-          <p className="text-[11.5px] text-[var(--rf-mut)]">
-            Versions linked to retained runs, manually labelled checkpoints, or pinned schedules are never deleted.
-            Unreferenced checkpoints are capped at the latest 20 per workflow.
-          </p>
         </section>
 
         {/* Notifications */}

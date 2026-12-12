@@ -1,6 +1,6 @@
 # LinkFinder (`linkfinder`)
 
-> **Category:** JavaScript · **Risk:** Active-light · **Execution:** `cli` · **Binary:** `linkfinder`
+> **Category:** JavaScript · **Risk:** Active · **Execution:** `cli` · **Binary:** `linkfinder`
 
 Extracts hidden API routes, relative endpoints, and internal paths from JavaScript files.
 
@@ -14,6 +14,8 @@ Extracts hidden API routes, relative endpoints, and internal paths from JavaScri
 - **Input item types:** `url`, `endpoint`
 - **Output item type:** `endpoint`
 - **Default rate limit:** 10
+- **Base risk:** Active
+- **Options that raise risk:** None (risk does not change with options).
 - **Install notes:** Installed into /opt/linkfinder with an isolated virtualenv and wrapper at /usr/local/bin/linkfinder.
 
 ## Options

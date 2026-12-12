@@ -1,6 +1,6 @@
 # Takeover & Hijack Check
 
-> **ID:** `takeover-hijack-check` · **Version:** `undefined` · **Category:** Checks · **Difficulty:** beginner · **Risk:** Third-party (opt-in) · **Est. Runtime:** undefined
+> **ID:** `takeover-hijack-check` · **Version:** `undefined` · **Category:** Checks · **Difficulty:** beginner · **Risk:** Third-party probe (opt-in) · **Est. Runtime:** undefined
 
 Detect dangling CNAMEs, unclaimed SaaS subdomains, and broken social-media profile links using Subfinder, DNSX, Subzy (check-only), HTTPX, and SocialHunter (check-only).
 

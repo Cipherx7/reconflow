@@ -14,6 +14,8 @@ OWASP Amass asset enumeration (Enum mode) and organisation/ASN/CIDR discovery (I
 - **Input item types:** `domain`, `host`, `asn`
 - **Output item type:** `host`
 - **Default rate limit:** 200 (hard cap: 5000)
+- **Base risk:** Passive
+- **Options that raise risk:** `mode` → **Active** (Active mode is on); `noBrute` → **Active** (Brute force is on); `noAlts` → **Active** (Alterations are on)
 
 ## Options
 

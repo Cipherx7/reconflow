@@ -1,6 +1,6 @@
 # dnsx (`dnsx`)
 
-> **Category:** Resolve and probe · **Risk:** Active-light · **Execution:** `cli` · **Binary:** `dnsx`
+> **Category:** Resolve and probe · **Risk:** Active · **Execution:** `cli` · **Binary:** `dnsx`
 
 Fast multi-purpose DNS resolver extracting A, AAAA, CNAME, MX, TXT, NS, CDN, and ASN metadata in JSON.
 
@@ -14,6 +14,8 @@ Fast multi-purpose DNS resolver extracting A, AAAA, CNAME, MX, TXT, NS, CDN, and
 - **Input item types:** `domain`, `host`
 - **Output item type:** `host`
 - **Default rate limit:** 200 (hard cap: 2000)
+- **Base risk:** Active
+- **Options that raise risk:** None (risk does not change with options).
 
 ## Options
 

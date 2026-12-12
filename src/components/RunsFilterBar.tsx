@@ -17,6 +17,7 @@ interface RunsFilterBarProps {
   tz: string;
   total: number;
   loading: boolean;
+  lockedWorkflowName?: string | null;
   onChange: (next: RunsFilterState) => void;
   onClearAll: () => void;
 }
@@ -47,6 +48,7 @@ export function RunsFilterBar({
   tz,
   total,
   loading,
+  lockedWorkflowName,
   onChange,
   onClearAll,
 }: RunsFilterBarProps) {
@@ -155,12 +157,14 @@ export function RunsFilterBar({
   );
 
   const chips: Array<{ key: string; label: string; onRemove: () => void }> = [];
-  for (const wfId of filters.workflowIds) {
-    chips.push({
-      key: `wf:${wfId}`,
-      label: `Workflow: ${wfNameById.get(wfId) ?? wfId}`,
-      onRemove: () => toggleWorkflow(wfId),
-    });
+  if (!lockedWorkflowName) {
+    for (const wfId of filters.workflowIds) {
+      chips.push({
+        key: `wf:${wfId}`,
+        label: `Workflow: ${wfNameById.get(wfId) ?? wfId}`,
+        onRemove: () => toggleWorkflow(wfId),
+      });
+    }
   }
   if (filters.runId) {
     chips.push({
@@ -250,7 +254,17 @@ export function RunsFilterBar({
           )}
         </div>
 
-        {/* 2. Workflow multi-select */}
+        {/* 2. Workflow multi-select (or read-only locked chip when inside a workflow's Runs tab) */}
+        {lockedWorkflowName ? (
+          <div
+            data-testid="runs-locked-workflow-chip"
+            className="h-8 px-2.5 rounded-md border border-[var(--rf-accent)]/40 bg-[var(--rf-accent)]/10 text-[12px] text-[var(--rf-fg)] inline-flex items-center gap-1.5"
+            title={`Locked to workflow "${lockedWorkflowName}"`}
+          >
+            <span className="text-[var(--rf-mut)]">Workflow:</span>
+            <span className="font-medium truncate max-w-[180px]">{lockedWorkflowName}</span>
+          </div>
+        ) : (
         <div className="relative">
           <button
             type="button"
@@ -306,6 +320,7 @@ export function RunsFilterBar({
             </div>
           )}
         </div>
+        )}
 
         {/* 3. Status multi-select */}
         <div className="relative">

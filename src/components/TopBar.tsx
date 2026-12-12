@@ -11,10 +11,12 @@ import {
   LayoutGrid,
   Loader2,
   Menu,
+  Moon,
   Play,
   Server,
   Settings,
   Square,
+  Sun,
   X,
 } from 'lucide-react';
 import { useReconStore, type AppView, type WorkflowEditorTab } from '../store/useReconStore';
@@ -55,6 +57,8 @@ export function TopBar() {
   const runWorkflow = useReconStore((s) => s.runWorkflow);
   const stopActiveRun = useReconStore((s) => s.stopActiveRun);
   const setCommandPaletteOpen = useReconStore((s) => s.setCommandPaletteOpen);
+  const theme = useReconStore((s) => s.theme);
+  const toggleTheme = useReconStore((s) => s.toggleTheme);
 
   const backendAvailable = useReconStore((s) => s.backendAvailable);
   const deploymentMode = useReconStore((s) => s.deploymentMode);
@@ -318,15 +322,31 @@ export function TopBar() {
             </button>
           )
         ) : (
-          <button
-            type="button"
-            onClick={() => setCommandPaletteOpen(true)}
-            title="Jump to workflow or action (Ctrl+K)"
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[12px] font-mono rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] text-[var(--rf-mut)] hover:text-[var(--rf-fg)] hover:border-[var(--rf-accent)]/60 transition-colors whitespace-nowrap shrink-0"
-          >
-            <Command className="w-3.5 h-3.5" aria-hidden="true" />
-            <span>Ctrl+K</span>
-          </button>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={toggleTheme}
+              data-testid="theme-toggle-btn"
+              title={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+              aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+              className="p-1.5 rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] text-[var(--rf-mut)] hover:text-[var(--rf-fg)] hover:border-[var(--rf-accent)]/60 transition-colors"
+            >
+              {theme === 'dark' ? (
+                <Sun className="w-3.5 h-3.5" aria-hidden="true" />
+              ) : (
+                <Moon className="w-3.5 h-3.5" aria-hidden="true" />
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => setCommandPaletteOpen(true)}
+              title="Jump to workflow or action (Ctrl+K)"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[12px] font-mono rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] text-[var(--rf-mut)] hover:text-[var(--rf-fg)] hover:border-[var(--rf-accent)]/60 transition-colors whitespace-nowrap shrink-0"
+            >
+              <Command className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Ctrl+K</span>
+            </button>
+          </div>
         )}
       </div>
     </header>

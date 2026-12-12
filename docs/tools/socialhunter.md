@@ -1,6 +1,6 @@
 # socialhunter (`socialhunter`)
 
-> **Category:** Takeover and hijack · **Risk:** Active-light · **Execution:** `cli` · **Binary:** `socialhunter`
+> **Category:** Takeover and hijack · **Risk:** Active · **Execution:** `cli` · **Binary:** `socialhunter`
 
 Check-only scanner detecting broken or unclaimed social media profile links embedded on target web pages.
 
@@ -14,6 +14,8 @@ Check-only scanner detecting broken or unclaimed social media profile links embe
 - **Input item types:** `host`, `url`
 - **Output item type:** `finding`
 - **Default rate limit:** 5
+- **Base risk:** Active
+- **Options that raise risk:** None (risk does not change with options).
 
 ## Options
 

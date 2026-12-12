@@ -155,8 +155,8 @@ export function createSqliteDevProvider(options: SqliteDevProviderOptions = {}):
         clientTabId: opts?.tabId ?? undefined,
       });
     },
-    async updateWorkflowSettings(workspaceId, workflowId, settings: WorkflowSettings, opts) {
-      return database.updateWorkflowSettings(workspaceId, workflowId, settings, opts);
+    async updateWorkflowSettings(workspaceId, workflowId, settings: WorkflowSettings) {
+      return database.updateWorkflowSettings(workspaceId, workflowId, settings);
     },
     async deleteWorkflow(workspaceId, workflowId) {
       return database.deleteWorkflow(workspaceId, workflowId);

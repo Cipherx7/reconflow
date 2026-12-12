@@ -69,6 +69,7 @@ export const targetNode: ReconNodePlugin<TargetCfg> = {
   requiresServer: false,
   configSchema: TargetConfigSchema,
   defaultConfig: {
+    targetSource: 'fixed',
     targets: 'example.com',
     expandWildcards: true,
     deduplicate: true,

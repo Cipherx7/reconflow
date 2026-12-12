@@ -1,6 +1,6 @@
 # naabu (`naabu`)
 
-> **Category:** Ports · **Risk:** Active-light · **Execution:** `cli` · **Binary:** `naabu`
+> **Category:** Ports · **Risk:** Active · **Execution:** `cli` · **Binary:** `naabu`
 
 Fast, rate-capped TCP port scanner on in-scope hosts/IPs (default 1000 pps, hard cap 5000 pps, top-ports or custom list).
 
@@ -14,6 +14,8 @@ Fast, rate-capped TCP port scanner on in-scope hosts/IPs (default 1000 pps, hard
 - **Input item types:** `domain`, `host`, `asn`
 - **Output item type:** `port`
 - **Default rate limit:** 1000 (hard cap: 5000)
+- **Base risk:** Active
+- **Options that raise risk:** None (risk does not change with options).
 - **Install notes:** Requires libpcap-dev when compiling via go install; falls back to official release binary if libpcap headers are absent.
 
 ## Options

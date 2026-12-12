@@ -1,0 +1,98 @@
+import { validateNodeManifest, type NodeManifest } from './schema';
+
+export const triggerWebhookManifest: NodeManifest = validateNodeManifest({
+  id: 'trigger_webhook',
+  label: 'Webhook trigger',
+  description: 'Starts the workflow from a signed HTTPS POST request with HMAC verification, replay protection, and rate limits.',
+  category: 'Triggers',
+  legacyCategory: 'Trigger',
+  riskClass: 'none',
+  isTrigger: true,
+  binary: null,
+  executionKind: 'local',
+  manDocUrl: 'reconflow://docs/trigger_webhook',
+  manIsExternal: false,
+  installRecipeId: null,
+  minVersion: null,
+  inputTypes: [],
+  outputItemType: 'trigger',
+  outputSchema: {
+    summary: 'Emits one verified trigger envelope with scope-checked targets extracted from the JSON body.',
+    fields: [
+      { path: 'source', type: '"webhook"', description: 'Trigger source type' },
+      { path: 'receivedAt', type: 'string', description: 'ISO-8601 UTC receipt timestamp' },
+      { path: 'targetsFromPayload', type: 'string[]', description: 'Sanitized target candidates (always filtered by workflow scope)' },
+    ],
+    sample: { source: 'webhook', receivedAt: '2026-12-10T12:00:00.000Z', payload: { event: 'scope_sync' }, targetsFromPayload: ['example.com'] },
+  },
+  options: [
+    {
+      key: 'authMode',
+      label: 'Authentication mode',
+      group: 'Basic',
+      type: 'enum',
+      allowedValues: ['hmac_sha256', 'secret_header'],
+      default: 'hmac_sha256',
+      helpText: 'Require X-ReconFlow-Signature (HMAC-SHA256 over timestamp.body) or X-ReconFlow-Secret header.',
+    },
+    {
+      key: 'allowPayloadTargets',
+      label: 'Accept targets from payload',
+      group: 'Basic',
+      type: 'bool',
+      default: false,
+      helpText: 'When ON, payload targets are strictly filtered by declared workflow scope. Requires non-empty scope.',
+    },
+    {
+      key: 'enabled',
+      label: 'Webhook active',
+      group: 'Basic',
+      type: 'bool',
+      default: false,
+      helpText: 'Enable or pause incoming webhook triggers for this workflow.',
+    },
+    {
+      key: 'rateLimitPerMin',
+      label: 'Rate limit (req / min)',
+      group: 'Performance',
+      type: 'int',
+      range: { min: 1, max: 60 },
+      default: 10,
+      helpText: 'Maximum accepted requests per minute before returning HTTP 429.',
+    },
+    {
+      key: 'maxBodyKb',
+      label: 'Max body size (KiB)',
+      group: 'Performance',
+      type: 'int',
+      range: { min: 1, max: 256 },
+      default: 32,
+      helpText: 'Requests larger than this limit are rejected with HTTP 413.',
+    },
+    {
+      key: 'replayWindowSec',
+      label: 'Replay window (seconds)',
+      group: 'Advanced',
+      type: 'int',
+      range: { min: 30, max: 900 },
+      default: 300,
+      helpText: 'Reject timestamps older than this window and reject any replayed X-ReconFlow-Nonce.',
+    },
+  ],
+  requiredApiKeys: [],
+  defaultRate: null,
+  notes: 'Uses an unguessable per-workflow webhook URL and server-stored secret with one-click rotation and redacted request logs.',
+  provenance: {
+    installRecipeId: null,
+    installMethod: 'none',
+    installSource: 'built-in',
+    verifiedOn: '2026-12-10',
+    verifiedVersion: '1.0.0',
+    requiresRoot: false,
+  },
+  summarizeConfig(cfg) {
+    const mode = cfg.authMode === 'secret_header' ? 'secret header' : 'HMAC-SHA256';
+    const active = Boolean(cfg.enabled);
+    return `${mode} · ${active ? 'active' : 'paused'}`;
+  },
+});

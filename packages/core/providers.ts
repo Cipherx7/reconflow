@@ -70,7 +70,6 @@ export interface WorkflowStore {
     workspaceId: string,
     workflowId: string,
     settings: WorkflowSettings,
-    opts?: { applyDefaultServerToNodes?: boolean },
   ): Promise<WorkflowGraph | null>;
   deleteWorkflow(workspaceId: string, workflowId: string): Promise<boolean>;
   listVersions(workspaceId: string, workflowId: string, limit?: number): Promise<WorkflowVersionRecord[]>;

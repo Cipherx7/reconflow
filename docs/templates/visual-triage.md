@@ -1,6 +1,6 @@
 # Visual Triage
 
-> **ID:** `visual-triage` · **Version:** `undefined` · **Category:** Screenshots · **Difficulty:** beginner · **Risk:** Third-party (opt-in) · **Est. Runtime:** undefined
+> **ID:** `visual-triage` · **Version:** `undefined` · **Category:** Screenshots · **Difficulty:** beginner · **Risk:** Third-party probe (opt-in) · **Est. Runtime:** undefined
 
 Discover subdomains, probe live web surfaces with HTTPX, capture lightweight screenshot metadata with Gowitness (thumbnails loaded on demand), and generate a visual triage report.
 

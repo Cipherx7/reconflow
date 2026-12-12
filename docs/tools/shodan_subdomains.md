@@ -14,6 +14,8 @@ Built-in HTTPS query to Shodan DNS Domain API (replaces shosubgo CLI so API key 
 - **Input item types:** `domain`, `host`
 - **Output item type:** `host`
 - **Default rate limit:** 1
+- **Base risk:** Passive
+- **Options that raise risk:** None (risk does not change with options).
 
 ## API Keys
 

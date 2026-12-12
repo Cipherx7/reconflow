@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
-  CheckCircle2,
+  AlertTriangle,
   Copy,
   Download,
+  ExternalLink,
   Eye,
   EyeOff,
   HardDrive,
@@ -11,21 +12,20 @@ import {
   Lock,
   Moon,
   RefreshCw,
-  ShieldCheck,
   Sun,
   Trash2,
 } from 'lucide-react';
 import { WORKSPACE_API_KEY_CATALOG } from '../../packages/nodes/registry';
-import { checkTargetInScope } from '../shared/scope';
-import type { RateLimitDefaults } from '../shared/types';
+import { OPEN_SOURCE_CREDITS } from '../shared/canvasConfig';
+import type { GlobalRetentionSettings, RateLimitDefaults, RetentionDryRunResult } from '../shared/types';
 import { useReconStore } from '../store/useReconStore';
 
 export function SettingsView() {
-  const workflow = useReconStore((s) => s.workflow);
   const theme = useReconStore((s) => s.theme);
   const edgeStyle = useReconStore((s) => s.edgeStyle);
   const dotIntensity = useReconStore((s) => s.dotIntensity);
   const rateLimits = useReconStore((s) => s.rateLimits);
+  const retentionSettings = useReconStore((s) => s.retentionSettings);
   const auditLogs = useReconStore((s) => s.auditLogs);
   const workspaceId = useReconStore((s) => s.workspaceId);
   const recoveryKey = useReconStore((s) => s.recoveryKey);
@@ -35,9 +35,8 @@ export function SettingsView() {
   const setTheme = useReconStore((s) => s.setTheme);
   const setEdgeStyle = useReconStore((s) => s.setEdgeStyle);
   const setDotIntensity = useReconStore((s) => s.setDotIntensity);
-  const updateScope = useReconStore((s) => s.updateScope);
-  const acknowledgeAuthorization = useReconStore((s) => s.acknowledgeAuthorization);
   const updateWorkspaceSettings = useReconStore((s) => s.updateWorkspaceSettings);
+  const previewRetentionDryRun = useReconStore((s) => s.previewRetentionDryRun);
   const getRecoveryLink = useReconStore((s) => s.getRecoveryLink);
   const rotateRecoveryKey = useReconStore((s) => s.rotateRecoveryKey);
   const downloadWorkspaceBackup = useReconStore((s) => s.downloadWorkspaceBackup);
@@ -46,8 +45,10 @@ export function SettingsView() {
   const removeWorkspaceApiKey = useReconStore((s) => s.removeWorkspaceApiKey);
   const setToast = useReconStore((s) => s.setToast);
 
-  const [testTarget, setTestTarget] = useState('');
   const [localRates, setLocalRates] = useState<RateLimitDefaults>(rateLimits);
+  const [retentionDraft, setRetentionDraft] = useState<GlobalRetentionSettings>(retentionSettings);
+  const [retentionDryRun, setRetentionDryRun] = useState<RetentionDryRunResult | null>(null);
+  const [retentionSaving, setRetentionSaving] = useState(false);
   const [showKey, setShowKey] = useState(false);
   const [confirmRotate, setConfirmRotate] = useState(false);
   const [rotating, setRotating] = useState(false);
@@ -60,6 +61,11 @@ export function SettingsView() {
   useEffect(() => {
     setLocalRates(rateLimits);
   }, [rateLimits]);
+
+  useEffect(() => {
+    setRetentionDraft(retentionSettings);
+    setRetentionDryRun(null);
+  }, [retentionSettings]);
 
   useEffect(() => {
     return () => {
@@ -77,10 +83,51 @@ export function SettingsView() {
     }, 800);
   };
 
-  const scopeVerdict = useMemo(() => {
-    if (!workflow || !testTarget.trim()) return null;
-    return checkTargetInScope(testTarget, workflow.scope);
-  }, [workflow, testTarget]);
+  const retentionChanged =
+    retentionDraft.maxRunsPerWorkflow !== retentionSettings.maxRunsPerWorkflow ||
+    retentionDraft.maxRunAgeDays !== retentionSettings.maxRunAgeDays;
+
+  const retentionShortened =
+    retentionDraft.maxRunsPerWorkflow < retentionSettings.maxRunsPerWorkflow ||
+    retentionDraft.maxRunAgeDays < retentionSettings.maxRunAgeDays;
+
+  const handleSaveRetention = async (confirmed = false) => {
+    const clamped: GlobalRetentionSettings = {
+      maxRunsPerWorkflow: Math.max(10, Math.min(5000, Math.floor(retentionDraft.maxRunsPerWorkflow) || 200)),
+      maxRunAgeDays: Math.max(1, Math.min(3650, Math.floor(retentionDraft.maxRunAgeDays) || 90)),
+    };
+    setRetentionDraft(clamped);
+
+    if (retentionShortened && !confirmed) {
+      setRetentionSaving(true);
+      try {
+        const preview = await previewRetentionDryRun(clamped);
+        setRetentionDryRun(preview);
+      } catch (err) {
+        setToast({
+          kind: 'err',
+          message: err instanceof Error ? err.message : 'Failed to calculate retention impact',
+        });
+      } finally {
+        setRetentionSaving(false);
+      }
+      return;
+    }
+
+    setRetentionSaving(true);
+    try {
+      await updateWorkspaceSettings({ retention: clamped });
+      setRetentionDryRun(null);
+      setToast({ kind: 'ok', message: 'Global run & version retention updated.' });
+    } catch (err) {
+      setToast({
+        kind: 'err',
+        message: err instanceof Error ? err.message : 'Failed to save retention settings',
+      });
+    } finally {
+      setRetentionSaving(false);
+    }
+  };
 
   const handleCopyKey = async () => {
     if (!recoveryKey) return;
@@ -128,11 +175,11 @@ export function SettingsView() {
       <div className="max-w-5xl mx-auto space-y-6">
         <div className="border-b border-[var(--rf-line)] pb-4 flex flex-wrap items-baseline justify-between gap-4">
           <div>
-            <h1 className="text-[18px] font-semibold text-[var(--rf-fg)]">Workspace settings, scope &amp; recovery</h1>
+            <h1 className="text-[18px] font-semibold text-[var(--rf-fg)]">Workspace settings, retention &amp; recovery</h1>
             <p className="mt-1 text-[13px] text-[var(--rf-mut)]">
               {deploymentMode === 'self-hosted'
-                ? 'Changes save automatically to your self-hosted server volume. Every target passes strict scope enforcement and executions are recorded in an append-only audit log.'
-                : 'Changes save automatically to the cloud. Every target passes strict scope enforcement and executions are recorded in an append-only audit log.'}
+                ? 'Workspace-wide preferences, retention policy, API keys, and append-only audit log persisted on your self-hosted volume. Exclusions live inside each workflow’s Settings tab.'
+                : 'Workspace-wide preferences, retention policy, API keys, and append-only audit log. Exclusions live inside each workflow’s Settings tab.'}
             </p>
           </div>
           <div className="flex items-center gap-1 p-1 rounded-md border border-[var(--rf-line)] bg-[var(--rf-panel)]">
@@ -424,63 +471,69 @@ export function SettingsView() {
           </div>
         </section>
 
-        {/* Section 2: Canvas Appearance (Connector Lines + Dot Intensity) */}
-        <section className="rounded-lg border border-[var(--rf-line)] bg-[var(--rf-panel)] p-5 space-y-5">
+        {/* Section 2: Canvas Appearance (Connector Style & Dot Intensity) */}
+        <section
+          data-testid="settings-canvas-appearance"
+          className="rounded-lg border border-[var(--rf-line)] bg-[var(--rf-panel)] p-5 space-y-5"
+        >
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div>
-              <h2 className="text-[15px] font-semibold text-[var(--rf-fg)]">Canvas connector lines</h2>
+              <h2 className="text-[15px] font-semibold text-[var(--rf-fg)]">Connector style</h2>
               <p className="text-[12.5px] text-[var(--rf-mut)] mt-0.5">
-                Choose between straight right-angle connectors or smooth curved Bezier lines between workflow nodes.
+                Choose how edges connect nodes on the workflow canvas.
               </p>
             </div>
-            <div className="flex items-center gap-2" role="radiogroup" aria-label="Connector line style">
+            <div
+              className="flex items-center gap-1 p-1 rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)]"
+              role="group"
+              aria-label="Connector style"
+            >
               <button
                 type="button"
-                role="radio"
-                aria-checked={edgeStyle === 'straight'}
-                onClick={() => setEdgeStyle('straight')}
-                className={`inline-flex items-center gap-2.5 px-3 py-2 rounded-md border text-[12.5px] font-medium transition-colors ${
-                  edgeStyle === 'straight'
-                    ? 'border-[var(--rf-accent)] bg-[var(--rf-panel2)] text-[var(--rf-fg)]'
-                    : 'border-[var(--rf-line)] bg-[var(--rf-bg)] text-[var(--rf-mut)] hover:text-[var(--rf-fg)]'
+                onClick={() => setEdgeStyle('curved')}
+                aria-pressed={edgeStyle === 'curved'}
+                data-testid="edge-style-curved"
+                className={`inline-flex items-center gap-2 px-3 py-1.5 rounded text-[12px] font-medium transition-colors ${
+                  edgeStyle === 'curved'
+                    ? 'bg-[var(--rf-panel2)] text-[var(--rf-fg)] shadow-xs'
+                    : 'text-[var(--rf-mut)] hover:text-[var(--rf-fg)]'
                 }`}
               >
-                <svg width="26" height="14" viewBox="0 0 26 14" fill="none" aria-hidden="true">
+                <svg width="20" height="12" viewBox="0 0 20 12" fill="none" aria-hidden="true">
                   <path
-                    d="M2 11 H13 V3 H24"
+                    d="M1 10 C8 10, 12 2, 19 2"
                     stroke="currentColor"
                     strokeWidth="1.6"
                     strokeLinecap="round"
-                    strokeLinejoin="round"
                   />
                 </svg>
-                <span>Straight lines</span>
+                Curved
               </button>
               <button
                 type="button"
-                role="radio"
-                aria-checked={edgeStyle === 'curved'}
-                onClick={() => setEdgeStyle('curved')}
-                className={`inline-flex items-center gap-2.5 px-3 py-2 rounded-md border text-[12.5px] font-medium transition-colors ${
-                  edgeStyle === 'curved'
-                    ? 'border-[var(--rf-accent)] bg-[var(--rf-panel2)] text-[var(--rf-fg)]'
-                    : 'border-[var(--rf-line)] bg-[var(--rf-bg)] text-[var(--rf-mut)] hover:text-[var(--rf-fg)]'
+                onClick={() => setEdgeStyle('straight')}
+                aria-pressed={edgeStyle === 'straight'}
+                data-testid="edge-style-straight"
+                className={`inline-flex items-center gap-2 px-3 py-1.5 rounded text-[12px] font-medium transition-colors ${
+                  edgeStyle === 'straight'
+                    ? 'bg-[var(--rf-panel2)] text-[var(--rf-fg)] shadow-xs'
+                    : 'text-[var(--rf-mut)] hover:text-[var(--rf-fg)]'
                 }`}
               >
-                <svg width="26" height="14" viewBox="0 0 26 14" fill="none" aria-hidden="true">
+                <svg width="20" height="12" viewBox="0 0 20 12" fill="none" aria-hidden="true">
                   <path
-                    d="M2 11 C11 11, 15 3, 24 3"
+                    d="M1 10 H8 Q10 10 10 8 V4 Q10 2 12 2 H19"
                     stroke="currentColor"
                     strokeWidth="1.6"
                     strokeLinecap="round"
                   />
                 </svg>
-                <span>Curved lines</span>
+                Straight
               </button>
             </div>
           </div>
 
-          <div className="pt-4 border-t border-[var(--rf-line)] flex flex-wrap items-center justify-between gap-4">
+          <div className="border-t border-[var(--rf-line)] pt-4 flex flex-wrap items-center justify-between gap-4">
             <div>
               <h2 className="text-[15px] font-semibold text-[var(--rf-fg)]">Canvas dot intensity</h2>
               <p className="text-[12.5px] text-[var(--rf-mut)] mt-0.5">
@@ -534,80 +587,120 @@ export function SettingsView() {
           </div>
         </section>
 
-        {/* Section 3: Active Workflow Out-of-Scope Enforcement */}
-        {workflow && (
-          <section className="rounded-lg border border-[var(--rf-line)] bg-[var(--rf-panel)] p-5 space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <h2 className="text-[15px] font-semibold text-[var(--rf-fg)]">
-                  Active workflow exclusions — <span className="font-mono">{workflow.name}</span>
-                </h2>
-                <p className="text-[12.5px] text-[var(--rf-mut)] mt-0.5">
-                  Out-of-scope enforcement blocks any matching domains, wildcards, or CIDRs while allowing all other targets.
-                </p>
-              </div>
-              {workflow.scope.authorized ? (
-                <div className="inline-flex items-center gap-1.5 font-mono text-[12px] text-[var(--rf-ok)]">
-                  <CheckCircle2 className="w-4 h-4" aria-hidden="true" />
-                  <span>
-                    Authorized {workflow.scope.authorizedAt ? new Date(workflow.scope.authorizedAt).toLocaleString() : ''}
-                  </span>
-                </div>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => void acknowledgeAuthorization()}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] text-[12.5px] font-medium"
-                >
-                  <ShieldCheck className="w-3.5 h-3.5" aria-hidden="true" />
-                  Acknowledge authorization
-                </button>
-              )}
+        {/* Section 3: Global Run & Version Retention (Section F2) */}
+        <section
+          data-testid="global-retention-section"
+          className="rounded-lg border border-[var(--rf-line)] bg-[var(--rf-panel)] p-5 space-y-4"
+        >
+          <div className="flex flex-wrap items-baseline justify-between gap-2">
+            <div>
+              <h2 className="text-[15px] font-semibold text-[var(--rf-fg)]">Run &amp; version retention</h2>
+              <p className="text-[12.5px] text-[var(--rf-mut)] mt-0.5">
+                Global policy applied across every workflow in this workspace during cleanup. Versions linked to retained
+                runs, labelled checkpoints, or pinned schedules are never deleted.
+              </p>
             </div>
+            <span className="font-mono text-[11px] text-[var(--rf-mut)]">Global · Daily cleanup</span>
+          </div>
 
-            <label className="block text-[12px] font-medium text-[var(--rf-mut)]">
-              Out-of-scope exclusions (one per line)
-              <textarea
-                rows={4}
-                value={workflow.scope.outOfScope.join('\n')}
-                onChange={(e) =>
-                  updateScope({
-                    outOfScope: e.target.value
-                      .split('\n')
-                      .map((s) => s.trim())
-                      .filter(Boolean),
-                  })
-                }
-                data-testid="settings-scope-out-textarea"
-                placeholder={'admin.target.tld\nbilling.target.tld\n10.0.0.0/8'}
-                className="mt-1 block w-full rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-2.5 py-2 font-mono text-[12px] text-[var(--rf-fg)]"
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+            <label className="block text-[12px] text-[var(--rf-mut)]">
+              Max runs retained per workflow
+              <input
+                type="number"
+                min={10}
+                max={5000}
+                value={retentionDraft.maxRunsPerWorkflow}
+                onChange={(e) => {
+                  setRetentionDryRun(null);
+                  setRetentionDraft((prev) => ({
+                    ...prev,
+                    maxRunsPerWorkflow: Number(e.target.value) || 10,
+                  }));
+                }}
+                data-testid="global-retention-max-runs-input"
+                className="mt-1 block w-full rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-3 py-1.5 font-mono text-[12.5px] text-[var(--rf-fg)] tabular-nums"
               />
             </label>
+            <label className="block text-[12px] text-[var(--rf-mut)]">
+              Max run age (days)
+              <input
+                type="number"
+                min={1}
+                max={3650}
+                value={retentionDraft.maxRunAgeDays}
+                onChange={(e) => {
+                  setRetentionDryRun(null);
+                  setRetentionDraft((prev) => ({
+                    ...prev,
+                    maxRunAgeDays: Number(e.target.value) || 1,
+                  }));
+                }}
+                data-testid="global-retention-max-days-input"
+                className="mt-1 block w-full rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-3 py-1.5 font-mono text-[12.5px] text-[var(--rf-fg)] tabular-nums"
+              />
+            </label>
+          </div>
 
-            {/* Live Scope Tester */}
-            <div className="pt-3 border-t border-[var(--rf-line)] flex flex-wrap items-center gap-3">
-              <label className="text-[12px] text-[var(--rf-mut)] flex items-center gap-2 flex-1 min-w-[240px]">
-                <span className="whitespace-nowrap">Test target:</span>
-                <input
-                  type="text"
-                  value={testTarget}
-                  onChange={(e) => setTestTarget(e.target.value)}
-                  placeholder="https://sub.target.tld/path"
-                  className="flex-1 rounded border border-[var(--rf-line)] bg-[var(--rf-bg)] px-2.5 py-1 font-mono text-[12px] text-[var(--rf-fg)]"
-                />
-              </label>
-              {scopeVerdict && (
-                <div
-                  className={`font-mono text-[12px] ${
-                    scopeVerdict.allowed ? 'text-[var(--rf-ok)]' : 'text-[var(--rf-bad)]'
-                  }`}
-                >
-                  {scopeVerdict.allowed ? 'ALLOWED' : 'BLOCKED'} — {scopeVerdict.reason}
+          {retentionDryRun && (
+            <div
+              data-testid="retention-dry-run-confirm"
+              className="rounded-md border border-[var(--rf-warn)]/60 bg-[var(--rf-warn)]/10 p-3.5 flex flex-wrap items-center justify-between gap-3"
+            >
+              <div className="flex items-start gap-2 text-[12.5px] text-[var(--rf-fg)]">
+                <AlertTriangle className="w-4 h-4 text-[var(--rf-warn)] shrink-0 mt-0.5" aria-hidden="true" />
+                <div>
+                  <div className="font-medium">
+                    This will delete {retentionDryRun.runsToDelete}{' '}
+                    {retentionDryRun.runsToDelete === 1 ? 'run' : 'runs'} and {retentionDryRun.versionsToDelete}{' '}
+                    {retentionDryRun.versionsToDelete === 1 ? 'version' : 'versions'}
+                  </div>
+                  <div className="text-[11.5px] text-[var(--rf-mut)] mt-0.5">
+                    Confirm to save the shorter global retention window and allow cleanup to prune older history.
+                  </div>
                 </div>
-              )}
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRetentionDryRun(null);
+                    setRetentionDraft(retentionSettings);
+                  }}
+                  className="px-2.5 py-1.5 rounded border border-[var(--rf-line)] text-[12px] text-[var(--rf-mut)] hover:text-[var(--rf-fg)]"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={retentionSaving}
+                  onClick={() => void handleSaveRetention(true)}
+                  data-testid="retention-dry-run-confirm-btn"
+                  className="px-3 py-1.5 rounded bg-[var(--rf-warn)] text-[#0a0f14] text-[12px] font-semibold disabled:opacity-50"
+                >
+                  {retentionSaving ? 'Saving…' : 'Confirm & save'}
+                </button>
+              </div>
             </div>
-          </section>
-        )}
+          )}
+
+          {!retentionDryRun && (
+            <div className="flex items-center justify-between gap-3 pt-1">
+              <span className="text-[11.5px] text-[var(--rf-mut)]">
+                Active policy: {retentionSettings.maxRunsPerWorkflow} runs / {retentionSettings.maxRunAgeDays} days.
+              </span>
+              <button
+                type="button"
+                disabled={!retentionChanged || retentionSaving}
+                onClick={() => void handleSaveRetention(false)}
+                data-testid="global-retention-save-btn"
+                className="px-3 py-1.5 rounded-md bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] text-[12px] font-medium hover:brightness-105 disabled:opacity-40"
+              >
+                {retentionSaving ? 'Checking…' : retentionShortened ? 'Review & save' : 'Save retention'}
+              </button>
+            </div>
+          )}
+        </section>
 
         {/* Section 4: Default Rate Limits (Autosaved) */}
         <section className="rounded-lg border border-[var(--rf-line)] bg-[var(--rf-panel)] p-5 space-y-4">
@@ -688,6 +781,53 @@ export function SettingsView() {
               </table>
             </div>
           )}
+        </section>
+
+        {/* Section 6: About & Open-source Credits */}
+        <section
+          id="open-source-credits"
+          data-testid="open-source-credits-section"
+          className="rounded-lg border border-[var(--rf-line)] bg-[var(--rf-panel)] p-5 space-y-3"
+        >
+          <div className="flex flex-wrap items-baseline justify-between gap-2">
+            <div>
+              <h2 className="text-[15px] font-semibold text-[var(--rf-fg)]">About &amp; open-source credits</h2>
+              <p className="mt-0.5 text-[12px] text-[var(--rf-mut)]">
+                ReconFlow builds on open-source libraries. Attribution and license notices are listed below.
+              </p>
+            </div>
+            <span className="font-mono text-[11px] text-[var(--rf-mut)]">{OPEN_SOURCE_CREDITS.length} libraries</span>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+            {OPEN_SOURCE_CREDITS.map((credit) => (
+              <div
+                key={credit.pkg}
+                className="rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] p-3 space-y-1"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <a
+                    href={credit.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 text-[13px] font-semibold text-[var(--rf-fg)] hover:text-[var(--rf-accent)]"
+                  >
+                    <span>{credit.name}</span>
+                    <ExternalLink className="w-3 h-3 opacity-70" aria-hidden="true" />
+                  </a>
+                  <span className="font-mono text-[10px] px-1.5 py-0.5 rounded border border-[var(--rf-line)] text-[var(--rf-mut)]">
+                    {credit.license}
+                  </span>
+                </div>
+                <div className="font-mono text-[11px] text-[var(--rf-mut)]">{credit.pkg}</div>
+                <p className="text-[11.5px] text-[var(--rf-mut)] leading-snug">{credit.role}</p>
+                {credit.note && (
+                  <p className="text-[11px] text-[var(--rf-fg)]/85 pt-1 border-t border-[var(--rf-line)]/60 leading-snug">
+                    {credit.note}
+                  </p>
+                )}
+              </div>
+            ))}
+          </div>
         </section>
       </div>
     </div>

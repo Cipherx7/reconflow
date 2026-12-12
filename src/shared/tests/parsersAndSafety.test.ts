@@ -204,7 +204,6 @@ describe('Tool Output Parsers, Secret Masking, Scope Guard & Passive-Only Mode',
         passiveOnly: true,
         authorizedAckAt: new Date().toISOString(),
         authorizedAckBy: DEFAULT_USER_EMAIL,
-        defaultServerId: s1.id,
       },
       scope: {
         inScope: ['*.example.com', 'example.com'],

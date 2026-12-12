@@ -11,7 +11,7 @@ import { targetNode, scopeGuardNode } from './inputNodes';
 import { javascriptNode, filterNode, mergeNode, sortLimitNode } from './transformNodes';
 import { exportNode, webhookNode, saveWorkspaceNode } from './outputNodes';
 
-export const NODE_CATEGORIES: NodeCategory[] = ['Input', 'Recon', 'Scan', 'Transform', 'Output'];
+export const NODE_CATEGORIES: NodeCategory[] = ['Trigger', 'Input', 'Recon', 'Scan', 'Transform', 'Output'];
 export const NODE_PALETTE_CATEGORIES: PaletteCategory[] = [...PALETTE_CATEGORIES];
 
 // Preserve exact legacy plugin runtime objects for local nodes while enriching them with
@@ -40,9 +40,13 @@ export const NODE_REGISTRY: Record<string, ReconNodePlugin<Record<string, unknow
           paletteCategory: manifest.category,
           riskClass: manifest.riskClass,
           executionKind: manifest.executionKind,
+          isTrigger: manifest.isTrigger,
+          comingSoon: manifest.comingSoon,
           configSchema: generated.configSchema,
           defaultConfig: { ...localOverride.defaultConfig, ...generated.defaultConfig },
           fields: generated.fields,
+          inputs: manifest.id === 'target' ? generated.inputs : localOverride.inputs,
+          summarizeConfig: manifest.summarizeConfig ?? localOverride.summarizeConfig,
         },
       ];
     }

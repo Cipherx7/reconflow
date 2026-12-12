@@ -10,6 +10,14 @@ export const subfinderManifest: NodeManifest = validateNodeManifest({
   category: 'Sources',
   legacyCategory: 'Recon',
   riskClass: 'passive',
+  riskRules: [
+    {
+      optionKey: 'activeResolve',
+      when: 'truthy',
+      raisesTo: 'active',
+      reason: 'Active resolve is on',
+    },
+  ],
   binary: 'subfinder',
   executionKind: 'cli',
   manDocUrl: 'https://docs.projectdiscovery.io/tools/subfinder/overview',

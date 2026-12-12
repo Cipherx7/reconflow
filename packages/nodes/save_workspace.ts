@@ -6,7 +6,7 @@ export const saveWorkspaceManifest: NodeManifest = validateNodeManifest({
   description: 'Saves the run output as a workspace baseline snapshot and computes newly discovered vs removed assets.',
   category: 'Utilities',
   legacyCategory: 'Output',
-  riskClass: 'passive',
+  riskClass: 'none',
   binary: null,
   executionKind: 'local',
   manDocUrl: 'reconflow://docs/save_workspace',

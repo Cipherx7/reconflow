@@ -5,6 +5,7 @@ import {
   ChevronDown,
   ChevronRight,
   Code2,
+  Copy,
   ExternalLink,
   FastForward,
   FileJson,
@@ -12,14 +13,17 @@ import {
   KeyRound,
   MessageSquarePlus,
   Play,
+  RefreshCw,
   RotateCcw,
   ShieldAlert,
   Terminal,
   Trash2,
 } from 'lucide-react';
 import { getNodeManifest } from '../../packages/nodes/registry';
+import { effectiveRisk } from '../../packages/nodes/risk';
 import { checkOptionSupport } from '../../packages/nodes/versionProbe';
 import type { ManifestOption, OptionGroup } from '../../packages/nodes/schema';
+import { apiUrl } from '../client/apiBase';
 import { hashJsCode, TOOL_FIXED_JSON_DOCS } from '../shared/envelope';
 import { getNodePlugin } from '../shared/nodes';
 import { renderCommandPreview } from '../shared/safeCommand';
@@ -47,9 +51,12 @@ export function NodeInspector({ headerAction }: { headerAction?: ReactNode }) {
   const updateNodeLabel = useReconStore((s) => s.updateNodeLabel);
   const deleteNode = useReconStore((s) => s.deleteNode);
   const setView = useReconStore((s) => s.setView);
+  const setToast = useReconStore((s) => s.setToast);
   const runWorkflow = useReconStore((s) => s.runWorkflow);
   const fetchToolHelp = useReconStore((s) => s.fetchToolHelp);
   const setJsEditorNodeId = useReconStore((s) => s.setJsEditorNodeId);
+  const workspaceId = useReconStore((s) => s.workspaceId);
+  const authVerifier = useReconStore((s) => s.authVerifier);
 
   const [docsModalPlugin, setDocsModalPlugin] = useState<ReconNodePlugin | null>(null);
   const [jsonSchemaExpanded, setJsonSchemaExpanded] = useState(false);
@@ -63,6 +70,15 @@ export function NodeInspector({ headerAction }: { headerAction?: ReactNode }) {
   });
   const [nucleiConfirmOpen, setNucleiConfirmOpen] = useState(false);
   const [nucleiConfirmInput, setNucleiConfirmInput] = useState('');
+  const [webhookMeta, setWebhookMeta] = useState<{
+    webhookPath: string;
+    telegramWebhookPath: string;
+    secretMasked: string;
+    oneTimeSecret?: string;
+    rotatedAt: string;
+    logs: Array<{ id: string; receivedAt: string; statusCode: number; accepted: boolean; reason: string; runId: string | null }>;
+  } | null>(null);
+  const [webhookLoading, setWebhookLoading] = useState(false);
 
   const node = useMemo(
     () => workflow?.nodes.find((n) => n.id === selectedNodeId) ?? null,
@@ -70,6 +86,10 @@ export function NodeInspector({ headerAction }: { headerAction?: ReactNode }) {
   );
   const plugin = node ? getNodePlugin(node.data.type) : undefined;
   const manifest = node ? getNodeManifest(node.data.type) : undefined;
+  const riskEval = useMemo(
+    () => (manifest && node ? effectiveRisk(manifest, node.data.config ?? {}) : null),
+    [manifest, node],
+  );
 
   useEffect(() => {
     setToolHelpOutput(null);
@@ -79,11 +99,47 @@ export function NodeInspector({ headerAction }: { headerAction?: ReactNode }) {
     setOpenGroups({ Basic: true, Performance: false, Advanced: false });
     setNucleiConfirmOpen(false);
     setNucleiConfirmInput('');
+    setWebhookMeta(null);
   }, [selectedNodeId]);
 
-  const boundServer = node?.data.serverId
-    ? servers.find((s) => s.id === node.data.serverId) ?? null
+  useEffect(() => {
+    if (!workflow || !node || (node.data.type !== 'trigger_webhook' && node.data.type !== 'trigger_telegram')) {
+      return;
+    }
+    let cancelled = false;
+    setWebhookLoading(true);
+    const headers: Record<string, string> = {};
+    if (workspaceId) headers['X-ReconFlow-Workspace'] = workspaceId;
+    if (authVerifier) headers['X-ReconFlow-Auth'] = authVerifier;
+    fetch(apiUrl(`/api/workflows/${encodeURIComponent(workflow.id)}/webhook`), { headers })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (!cancelled && data) {
+          setWebhookMeta({
+            webhookPath: data.webhookPath,
+            telegramWebhookPath: data.telegramWebhookPath,
+            secretMasked: data.secretMasked,
+            oneTimeSecret: data.newlyCreatedSecret,
+            rotatedAt: data.rotatedAt,
+            logs: data.logs ?? [],
+          });
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setWebhookLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [workflow?.id, node?.id, node?.data.type, workspaceId, authVerifier]);
+
+  const workflowDefaultServer = workflow?.settings?.defaultServerId
+    ? servers.find((s) => s.id === workflow.settings?.defaultServerId) ?? null
     : null;
+  const effectiveServerId = node?.data.serverId || workflow?.settings?.defaultServerId || null;
+  const boundServer = effectiveServerId ? servers.find((s) => s.id === effectiveServerId) ?? null : null;
+  const isUsingWorkflowDefaultServer = Boolean(!node?.data.serverId && workflowDefaultServer);
   const toolBinary = plugin?.tool?.binary;
   const toolInfo = boundServer && toolBinary ? boundServer.tools[toolBinary] : undefined;
 
@@ -220,7 +276,7 @@ export function NodeInspector({ headerAction }: { headerAction?: ReactNode }) {
                 <span className="font-mono text-[10.5px] uppercase tracking-wider text-[var(--rf-mut)] truncate">
                   {plugin.paletteCategory ?? plugin.category} · {plugin.type}
                 </span>
-                <RiskBadge riskClass={plugin.riskClass} compact />
+                {riskEval && <RiskBadge result={riskEval} showLabel />}
               </div>
               <div className="flex items-center gap-0.5 shrink-0">
                 <button
@@ -351,7 +407,7 @@ export function NodeInspector({ headerAction }: { headerAction?: ReactNode }) {
                 if (e.target.checked) {
                   setNucleiConfirmOpen(false);
                   setNucleiConfirmInput('');
-                  updateNodeConfig(node.id, { safeMode: true });
+                  updateNodeConfig(node.id, { safeMode: true, confirmUnsafeNuclei: false });
                 } else {
                   setNucleiConfirmOpen(true);
                 }
@@ -382,7 +438,7 @@ export function NodeInspector({ headerAction }: { headerAction?: ReactNode }) {
                   type="button"
                   disabled={nucleiConfirmInput.trim() !== NUCLEI_UNLOCK_PHRASE}
                   onClick={() => {
-                    updateNodeConfig(node.id, { safeMode: false });
+                    updateNodeConfig(node.id, { safeMode: false, confirmUnsafeNuclei: true });
                     setNucleiConfirmOpen(false);
                     setNucleiConfirmInput('');
                   }}
@@ -595,7 +651,7 @@ export function NodeInspector({ headerAction }: { headerAction?: ReactNode }) {
               <span className="font-mono text-[10px] uppercase tracking-wider text-[var(--rf-mut)] truncate">
                 {plugin.paletteCategory ?? plugin.category}
               </span>
-              <RiskBadge riskClass={plugin.riskClass} />
+              {riskEval && <RiskBadge result={riskEval} showLabel />}
             </div>
             <div className="flex items-center gap-0.5 shrink-0">
               <button
@@ -634,11 +690,168 @@ export function NodeInspector({ headerAction }: { headerAction?: ReactNode }) {
           <p className="mt-1 text-[12px] text-[var(--rf-mut)] leading-snug">{plugin.description}</p>
         </div>
 
+        {/* Trigger-specific setup panels (Webhook, Telegram, WhatsApp) */}
+        {plugin.type === 'trigger_webhook' && workflow && (
+          <div
+            data-testid="webhook-trigger-panel"
+            className="rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] p-2.5 space-y-2.5 text-[11.5px]"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-mono text-[10.5px] uppercase tracking-wider text-[var(--rf-mut)]">
+                Signed Webhook Endpoint
+              </span>
+              <button
+                type="button"
+                data-testid="webhook-rotate-secret-btn"
+                onClick={async () => {
+                  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+                  if (workspaceId) headers['X-ReconFlow-Workspace'] = workspaceId;
+                  if (authVerifier) headers['X-ReconFlow-Auth'] = authVerifier;
+                  const resp = await fetch(apiUrl(`/api/workflows/${encodeURIComponent(workflow.id)}/webhook/rotate`), {
+                    method: 'POST',
+                    headers,
+                  });
+                  if (resp.ok) {
+                    const data = await resp.json();
+                    setWebhookMeta((prev) => ({
+                      webhookPath: data.webhookPath,
+                      telegramWebhookPath: data.telegramWebhookPath,
+                      secretMasked: data.secretMasked,
+                      oneTimeSecret: data.secret,
+                      rotatedAt: data.rotatedAt,
+                      logs: prev?.logs ?? [],
+                    }));
+                    setToast({ kind: 'ok', message: 'Webhook signing secret rotated. Copy the new secret now.' });
+                  }
+                }}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-[var(--rf-line)] hover:border-[var(--rf-accent)] text-[10.5px] text-[var(--rf-fg)]"
+              >
+                <RefreshCw className="w-3 h-3" />
+                Rotate secret
+              </button>
+            </div>
+            {webhookLoading ? (
+              <div className="text-[11px] text-[var(--rf-mut)]">Loading webhook credentials…</div>
+            ) : webhookMeta ? (
+              <>
+                <div className="space-y-1">
+                  <div className="text-[10.5px] text-[var(--rf-mut)]">POST URL (unguessable token)</div>
+                  <div className="flex items-center gap-1">
+                    <code className="flex-1 min-w-0 truncate font-mono text-[10.5px] px-2 py-1 rounded bg-[var(--rf-panel)] border border-[var(--rf-line)] text-[var(--rf-fg)]">
+                      {`${window.location.origin}${webhookMeta.webhookPath}`}
+                    </code>
+                    <button
+                      type="button"
+                      title="Copy webhook URL"
+                      onClick={() => {
+                        navigator.clipboard?.writeText(`${window.location.origin}${webhookMeta.webhookPath}`);
+                        setToast({ kind: 'ok', message: 'Copied webhook URL' });
+                      }}
+                      className="p-1.5 rounded border border-[var(--rf-line)] hover:border-[var(--rf-accent)] text-[var(--rf-mut)] hover:text-[var(--rf-fg)]"
+                    >
+                      <Copy className="w-3 h-3" />
+                    </button>
+                  </div>
+                </div>
+                <div className="space-y-1">
+                  <div className="text-[10.5px] text-[var(--rf-mut)]">Signing secret (encrypted at rest)</div>
+                  <div className="flex items-center gap-1">
+                    <code className="flex-1 min-w-0 truncate font-mono text-[10.5px] px-2 py-1 rounded bg-[var(--rf-panel)] border border-[var(--rf-line)] text-[var(--rf-fg)]">
+                      {webhookMeta.oneTimeSecret ?? webhookMeta.secretMasked}
+                    </code>
+                    {webhookMeta.oneTimeSecret && (
+                      <button
+                        type="button"
+                        title="Copy signing secret"
+                        onClick={() => {
+                          navigator.clipboard?.writeText(webhookMeta.oneTimeSecret!);
+                          setToast({ kind: 'ok', message: 'Copied new signing secret' });
+                        }}
+                        className="p-1.5 rounded border border-[var(--rf-ok)]/50 text-[var(--rf-ok)]"
+                      >
+                        <Copy className="w-3 h-3" />
+                      </button>
+                    )}
+                  </div>
+                  {webhookMeta.oneTimeSecret && (
+                    <div className="text-[10px] text-[var(--rf-warn)]">
+                      Shown once — store safely in your sender. Future views show only the masked fingerprint.
+                    </div>
+                  )}
+                </div>
+                <div className="text-[10.5px] text-[var(--rf-mut)] leading-snug">
+                  Requires <code className="font-mono">X-ReconFlow-Timestamp</code>, <code className="font-mono">X-ReconFlow-Nonce</code>, and{' '}
+                  <code className="font-mono">X-ReconFlow-Signature: sha256=&lt;hmac&gt;</code> (or <code className="font-mono">X-ReconFlow-Secret</code>).
+                </div>
+                {webhookMeta.logs.length > 0 && (
+                  <div className="pt-1.5 border-t border-[var(--rf-line)] space-y-1">
+                    <div className="font-mono text-[10px] uppercase tracking-wider text-[var(--rf-mut)]">
+                      Recent calls (secrets redacted)
+                    </div>
+                    <div className="max-h-28 overflow-y-auto space-y-1">
+                      {webhookMeta.logs.slice(0, 6).map((l) => (
+                        <div key={l.id} className="flex items-center justify-between gap-2 font-mono text-[10px] px-1.5 py-0.5 rounded bg-[var(--rf-panel)]">
+                          <span className={l.accepted ? 'text-[var(--rf-ok)]' : 'text-[var(--rf-bad)]'}>
+                            {l.statusCode}
+                          </span>
+                          <span className="truncate flex-1 text-[var(--rf-mut)]" title={l.reason}>
+                            {l.reason}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </>
+            ) : (
+              <div className="text-[11px] text-[var(--rf-mut)]">Save this workflow to generate a signed webhook endpoint.</div>
+            )}
+          </div>
+        )}
+
+        {plugin.type === 'trigger_telegram' && (
+          <div className="rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] p-2.5 space-y-1.5 text-[11px] text-[var(--rf-mut)] leading-snug">
+            <div className="font-mono text-[10.5px] uppercase tracking-wider text-[var(--rf-fg)]">
+              Telegram Bot Security Rules
+            </div>
+            <p>
+              Store your BotFather token encrypted in <strong>Settings &rarr; API Keys</strong>. Only messages from the allowlisted chat IDs matching <code className="font-mono">/recon &lt;target&gt;</code> can trigger runs.
+            </p>
+            <p>
+              Replies are short status updates only (e.g. <em>&ldquo;Run started&rdquo;</em> / <em>&ldquo;Done: 42 items, 3 new&rdquo;</em>) — raw findings and secrets are never sent to chat.
+            </p>
+          </div>
+        )}
+
+        {plugin.type === 'trigger_whatsapp' && (
+          <div className="rounded-md border border-[var(--rf-warn)]/40 bg-[var(--rf-warn)]/10 p-2.5 space-y-1 text-[11px] text-[var(--rf-warn)] leading-snug">
+            <div className="font-semibold">Coming soon — Needs Meta business setup</div>
+            <p className="opacity-90">
+              ReconFlow supports only the official Meta WhatsApp Business Cloud API with verified <code className="font-mono">X-Hub-Signature-256</code> webhooks and strict sender allowlists. Unofficial WhatsApp Web scrapers are not used.
+            </p>
+          </div>
+        )}
+
         {/* Special Safety Notices */}
+        {riskEval?.dangerOverride && (
+          <div
+            data-testid="nuclei-danger-banner"
+            className="rounded-md border border-[var(--rf-bad)]/60 bg-[var(--rf-bad)]/10 px-2.5 py-2 text-[11.5px] text-[var(--rf-bad)] space-y-1"
+          >
+            <div className="flex items-center gap-1.5 font-semibold">
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              Nuclei Safe mode is OFF
+            </div>
+            <p className="text-[11px] opacity-90 leading-snug">
+              Extra template categories are enabled. Ensure your target scope explicitly authorizes this scan.
+            </p>
+          </div>
+        )}
+
         {plugin.riskClass === 'third-party' && (
           <div
             data-testid="third-party-warning-banner"
-            className="rounded-md border border-sky-500/40 bg-sky-500/10 px-2.5 py-2 text-[11.5px] text-sky-300 space-y-1"
+            className="rounded-md border border-sky-600/40 dark:border-sky-500/40 bg-sky-500/10 px-2.5 py-2 text-[11.5px] text-sky-800 dark:text-sky-300 space-y-1"
           >
             <div className="flex items-center gap-1.5 font-semibold">
               <ShieldAlert className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
@@ -727,7 +940,11 @@ export function NodeInspector({ headerAction }: { headerAction?: ReactNode }) {
                 }}
                 className="mt-1 block w-full rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-2.5 py-1.5 text-[12.5px] font-mono text-[var(--rf-fg)] focus:border-[var(--rf-accent)] focus:outline-none"
               >
-                <option value="">Choose a server...</option>
+                <option value="">
+                  {workflowDefaultServer
+                    ? `Workflow default (${workflowDefaultServer.name})`
+                    : 'Choose a server...'}
+                </option>
                 {servers.map((s) => (
                   <option key={s.id} value={s.id}>
                     {s.name} ({s.host})
@@ -736,6 +953,11 @@ export function NodeInspector({ headerAction }: { headerAction?: ReactNode }) {
                 <option value="__add__">+ Add server creds...</option>
               </select>
             </label>
+            {isUsingWorkflowDefaultServer && workflowDefaultServer && (
+              <p className="mt-1 text-[11px] text-[var(--rf-mut)]">
+                Inheriting workflow default <span className="font-mono text-[var(--rf-fg)]">{workflowDefaultServer.name}</span>. Pick another server above to override this node only.
+              </p>
+            )}
             {boundServer && toolBinary && (
               <div className="mt-1.5 flex items-start gap-1.5 text-[11.5px]">
                 {toolInfo?.installed ? (

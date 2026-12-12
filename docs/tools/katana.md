@@ -1,6 +1,6 @@
 # katana (`katana`)
 
-> **Category:** Crawl and URLs · **Risk:** Active-light · **Execution:** `cli` · **Binary:** `katana`
+> **Category:** Crawl and URLs · **Risk:** Active · **Execution:** `cli` · **Binary:** `katana`
 
 Next-generation web crawler extracting live endpoints, forms, and JavaScript routes (headless OFF by default).
 
@@ -14,6 +14,8 @@ Next-generation web crawler extracting live endpoints, forms, and JavaScript rou
 - **Input item types:** `host`, `url`
 - **Output item type:** `endpoint`
 - **Default rate limit:** 50 (hard cap: 300)
+- **Base risk:** Active
+- **Options that raise risk:** None (risk does not change with options).
 - **Install notes:** Requires CGO/build-essential when compiling from source; falls back to official GitHub release binary if unavailable.
 
 ## Options

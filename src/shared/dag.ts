@@ -1,6 +1,8 @@
+import { effectiveRisk } from '../../packages/nodes/risk';
 import { hashJsCode } from './envelope';
-import { checkEdgeCompatibility, getNodePlugin } from './nodes';
-import type { WorkflowEdgeInstance, WorkflowGraph, WorkflowNodeInstance } from './types';
+import { computeLayeredLayout } from './layout';
+import { checkEdgeCompatibility, getNodeManifest, getNodePlugin } from './nodes';
+import type { ServerSummary, WorkflowEdgeInstance, WorkflowGraph, WorkflowNodeInstance } from './types';
 
 export interface DagValidationError {
   code:
@@ -14,7 +16,10 @@ export interface DagValidationError {
     | 'MISSING_TARGET_NODE'
     | 'EMPTY_TARGET'
     | 'DISCONNECTED_NODE'
-    | 'MISSING_SCOPE';
+    | 'MISSING_SCOPE'
+    | 'EMPTY_SCOPE_TRIGGER'
+    | 'MISSING_API_KEY'
+    | 'RISKY_OPTION_CONFIRM';
   nodeId?: string;
   edgeId?: string;
   message: string;
@@ -22,16 +27,48 @@ export interface DagValidationError {
 }
 
 export interface DagValidationWarning {
-  code: 'NO_DOWNSTREAM_NODES';
+  code: 'NO_DOWNSTREAM_NODES' | 'TOOL_NOT_INSTALLED' | 'RISKY_OPTION_CONFIRM' | 'MISSING_API_KEY';
   nodeId?: string;
   message: string;
   fixHint: string;
+}
+
+export type ValidationGroupCause =
+  | 'no_server'
+  | 'tool_not_installed'
+  | 'missing_api_key'
+  | 'disconnected_node'
+  | 'incompatible_connection'
+  | 'empty_scope_trigger'
+  | 'risky_option_confirm'
+  | 'invalid_config'
+  | 'invalid_js_node'
+  | 'cycle'
+  | 'missing_target'
+  | 'empty_workflow';
+
+export interface GroupedValidationIssue {
+  id: string;
+  cause: ValidationGroupCause;
+  severity: 'blocking' | 'warning';
+  title: string;
+  description: string;
+  fixHint: string;
+  nodeIds: string[];
+  edgeIds: string[];
+  fixAction?:
+    | { type: 'assign_server_bulk' }
+    | { type: 'install_tools'; tools: string[]; serverId?: string }
+    | { type: 'open_api_keys'; keyIds: string[] }
+    | { type: 'open_scope' }
+    | { type: 'focus_node'; nodeId: string };
 }
 
 export interface DagValidationResult {
   valid: boolean;
   errors: DagValidationError[];
   warnings: DagValidationWarning[];
+  issueGroups: GroupedValidationIssue[];
   layers: string[][];
 }
 
@@ -63,11 +100,20 @@ function extractTargetEntries(rawTargets: unknown): string[] {
 
 export function validateAndPlanDag(
   graph: WorkflowGraph,
-  options?: { serverIds?: Set<string>; targetNodeIds?: Set<string> },
+  options?: {
+    serverIds?: Set<string>;
+    servers?: ServerSummary[];
+    configuredApiKeyIds?: Set<string>;
+    targetNodeIds?: Set<string>;
+  },
 ): DagValidationResult {
   const errors: DagValidationError[] = [];
   const warnings: DagValidationWarning[] = [];
   const isPartialSubgraphRun = Boolean(options?.targetNodeIds);
+
+  const serverMap = new Map<string, ServerSummary>((options?.servers ?? []).map((s) => [s.id, s]));
+  const knownServerIds =
+    options?.serverIds ?? (options?.servers ? new Set(options.servers.map((s) => s.id)) : undefined);
 
   const activeNodes = options?.targetNodeIds
     ? graph.nodes.filter((n) => options.targetNodeIds!.has(n.id))
@@ -79,13 +125,32 @@ export function validateAndPlanDag(
     errors.push({
       code: 'EMPTY_WORKFLOW',
       message: 'Workflow is blank and has no nodes to run.',
-      fixHint: 'Add a Target node from the Input section to initiate the workflow, then connect recon nodes to it.',
+      fixHint: 'Add a Trigger and Target node to initiate the workflow, then connect recon nodes.',
     });
-    return { valid: false, errors, warnings, layers: [] };
+    return {
+      valid: false,
+      errors,
+      warnings,
+      issueGroups: [
+        {
+          id: 'group:empty_workflow',
+          cause: 'empty_workflow',
+          severity: 'blocking',
+          title: 'Workflow has no nodes',
+          description: 'Add a Trigger and a Target node to start building your recon pipeline.',
+          fixHint: 'Choose a Trigger from the Start picker.',
+          nodeIds: [],
+          edgeIds: [],
+        },
+      ],
+      layers: [],
+    };
   }
 
   // Full-workflow initiation logic: a Target node is mandatory to seed downstream recon nodes
   const targetNodes = activeNodes.filter((n) => n.data.type === 'target');
+  const triggerNodes = activeNodes.filter((n) => n.data.type.startsWith('trigger_'));
+
   if (!isPartialSubgraphRun && targetNodes.length === 0) {
     errors.push({
       code: 'MISSING_TARGET_NODE',
@@ -94,10 +159,38 @@ export function validateAndPlanDag(
     });
   }
 
-  // Every Target node must contain at least one domain, IP, or CIDR
+  // Check Target nodes: must have targets if targetSource === 'fixed' (default), and scope check if trigger supplies targets
+  const scopeInCount = (graph.scope?.inScope ?? []).filter((s) => s.trim().length > 0).length;
+  const triggerSuppliesTargets =
+    targetNodes.some((t) => t.data.config?.targetSource === 'trigger' || t.data.config?.targetSource === 'both') ||
+    triggerNodes.some(
+      (t) =>
+        (t.data.type === 'trigger_webhook' && Boolean(t.data.config?.allowPayloadTargets)) ||
+        t.data.type === 'trigger_telegram' ||
+        t.data.type === 'trigger_whatsapp',
+    );
+
+  if (!isPartialSubgraphRun && triggerSuppliesTargets && scopeInCount === 0) {
+    const affectedIds = [
+      ...triggerNodes
+        .filter((t) => t.data.type === 'trigger_webhook' || t.data.type === 'trigger_telegram' || t.data.type === 'trigger_whatsapp')
+        .map((t) => t.id),
+      ...targetNodes
+        .filter((t) => t.data.config?.targetSource === 'trigger' || t.data.config?.targetSource === 'both')
+        .map((t) => t.id),
+    ];
+    errors.push({
+      code: 'EMPTY_SCOPE_TRIGGER',
+      nodeId: affectedIds[0],
+      message: 'Workflow accepts targets from a trigger but has an empty in-scope allowlist.',
+      fixHint: 'Open Scope settings and add at least one authorized in-scope domain before activating.',
+    });
+  }
+
   for (const tNode of targetNodes) {
+    const targetSource = String(tNode.data.config?.targetSource ?? 'fixed');
     const entries = extractTargetEntries(tNode.data.config?.targets);
-    if (entries.length === 0) {
+    if (targetSource === 'fixed' && entries.length === 0) {
       errors.push({
         code: 'EMPTY_TARGET',
         nodeId: tNode.id,
@@ -107,10 +200,21 @@ export function validateAndPlanDag(
     }
   }
 
+  // Tracking buckets for grouped issues
+  const missingServerNodeIds: string[] = [];
+  const toolNotInstalledNodeIds: string[] = [];
+  const missingToolBinaries = new Set<string>();
+  const missingToolServerIds = new Set<string>();
+  const missingApiKeyNodeIds: string[] = [];
+  const missingApiKeyIds = new Set<string>();
+  const riskyConfirmNodeIds: string[] = [];
+  const riskyConfirmMessages: string[] = [];
+
   const nodeMap = new Map<string, WorkflowNodeInstance>();
   for (const node of activeNodes) {
     nodeMap.set(node.id, node);
     const plugin = getNodePlugin(node.data.type);
+    const manifest = getNodeManifest(node.data.type);
     if (!plugin) {
       errors.push({
         code: 'UNKNOWN_NODE',
@@ -152,21 +256,82 @@ export function validateAndPlanDag(
       }
     }
 
-    // Validate server binding for tool nodes
-    if (plugin.requiresServer) {
-      if (!node.data.serverId) {
+    // Validate server binding ONLY for CLI tool nodes (requiresServer === true).
+    // Local nodes, triggers, Webhook output, and built-in HTTP nodes (crtsh, shodan_subdomains) never need a server.
+    const needsServer = plugin.requiresServer === true && manifest?.executionKind !== 'local' && manifest?.executionKind !== 'builtin-http';
+    if (needsServer) {
+      const resolvedServerId = node.data.serverId || graph.settings?.defaultServerId || null;
+      if (!resolvedServerId) {
+        missingServerNodeIds.push(node.id);
         errors.push({
           code: 'MISSING_SERVER',
           nodeId: node.id,
           message: `Node "${node.data.label}" (${plugin.label}) has no server assigned.`,
-          fixHint: `Select "${node.data.label}" and choose a connected server in the inspector.`,
+          fixHint: 'Assign a server on this node, set a Default server in Workflow Settings, or use Fix to assign in bulk.',
         });
-      } else if (options?.serverIds && !options.serverIds.has(node.data.serverId)) {
+      } else if (knownServerIds && !knownServerIds.has(resolvedServerId)) {
+        missingServerNodeIds.push(node.id);
         errors.push({
           code: 'MISSING_SERVER',
           nodeId: node.id,
           message: `Node "${node.data.label}" references a server that no longer exists.`,
-          fixHint: `Re-bind "${node.data.label}" to an active server in the inspector.`,
+          fixHint: 'Re-bind this node to an active server or update Default server in Workflow Settings.',
+        });
+      } else if (manifest?.binary && serverMap.has(resolvedServerId)) {
+        const srv = serverMap.get(resolvedServerId)!;
+        const toolState = (srv.tools ?? srv.installedTools)?.[manifest.binary];
+        if (toolState && toolState.installed === false) {
+          toolNotInstalledNodeIds.push(node.id);
+          missingToolBinaries.add(manifest.binary);
+          missingToolServerIds.add(resolvedServerId);
+          warnings.push({
+            code: 'TOOL_NOT_INSTALLED',
+            nodeId: node.id,
+            message: `${manifest.binary} is not yet installed on "${srv.name}" (will auto-install on run or install now).`,
+            fixHint: `Install ${manifest.binary} on "${srv.name}" or let ReconFlow auto-install it before execution.`,
+          });
+        }
+      }
+    }
+
+    // Check required API keys (only when configuredApiKeyIds is provided by caller)
+    if (options?.configuredApiKeyIds && manifest?.requiredApiKeys) {
+      const missingRequired = manifest.requiredApiKeys.filter(
+        (k) => k.required && !options.configuredApiKeyIds!.has(k.id),
+      );
+      if (missingRequired.length > 0) {
+        missingApiKeyNodeIds.push(node.id);
+        for (const k of missingRequired) missingApiKeyIds.add(k.id);
+        warnings.push({
+          code: 'MISSING_API_KEY',
+          nodeId: node.id,
+          message: `${node.data.label} requires ${missingRequired.map((k) => k.label).join(', ')}.`,
+          fixHint: 'Add the required API key in Settings -> API Keys.',
+        });
+      }
+    }
+
+    // Check risky options that require explicit confirmation (e.g., Nuclei safeMode=false, cloud_enum/s3scanner third-party)
+    if (manifest) {
+      const riskResult = effectiveRisk(manifest, node.data.config);
+      if (riskResult.dangerOverride && node.data.config?.confirmUnsafeNuclei !== true) {
+        riskyConfirmNodeIds.push(node.id);
+        riskyConfirmMessages.push(`${node.data.label}: ${riskResult.dangerReason ?? riskResult.reasons.join('; ')}`);
+        errors.push({
+          code: 'RISKY_OPTION_CONFIRM',
+          nodeId: node.id,
+          message: `${node.data.label}: Safe mode is turned off — explicit confirmation is required before running.`,
+          fixHint: `Open "${node.data.label}" in the inspector to re-enable Safe mode or confirm intrusive templates.`,
+        });
+      }
+      if (manifest.offByDefault && node.data.config?.confirmThirdPartyProbe === false) {
+        riskyConfirmNodeIds.push(node.id);
+        riskyConfirmMessages.push(`${node.data.label}: third-party cloud probe needs confirmation`);
+        warnings.push({
+          code: 'RISKY_OPTION_CONFIRM',
+          nodeId: node.id,
+          message: `${node.data.label} probes third-party cloud storage endpoints and requires confirmation before running.`,
+          fixHint: `Enable "Confirm third-party probe" on "${node.data.label}" if in scope.`,
         });
       }
     }
@@ -225,7 +390,7 @@ export function validateAndPlanDag(
     inDegree.set(edge.target, (inDegree.get(edge.target) ?? 0) + 1);
   }
 
-  // Reachability from Target nodes: every non-entry node must be fed downstream from a Target node
+  // Reachability from Target nodes: every non-entry, non-trigger node must be fed downstream from a Target node
   if (!isPartialSubgraphRun && targetNodes.length > 0) {
     const reachableFromTarget = new Set<string>();
     const queue: string[] = [];
@@ -245,7 +410,9 @@ export function validateAndPlanDag(
 
     for (const node of activeNodes) {
       const plugin = getNodePlugin(node.data.type);
-      if (!plugin || plugin.inputs.length === 0) continue;
+      if (!plugin) continue;
+      // Triggers and Target nodes are valid entry points
+      if (plugin.isTrigger || node.data.type === 'target' || plugin.inputs.length === 0) continue;
       if (!reachableFromTarget.has(node.id)) {
         const incomingCount = activeEdges.filter((e) => e.target === node.id).length;
         errors.push({
@@ -260,8 +427,9 @@ export function validateAndPlanDag(
       }
     }
 
-    // Helpful warning if the user only placed a Target node with no downstream recon steps yet
-    if (activeNodes.length === targetNodes.length) {
+    // Helpful warning if the user only placed Trigger/Target nodes with no downstream recon steps yet
+    const nonEntryCount = activeNodes.filter((n) => !n.data.type.startsWith('trigger_') && n.data.type !== 'target').length;
+    if (nonEntryCount === 0) {
       warnings.push({
         code: 'NO_DOWNSTREAM_NODES',
         nodeId: targetNodes[0]?.id,
@@ -297,10 +465,207 @@ export function validateAndPlanDag(
     });
   }
 
+  // Build grouped validation issues (one group per root cause)
+  const issueGroups: GroupedValidationIssue[] = [];
+
+  if (missingServerNodeIds.length > 0) {
+    issueGroups.push({
+      id: 'group:no_server',
+      cause: 'no_server',
+      severity: 'blocking',
+      title:
+        missingServerNodeIds.length === 1
+          ? '1 node has no server assigned'
+          : `${missingServerNodeIds.length} nodes have no server assigned`,
+      description:
+        'Tool nodes execute on your own server. Pick a server to apply to all unassigned nodes at once, or bind individual nodes in the inspector.',
+      fixHint: 'Click Fix to assign a server to all unassigned nodes.',
+      nodeIds: missingServerNodeIds,
+      edgeIds: [],
+      fixAction: { type: 'assign_server_bulk' },
+    });
+  }
+
+  if (toolNotInstalledNodeIds.length > 0) {
+    const tools = Array.from(missingToolBinaries);
+    const singleServer = missingToolServerIds.size === 1 ? Array.from(missingToolServerIds)[0] : undefined;
+    issueGroups.push({
+      id: 'group:tool_not_installed',
+      cause: 'tool_not_installed',
+      severity: 'warning',
+      title:
+        tools.length === 1
+          ? `Tool "${tools[0]}" is not installed on the target server`
+          : `${tools.length} tools are not installed on the target server`,
+      description: `Missing binaries: ${tools.join(', ')}. ReconFlow can install them now or auto-install on run.`,
+      fixHint: 'Install missing tools on the target server.',
+      nodeIds: toolNotInstalledNodeIds,
+      edgeIds: [],
+      fixAction: { type: 'install_tools', tools, serverId: singleServer },
+    });
+  }
+
+  if (missingApiKeyNodeIds.length > 0) {
+    const keyIds = Array.from(missingApiKeyIds);
+    issueGroups.push({
+      id: 'group:missing_api_key',
+      cause: 'missing_api_key',
+      severity: 'warning',
+      title:
+        keyIds.length === 1
+          ? '1 required API key is not configured'
+          : `${keyIds.length} required API keys are not configured`,
+      description: `Nodes need workspace API keys (${keyIds.join(', ')}) to query their provider APIs.`,
+      fixHint: 'Add missing keys in Settings -> API Keys.',
+      nodeIds: missingApiKeyNodeIds,
+      edgeIds: [],
+      fixAction: { type: 'open_api_keys', keyIds },
+    });
+  }
+
+  const emptyScopeTriggerErrors = errors.filter((e) => e.code === 'EMPTY_SCOPE_TRIGGER');
+  if (emptyScopeTriggerErrors.length > 0) {
+    issueGroups.push({
+      id: 'group:empty_scope_trigger',
+      cause: 'empty_scope_trigger',
+      severity: 'blocking',
+      title: 'Trigger supplies targets but workflow Scope is empty',
+      description:
+        'A workflow that accepts targets from a Webhook or Chat trigger cannot be activated until at least one in-scope domain is configured.',
+      fixHint: 'Open Scope settings and add your authorized target domains.',
+      nodeIds: emptyScopeTriggerErrors.map((e) => e.nodeId).filter((id): id is string => Boolean(id)),
+      edgeIds: [],
+      fixAction: { type: 'open_scope' },
+    });
+  }
+
+  if (riskyConfirmNodeIds.length > 0) {
+    const isBlocking = errors.some((e) => e.code === 'RISKY_OPTION_CONFIRM');
+    issueGroups.push({
+      id: 'group:risky_option_confirm',
+      cause: 'risky_option_confirm',
+      severity: isBlocking ? 'blocking' : 'warning',
+      title:
+        riskyConfirmNodeIds.length === 1
+          ? '1 node has a high-risk option needing confirmation'
+          : `${riskyConfirmNodeIds.length} nodes have risky options needing confirmation`,
+      description: riskyConfirmMessages.join(' · '),
+      fixHint: 'Inspect the highlighted node to confirm or revert to safe defaults.',
+      nodeIds: riskyConfirmNodeIds,
+      edgeIds: [],
+      fixAction: riskyConfirmNodeIds[0] ? { type: 'focus_node', nodeId: riskyConfirmNodeIds[0] } : undefined,
+    });
+  }
+
+  const disconnectedErrors = errors.filter((e) => e.code === 'DISCONNECTED_NODE');
+  if (disconnectedErrors.length > 0) {
+    const nodeIds = disconnectedErrors.map((e) => e.nodeId).filter((id): id is string => Boolean(id));
+    issueGroups.push({
+      id: 'group:disconnected_node',
+      cause: 'disconnected_node',
+      severity: 'blocking',
+      title:
+        nodeIds.length === 1
+          ? '1 node is not connected to a Target'
+          : `${nodeIds.length} nodes are not connected to a Target`,
+      description: 'Connect these nodes downstream of a Target node so they receive in-scope inputs.',
+      fixHint: 'Draw an edge from an upstream node into each disconnected node.',
+      nodeIds,
+      edgeIds: [],
+      fixAction: nodeIds[0] ? { type: 'focus_node', nodeId: nodeIds[0] } : undefined,
+    });
+  }
+
+  const edgeErrors = errors.filter((e) => e.code === 'INCOMPATIBLE_PORTS');
+  if (edgeErrors.length > 0) {
+    issueGroups.push({
+      id: 'group:incompatible_connection',
+      cause: 'incompatible_connection',
+      severity: 'blocking',
+      title:
+        edgeErrors.length === 1
+          ? '1 incompatible connection'
+          : `${edgeErrors.length} incompatible connections`,
+      description: edgeErrors[0]?.message ?? 'Connected ports do not have compatible data types.',
+      fixHint: edgeErrors[0]?.fixHint ?? 'Insert an adapter node (such as httpx) or remove the invalid edge.',
+      nodeIds: [],
+      edgeIds: edgeErrors.map((e) => e.edgeId).filter((id): id is string => Boolean(id)),
+    });
+  }
+
+  const targetMissingErrors = errors.filter((e) => e.code === 'MISSING_TARGET_NODE' || e.code === 'EMPTY_TARGET');
+  if (targetMissingErrors.length > 0) {
+    const nodeIds = targetMissingErrors.map((e) => e.nodeId).filter((id): id is string => Boolean(id));
+    issueGroups.push({
+      id: 'group:missing_target',
+      cause: 'missing_target',
+      severity: 'blocking',
+      title: targetMissingErrors[0]!.message,
+      description: targetMissingErrors[0]!.fixHint,
+      fixHint: targetMissingErrors[0]!.fixHint,
+      nodeIds,
+      edgeIds: [],
+      fixAction: nodeIds[0] ? { type: 'focus_node', nodeId: nodeIds[0] } : undefined,
+    });
+  }
+
+  const jsErrors = errors.filter((e) => e.code === 'INVALID_JS_NODE');
+  if (jsErrors.length > 0) {
+    const nodeIds = jsErrors.map((e) => e.nodeId).filter((id): id is string => Boolean(id));
+    issueGroups.push({
+      id: 'group:invalid_js_node',
+      cause: 'invalid_js_node',
+      severity: 'blocking',
+      title:
+        nodeIds.length === 1
+          ? '1 JavaScript node needs test validation'
+          : `${nodeIds.length} JavaScript nodes need test validation`,
+      description: jsErrors[0]!.message,
+      fixHint: jsErrors[0]!.fixHint,
+      nodeIds,
+      edgeIds: [],
+      fixAction: nodeIds[0] ? { type: 'focus_node', nodeId: nodeIds[0] } : undefined,
+    });
+  }
+
+  const configErrors = errors.filter((e) => e.code === 'INVALID_CONFIG' || e.code === 'UNKNOWN_NODE');
+  if (configErrors.length > 0) {
+    const nodeIds = configErrors.map((e) => e.nodeId).filter((id): id is string => Boolean(id));
+    issueGroups.push({
+      id: 'group:invalid_config',
+      cause: 'invalid_config',
+      severity: 'blocking',
+      title:
+        configErrors.length === 1
+          ? configErrors[0]!.message
+          : `${configErrors.length} nodes have invalid settings`,
+      description: configErrors.map((e) => e.message).slice(0, 3).join(' · '),
+      fixHint: configErrors[0]!.fixHint,
+      nodeIds,
+      edgeIds: [],
+      fixAction: nodeIds[0] ? { type: 'focus_node', nodeId: nodeIds[0] } : undefined,
+    });
+  }
+
+  const cycleErrors = errors.filter((e) => e.code === 'CYCLE');
+  if (cycleErrors.length > 0) {
+    issueGroups.push({
+      id: 'group:cycle',
+      cause: 'cycle',
+      severity: 'blocking',
+      title: 'Workflow contains a cycle',
+      description: cycleErrors[0]!.message,
+      fixHint: cycleErrors[0]!.fixHint,
+      nodeIds: [],
+      edgeIds: [],
+    });
+  }
+
   return {
     valid: errors.length === 0,
     errors,
     warnings,
+    issueGroups,
     layers,
   };
 }
@@ -327,64 +692,122 @@ export function getDownstreamSubgraph(
 }
 
 /**
- * Deterministic left-to-right layered DAG auto-layout for the React Flow canvas.
+ * Returns true if the node type executes as a remote CLI tool on a BYOS server.
+ * Local nodes, triggers, Webhook output, and built-in HTTP nodes return false.
  */
-export function computeAutoLayout(
+export function isServerRequiringNode(nodeType: string): boolean {
+  const plugin = getNodePlugin(nodeType);
+  const manifest = getNodeManifest(nodeType);
+  return Boolean(
+    plugin?.requiresServer === true &&
+      manifest?.executionKind !== 'local' &&
+      manifest?.executionKind !== 'builtin-http',
+  );
+}
+
+/**
+ * Propagates a workflow's default execution server selection onto server-requiring CLI nodes.
+ * - When `nextDefaultServerId` is set, all server-requiring CLI nodes receive it so changing the
+ *   workflow default server immediately updates the workflow's tool nodes.
+ * - When `nextDefaultServerId` is cleared to `null`, nodes that were bound to `previousDefaultServerId`
+ *   are reset to `null` while any distinct per-node overrides remain untouched.
+ * - Local, trigger, and built-in HTTP nodes always remain `serverId: null`.
+ */
+export function applyDefaultServerToWorkflowNodes(
+  nodes: WorkflowNodeInstance[],
+  nextDefaultServerId: string | null,
+  previousDefaultServerId: string | null = null,
+): WorkflowNodeInstance[] {
+  return nodes.map((node) => {
+    if (!isServerRequiringNode(node.data.type)) {
+      return node;
+    }
+    if (nextDefaultServerId) {
+      if (node.data.serverId === nextDefaultServerId) return node;
+      return {
+        ...node,
+        data: {
+          ...node.data,
+          serverId: nextDefaultServerId,
+        },
+      };
+    }
+    if (previousDefaultServerId && node.data.serverId === previousDefaultServerId) {
+      return {
+        ...node,
+        data: {
+          ...node.data,
+          serverId: null,
+        },
+      };
+    }
+    return node;
+  });
+}
+
+export interface NodeIssueSummary {
+  severity: 'blocking' | 'warning';
+  errors: string[];
+  warnings: string[];
+  /** Ordered list of messages belonging strictly to this node (errors first, then warnings). */
+  messages: string[];
+  /** Concise single-string summary scoped strictly to this node. */
+  tooltip: string;
+}
+
+/**
+ * Builds a per-node issue map strictly from node-scoped errors and warnings.
+ * Never copies workflow-wide grouped issue counts (e.g. "18 nodes have no server assigned")
+ * onto an individual node's indicator tooltip.
+ */
+export function buildPerNodeIssuesMap(
+  dagValidation: DagValidationResult | null | undefined,
+): Map<string, NodeIssueSummary> {
+  const map = new Map<string, NodeIssueSummary>();
+  if (!dagValidation) return map;
+
+  const ensureEntry = (nodeId: string, severity: 'blocking' | 'warning'): NodeIssueSummary => {
+    let entry = map.get(nodeId);
+    if (!entry) {
+      entry = { severity, errors: [], warnings: [], messages: [], tooltip: '' };
+      map.set(nodeId, entry);
+    } else if (severity === 'blocking') {
+      entry.severity = 'blocking';
+    }
+    return entry;
+  };
+
+  for (const err of dagValidation.errors) {
+    if (!err.nodeId) continue;
+    const entry = ensureEntry(err.nodeId, 'blocking');
+    if (!entry.errors.includes(err.message)) {
+      entry.errors.push(err.message);
+    }
+  }
+
+  for (const warn of dagValidation.warnings) {
+    if (!warn.nodeId) continue;
+    const entry = ensureEntry(warn.nodeId, 'warning');
+    if (!entry.warnings.includes(warn.message)) {
+      entry.warnings.push(warn.message);
+    }
+  }
+
+  for (const entry of map.values()) {
+    entry.messages = [...entry.errors, ...entry.warnings];
+    entry.tooltip = entry.messages.join(' · ');
+  }
+
+  return map;
+}
+
+/**
+ * Deterministic left-to-right single-strip layered DAG auto-layout backed by elkjs.
+ */
+export async function computeAutoLayout(
   nodes: WorkflowNodeInstance[],
   edges: WorkflowEdgeInstance[],
-): WorkflowNodeInstance[] {
-  const inDegree = new Map<string, number>();
-  const adj = new Map<string, string[]>();
-  for (const n of nodes) {
-    inDegree.set(n.id, 0);
-    adj.set(n.id, []);
-  }
-  for (const e of edges) {
-    if (adj.has(e.source) && inDegree.has(e.target)) {
-      adj.get(e.source)!.push(e.target);
-      inDegree.set(e.target, (inDegree.get(e.target) ?? 0) + 1);
-    }
-  }
-
-  const layers: string[][] = [];
-  const placed = new Set<string>();
-  let frontier = nodes.filter((n) => (inDegree.get(n.id) ?? 0) === 0).map((n) => n.id);
-
-  while (frontier.length > 0) {
-    layers.push(frontier);
-    frontier.forEach((id) => placed.add(id));
-    const next: string[] = [];
-    for (const id of frontier) {
-      for (const dst of adj.get(id) ?? []) {
-        const d = (inDegree.get(dst) ?? 1) - 1;
-        inDegree.set(dst, d);
-        if (d === 0) next.push(dst);
-      }
-    }
-    frontier = next;
-  }
-
-  // Append any remaining nodes (e.g. disconnected cycles) in a final column
-  const orphans = nodes.filter((n) => !placed.has(n.id)).map((n) => n.id);
-  if (orphans.length > 0) layers.push(orphans);
-
-  const COL_GAP = 270;
-  const ROW_GAP = 148;
-  const posMap = new Map<string, { x: number; y: number }>();
-
-  layers.forEach((col, colIdx) => {
-    const totalH = (col.length - 1) * ROW_GAP;
-    const startY = Math.max(40, 260 - totalH / 2);
-    col.forEach((id, rowIdx) => {
-      posMap.set(id, {
-        x: 40 + colIdx * COL_GAP,
-        y: Math.round(startY + rowIdx * ROW_GAP),
-      });
-    });
-  });
-
-  return nodes.map((n) => ({
-    ...n,
-    position: posMap.get(n.id) ?? n.position,
-  }));
+): Promise<WorkflowNodeInstance[]> {
+  const res = await computeLayeredLayout(nodes, edges);
+  return res.nodes;
 }

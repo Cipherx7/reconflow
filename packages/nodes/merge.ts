@@ -6,7 +6,7 @@ export const mergeManifest: NodeManifest = validateNodeManifest({
   description: 'Combines multiple branches, normalizes hosts and URLs, collapses duplicates, and records per-source discovery counts.',
   category: 'Utilities',
   legacyCategory: 'Transform',
-  riskClass: 'passive',
+  riskClass: 'none',
   binary: null,
   executionKind: 'local',
   manDocUrl: 'reconflow://docs/merge',

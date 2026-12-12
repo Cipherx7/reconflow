@@ -9,7 +9,7 @@ export const uroManifest: NodeManifest = validateNodeManifest({
   description: 'Declutters URL lists by collapsing redundant pagination, blog slugs, and static assets offline without sending HTTP requests.',
   category: 'Params',
   legacyCategory: 'Transform',
-  riskClass: 'passive',
+  riskClass: 'none',
   binary: 'uro',
   executionKind: 'cli',
   manDocUrl: 'https://github.com/s0md3v/uro',

@@ -6,7 +6,7 @@ export const filterManifest: NodeManifest = validateNodeManifest({
   description: 'Filter items by regex on any field, HTTP status code, CDN flag, technology stack, parameter class, or keyword list.',
   category: 'Utilities',
   legacyCategory: 'Transform',
-  riskClass: 'passive',
+  riskClass: 'none',
   binary: null,
   executionKind: 'local',
   manDocUrl: 'reconflow://docs/filter',

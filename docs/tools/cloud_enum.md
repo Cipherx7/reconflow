@@ -1,6 +1,6 @@
 # cloud_enum (`cloud_enum`)
 
-> **Category:** Cloud · **Risk:** Third-party (opt-in) · **Execution:** `cli` · **Binary:** `cloud_enum`
+> **Category:** Cloud · **Risk:** Third-party probe (opt-in) · **Execution:** `cli` · **Binary:** `cloud_enum`
 
 Third-party cloud storage and app endpoint name enumeration across AWS, Azure, and GCP (OFF by default; requires explicit confirmation).
 
@@ -15,6 +15,8 @@ Third-party cloud storage and app endpoint name enumeration across AWS, Azure, a
 - **Output item type:** `finding`
 - **Default rate limit:** 5
 - **Safety gate:** Off by default — requires explicit operator confirmation before querying third-party infrastructure.
+- **Base risk:** Third-party probe (opt-in)
+- **Options that raise risk:** None (risk does not change with options).
 - **Install notes:** Installed into /opt/cloud_enum with isolated virtualenv and wrapper /usr/local/bin/cloud_enum.
 
 ## Options

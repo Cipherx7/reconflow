@@ -10,6 +10,32 @@ export const theharvesterManifest: NodeManifest = validateNodeManifest({
   category: 'Sources',
   legacyCategory: 'Recon',
   riskClass: 'passive',
+  riskRules: [
+    {
+      optionKey: 'dnsLookup',
+      when: 'truthy',
+      raisesTo: 'active',
+      reason: 'DNS resolution (-n) is on',
+    },
+    {
+      optionKey: 'dnsBrute',
+      when: 'truthy',
+      raisesTo: 'active',
+      reason: 'DNS brute-force (-c) is on',
+    },
+    {
+      optionKey: 'virtualHost',
+      when: 'truthy',
+      raisesTo: 'active',
+      reason: 'Virtual host check (-v) is on',
+    },
+    {
+      optionKey: 'takeOver',
+      when: 'truthy',
+      raisesTo: 'active',
+      reason: 'Takeover check (-t) is on',
+    },
+  ],
   binary: 'theHarvester',
   executionKind: 'cli',
   manDocUrl: 'https://github.com/laramies/theHarvester',
@@ -66,6 +92,17 @@ export const theharvesterManifest: NodeManifest = validateNodeManifest({
       helpText: 'Enable active DNS lookup on discovered hosts.',
     },
     {
+      key: 'dnsBrute',
+      label: 'DNS brute-force (-c)',
+      group: 'Advanced',
+      type: 'bool',
+      flag: '-c',
+      flagMode: 'presence',
+      default: false,
+      riskClass: 'active-light',
+      helpText: 'Perform DNS brute-force on the target domain (raises risk to Active).',
+    },
+    {
       key: 'virtualHost',
       label: 'Virtual host check (-v)',
       group: 'Advanced',
@@ -74,7 +111,18 @@ export const theharvesterManifest: NodeManifest = validateNodeManifest({
       flagMode: 'presence',
       default: false,
       riskClass: 'active-light',
-      helpText: 'Verify hostnames via DNS resolution and virtual-host search.',
+      helpText: 'Verify hostnames via DNS resolution and virtual-host search (raises risk to Active).',
+    },
+    {
+      key: 'takeOver',
+      label: 'Takeover check (-t)',
+      group: 'Advanced',
+      type: 'bool',
+      flag: '-t',
+      flagMode: 'presence',
+      default: false,
+      riskClass: 'active-light',
+      helpText: 'Check discovered hosts for subdomain takeover fingerprints (raises risk to Active).',
     },
   ],
   requiredApiKeys: [],
@@ -108,7 +156,9 @@ export const theharvesterManifest: NodeManifest = validateNodeManifest({
       String(Number(cfg.limit ?? 200)),
     ];
     if (cfg.dnsLookup) args.push('-n');
+    if (cfg.dnsBrute) args.push('-c');
     if (cfg.virtualHost) args.push('-v');
+    if (cfg.takeOver) args.push('-t');
     return finalizeManifestCommand({
       manifest: theharvesterManifest,
       binary: 'theHarvester',

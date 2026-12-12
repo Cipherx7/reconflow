@@ -13,6 +13,8 @@ Passive subdomain and related domain discovery using public sources (crt.sh, Cer
 - **Verified on:** `2026-12-09` (version `v0.1.1`)
 - **Input item types:** `domain`, `host`
 - **Output item type:** `host`
+- **Base risk:** Passive
+- **Options that raise risk:** None (risk does not change with options).
 
 ## Options
 

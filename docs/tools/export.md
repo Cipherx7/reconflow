@@ -1,6 +1,6 @@
 # Export / Attack Surface Map (`export`)
 
-> **Category:** Utilities · **Risk:** Passive · **Execution:** `local`
+> **Category:** Utilities · **Risk:** None (local / control) · **Execution:** `local`
 
 Exports deduplicated results as JSON, CSV, plain text list per item type, or a Markdown Attack Surface Map report.
 
@@ -13,6 +13,8 @@ Exports deduplicated results as JSON, CSV, plain text list per item type, or a M
 - **Verified on:** `2026-12-09` (version `1.0.0`)
 - **Input item types:** `domain`, `host`, `url`, `endpoint`, `param`, `port`, `tech`, `finding`, `secret`, `screenshot`, `asn`
 - **Output item type:** _Sink / export node_
+- **Base risk:** None (local / control)
+- **Options that raise risk:** None (risk does not change with options).
 
 ## Options
 

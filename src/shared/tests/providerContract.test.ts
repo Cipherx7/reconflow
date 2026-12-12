@@ -18,13 +18,10 @@ function makeDefaultSettings(): WorkflowSettings {
     runTimeoutMin: 240,
     schedule: 'manual',
     schedulePinnedVersionId: null,
-    runRetentionMaxCount: 200,
-    runRetentionMaxDays: 90,
     notifyOnNew: true,
     notifyChannels: [],
     authorizedAckAt: new Date().toISOString(),
     authorizedAckBy: 'contract-test',
-    defaultServerId: null,
   };
 }
 

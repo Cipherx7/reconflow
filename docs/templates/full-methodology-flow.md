@@ -1,6 +1,6 @@
 # Full Methodology Flow (9 Stages)
 
-> **ID:** `full-methodology-flow` · **Version:** `undefined` · **Category:** Comprehensive · **Difficulty:** advanced · **Risk:** Third-party (opt-in) · **Est. Runtime:** undefined
+> **ID:** `full-methodology-flow` · **Version:** `undefined` · **Category:** Comprehensive · **Difficulty:** advanced · **Risk:** Third-party probe (opt-in) · **Est. Runtime:** undefined
 
 Complete 9-stage recon pipeline modeled on Deep Recon Methodology: Asset Discovery, Probing, Tech Stack, Endpoint Harvesting, Params & Classification, JS Archeology, Infrastructure Intel, Safe Checks, and ranked Attack Surface Map.
 

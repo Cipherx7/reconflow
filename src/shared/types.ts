@@ -1,8 +1,9 @@
 import type { ZodType } from 'zod';
 
-export type NodeCategory = 'Input' | 'Recon' | 'Scan' | 'Transform' | 'Output';
+export type NodeCategory = 'Trigger' | 'Input' | 'Recon' | 'Scan' | 'Transform' | 'Output';
 
 export type PaletteCategory =
+  | 'Triggers'
   | 'Input'
   | 'Sources'
   | 'Resolve and probe'
@@ -17,10 +18,11 @@ export type PaletteCategory =
   | 'Checks'
   | 'Utilities';
 
-export type NodeRiskClass = 'passive' | 'active-light' | 'third-party';
+export type NodeRiskClass = 'none' | 'passive' | 'active-light' | 'third-party';
 
 export type PortType =
   | 'any'
+  | 'trigger'
   | 'domains'
   | 'hosts'
   | 'urls'
@@ -38,6 +40,7 @@ export type PortType =
   | 'asns';
 
 export type ItemKind =
+  | 'trigger'
   | 'domain'
   | 'subdomain'
   | 'host'
@@ -60,6 +63,7 @@ export type ItemKind =
 export type FindingSeverity = 'info' | 'low' | 'medium' | 'high' | 'critical';
 
 export type ItemEnvelopeKind =
+  | 'trigger'
   | 'domain'
   | 'subdomain'
   | 'url'
@@ -263,6 +267,8 @@ export interface ReconNodePlugin<
   requiresServer: boolean;
   requiresSudo?: boolean;
   offByDefault?: boolean;
+  isTrigger?: boolean;
+  comingSoon?: boolean;
   configSchema: ZodType<Cfg>;
   defaultConfig: Cfg;
   fields: FieldDescriptor[];
@@ -300,9 +306,34 @@ export interface NotifyChannelConfig {
   endpointUrl: string;
 }
 
+export interface GlobalRetentionSettings {
+  maxRunsPerWorkflow: number;
+  maxRunAgeDays: number;
+}
+
+export interface RetentionDryRunResult {
+  runsToDelete: number;
+  versionsToDelete: number;
+}
+
+export interface SettingsMigrationReport {
+  migratedDefaultServerWorkflows: number;
+  migratedDefaultServerNodes: number;
+  migratedGlobalExclusionsWorkflows: number;
+  migratedRetentionWorkflows: number;
+  retentionOldValues: Array<{
+    workflowId: string;
+    workflowName: string;
+    maxCount: number;
+    maxDays: number;
+  }>;
+  chosenGlobalRetention: GlobalRetentionSettings;
+}
+
 export interface WorkflowSettings {
   scopeIn: string[];
   scopeOut: string[];
+  defaultServerId?: string | null;
   defaultRate: number;
   concurrencyPerServer: number;
   nodeTimeoutMin: number;
@@ -310,13 +341,10 @@ export interface WorkflowSettings {
   schedule: string; // 'manual' or 5-field cron string
   schedulePinnedVersionId?: string | null; // null = always run latest draft; string = run pinned versionId
   skipNextScheduledAt?: string | null; // ISO UTC timestamp of next scheduled occurrence to skip once
-  runRetentionMaxCount?: number; // default 200
-  runRetentionMaxDays?: number; // default 90
   notifyOnNew: boolean;
   notifyChannels: NotifyChannelConfig[];
   authorizedAckAt: string | null;
   authorizedAckBy: string | null;
-  defaultServerId: string | null;
   passiveOnly?: boolean;
 }
 
@@ -351,6 +379,18 @@ export interface WorkflowEdgeInstance {
   targetHandle?: string;
 }
 
+export interface StageGroup {
+  id: string;
+  label: string;
+  stageNumber?: number;
+  color: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  nodeIds?: string[];
+}
+
 export interface WorkflowGraph {
   id: string;
   workspaceId?: string;
@@ -367,16 +407,7 @@ export interface WorkflowGraph {
   scheduleCron?: string | null;
   sourceTemplateId?: string | null;
   sourceTemplateVersion?: string | number | null;
-  stageGroups?: Array<{
-    id: string;
-    label: string;
-    stageNumber?: number;
-    color: string;
-    x: number;
-    y: number;
-    width: number;
-    height: number;
-  }>;
+  stageGroups?: StageGroup[];
   createdAt?: string;
   updatedAt: string;
   archivedAt?: string | null;
@@ -629,6 +660,14 @@ export interface ServerRecord {
   installLogs?: ServerInstallLogEntry[];
 }
 
+export interface ServerSummary {
+  id: string;
+  name: string;
+  status?: ServerStatus;
+  tools?: Record<string, ToolVersionInfo>;
+  installedTools?: Record<string, ToolVersionInfo>;
+}
+
 export interface ServerHealthSummary {
   serverId: string;
   name: string;
@@ -742,7 +781,7 @@ export type WorkflowDisplayStatus =
   | 'completed'
   | 'needs-attention';
 
-export type RunTrigger = 'manual' | 'schedule' | 'api';
+export type RunTrigger = 'manual' | 'schedule' | 'webhook' | 'telegram' | 'whatsapp' | 'api';
 
 export interface RunCounts {
   subdomains: number;
@@ -814,6 +853,7 @@ export interface RunRecord {
   versionNumber?: number | null;
   status: WorkflowRunStatus;
   trigger?: RunTrigger;
+  triggerSourceId?: string | null;
   transportMode: 'mock' | 'ssh' | 'agent' | 'direct';
   startedAt: string;
   finishedAt: string | null;
@@ -968,6 +1008,7 @@ export interface TemplateStageGroup {
   y: number;
   width: number;
   height: number;
+  nodeIds?: string[];
 }
 
 export interface TemplateParameterSpec {

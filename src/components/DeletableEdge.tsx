@@ -7,10 +7,13 @@ import {
   type EdgeProps,
 } from '@xyflow/react';
 import { X } from 'lucide-react';
+import { buildRoundedOrthogonalSvgPath } from '../shared/layout';
 import { useReconStore } from '../store/useReconStore';
 
 export function DeletableEdge({
   id,
+  source,
+  target,
   sourceX,
   sourceY,
   targetX,
@@ -20,9 +23,14 @@ export function DeletableEdge({
   style,
   markerEnd,
   selected,
+  animated,
 }: EdgeProps) {
-  const edgeStyle = useReconStore((s) => s.edgeStyle);
   const deleteEdge = useReconStore((s) => s.deleteEdge);
+  const edgeStyle = useReconStore((s) => s.edgeStyle);
+  const edgeRoute = useReconStore((s) => s.edgeRoutes[id]);
+  const hoveredNodeId = useReconStore((s) => s.hoveredNodeId);
+  const selectedNodeId = useReconStore((s) => s.selectedNodeId);
+
   const [hovered, setHovered] = useState(false);
   const hideTimerRef = useRef<number | null>(null);
 
@@ -52,43 +60,89 @@ export function DeletableEdge({
     };
   }, []);
 
-  const [edgePath, labelX, labelY] =
-    edgeStyle === 'curved'
-      ? getBezierPath({
-          sourceX,
-          sourceY,
-          sourcePosition,
-          targetX,
-          targetY,
-          targetPosition,
-        })
-      : getSmoothStepPath({
-          sourceX,
-          sourceY,
-          sourcePosition,
-          targetX,
-          targetY,
-          targetPosition,
-          borderRadius: 8,
-        });
+  let edgePath: string;
+  let labelX: number;
+  let labelY: number;
+
+  if (edgeStyle === 'curved') {
+    const [p, lx, ly] = getBezierPath({
+      sourceX,
+      sourceY,
+      sourcePosition,
+      targetX,
+      targetY,
+      targetPosition,
+    });
+    edgePath = p;
+    labelX = lx;
+    labelY = ly;
+  } else if (edgeRoute && edgeRoute.points.length >= 2) {
+    const built = buildRoundedOrthogonalSvgPath(edgeRoute.points, 8);
+    edgePath = built.path;
+    labelX = built.labelX;
+    labelY = built.labelY;
+  } else {
+    const [p, lx, ly] = getSmoothStepPath({
+      sourceX,
+      sourceY,
+      sourcePosition,
+      targetX,
+      targetY,
+      targetPosition,
+      borderRadius: 8,
+    });
+    edgePath = p;
+    labelX = lx;
+    labelY = ly;
+  }
+
+  // Quiet-by-default edge emphasis: highlight edges connected to hovered/selected node in accent, dim rest to 0.15
+  const focusNodeId = hoveredNodeId ?? selectedNodeId;
+  const isConnectedToFocus = Boolean(focusNodeId && (source === focusNodeId || target === focusNodeId));
+  const isHighlighted = Boolean(hovered || selected || animated || isConnectedToFocus);
+  const isDimmed = Boolean(focusNodeId && !isHighlighted);
+
+  const strokeColor = isHighlighted
+    ? 'var(--rf-accent)'
+    : (style?.stroke as string | undefined) ?? 'var(--rf-edge, var(--rf-mut))';
+  const strokeWidth = isHighlighted ? 2 : 1.5;
+  const opacity = isHighlighted ? 1 : isDimmed ? 0.15 : 0.5;
 
   const showDelete = hovered || Boolean(selected);
 
   return (
     <>
-      <g onMouseEnter={handleEnter} onMouseLeave={handleLeave}>
+      <g
+        onMouseEnter={handleEnter}
+        onMouseLeave={handleLeave}
+        data-edge-style={edgeStyle}
+        data-edge-highlighted={isHighlighted ? 'true' : 'false'}
+        data-edge-dimmed={isDimmed ? 'true' : 'false'}
+      >
         <BaseEdge
           id={id}
           path={edgePath}
           markerEnd={markerEnd}
           style={{
             ...style,
-            ...(hovered
-              ? { stroke: 'var(--rf-accent)', strokeWidth: 2.2 }
-              : undefined),
+            stroke: strokeColor,
+            strokeWidth,
+            opacity,
+            vectorEffect: 'non-scaling-stroke',
+            transition: 'opacity 140ms ease, stroke 140ms ease, stroke-width 140ms ease',
           }}
           interactionWidth={24}
         />
+        {edgeStyle === 'straight' && edgeRoute?.trunkJunction && (
+          <circle
+            cx={edgeRoute.trunkJunction.x}
+            cy={edgeRoute.trunkJunction.y}
+            r={3}
+            fill={strokeColor}
+            opacity={opacity}
+            style={{ pointerEvents: 'none', transition: 'opacity 140ms ease, fill 140ms ease' }}
+          />
+        )}
       </g>
       {showDelete && (
         <EdgeLabelRenderer>

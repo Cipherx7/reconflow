@@ -22,8 +22,8 @@ function mkItem(kind: ItemKind, value: string, source = 'n1'): ReconItem {
 }
 
 describe('Node Manifest Registry & Part A1 Safety Policy', () => {
-  it('validates all 43 registered node manifests via Zod and verified provenance', () => {
-    assert.equal(ALL_NODE_MANIFESTS.length, 43);
+  it('validates all 48 registered node manifests (43 recon + 5 triggers) via Zod and verified provenance', () => {
+    assert.equal(ALL_NODE_MANIFESTS.length, 48);
     const seen = new Set<string>();
     for (const m of ALL_NODE_MANIFESTS) {
       assert.ok(!seen.has(m.id), `Duplicate manifest id: ${m.id}`);

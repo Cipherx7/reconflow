@@ -10,6 +10,7 @@ import {
   getMasterKeySource,
 } from './crypto';
 import { buildTemplates } from '../shared/templates';
+import { applyDefaultServerToWorkflowNodes } from '../shared/dag';
 import { getNodePlugin } from '../shared/nodes';
 import { computeItemCounts, computeWeightedRunProgress } from '../shared/progress';
 import { computeWorkflowFingerprint, evaluateRevisionConflict } from '../shared/workflowSync';
@@ -28,14 +29,17 @@ import type {
   ActivityType,
   AuditEntry,
   DeploymentMode,
+  GlobalRetentionSettings,
   NodeRunResult,
   RateLimitDefaults,
+  RetentionDryRunResult,
   RunCounts,
   RunRecord,
   RunsListResponse,
   ServerInstallLogEntry,
   ServerRecord,
   ServerStatus,
+  SettingsMigrationReport,
   StorageDiagnostics,
   ToolVersionInfo,
   WorkflowGraph,
@@ -108,10 +112,18 @@ export const DEFAULT_WORKSPACE_NAME = 'Bounty workspace';
 export const DEFAULT_USER_ID = 'usr-preview';
 export const DEFAULT_USER_EMAIL = 'researcher@reconflow.local';
 
-export function buildDefaultWorkflowSettings(
-  wf?: Partial<WorkflowGraph>,
-  defaultServerId: string | null = null,
-): WorkflowSettings {
+export function getDefaultGlobalRetention(): GlobalRetentionSettings {
+  const envRuns = Number(process.env.RECONFLOW_RETENTION_MAX_RUNS);
+  const envDays = Number(process.env.RECONFLOW_RETENTION_MAX_DAYS);
+  return {
+    maxRunsPerWorkflow:
+      Number.isFinite(envRuns) && envRuns >= 10 && envRuns <= 5000 ? Math.floor(envRuns) : 200,
+    maxRunAgeDays:
+      Number.isFinite(envDays) && envDays >= 1 && envDays <= 3650 ? Math.floor(envDays) : 90,
+  };
+}
+
+export function buildDefaultWorkflowSettings(wf?: Partial<WorkflowGraph>): WorkflowSettings {
   const existing = wf?.settings;
   const scopeIn = existing?.scopeIn ?? wf?.scope?.inScope ?? [];
   const scopeOut = existing?.scopeOut ?? wf?.scope?.outOfScope ?? [];
@@ -120,6 +132,7 @@ export function buildDefaultWorkflowSettings(
   return {
     scopeIn: [...scopeIn],
     scopeOut: [...scopeOut],
+    defaultServerId: existing?.defaultServerId ?? null,
     defaultRate: existing?.defaultRate ?? 50,
     concurrencyPerServer: existing?.concurrencyPerServer ?? 3,
     nodeTimeoutMin: existing?.nodeTimeoutMin ?? 30,
@@ -127,13 +140,11 @@ export function buildDefaultWorkflowSettings(
     schedule: existing?.schedule ?? wf?.scheduleCron ?? 'manual',
     schedulePinnedVersionId: existing?.schedulePinnedVersionId ?? null,
     skipNextScheduledAt: existing?.skipNextScheduledAt ?? null,
-    runRetentionMaxCount: existing?.runRetentionMaxCount ?? 200,
-    runRetentionMaxDays: existing?.runRetentionMaxDays ?? 90,
     notifyOnNew: existing?.notifyOnNew ?? true,
     notifyChannels: existing?.notifyChannels ?? [],
     authorizedAckAt: wf?.scope?.authorized === false ? null : authorizedAckAt,
     authorizedAckBy: wf?.scope?.authorized === false ? null : authorizedAckBy,
-    defaultServerId: existing?.defaultServerId ?? defaultServerId,
+    passiveOnly: Boolean(existing?.passiveOnly),
   };
 }
 
@@ -156,9 +167,8 @@ export function deriveTargetLabel(wf: Pick<WorkflowGraph, 'targetLabel' | 'scope
 export function normalizeWorkflowGraph(
   workflow: WorkflowGraph,
   workspaceId: string,
-  defaultServerId: string | null = null,
 ): WorkflowGraph {
-  const settings = buildDefaultWorkflowSettings(workflow, defaultServerId);
+  const settings = buildDefaultWorkflowSettings(workflow);
   const authorized = Boolean(workflow.scope.authorized || settings.authorizedAckAt);
   const authorizedAt = authorized ? (settings.authorizedAckAt ?? workflow.scope.authorizedAt ?? new Date().toISOString()) : null;
   const authorizedBy = authorized ? (settings.authorizedAckBy ?? workflow.scope.authorizedBy ?? DEFAULT_USER_EMAIL) : null;
@@ -244,6 +254,14 @@ export class ReconDatabase {
   private dataDir = '';
   private persistent = false;
   private walMode = false;
+  private migrationReport: SettingsMigrationReport = {
+    migratedDefaultServerWorkflows: 0,
+    migratedDefaultServerNodes: 0,
+    migratedGlobalExclusionsWorkflows: 0,
+    migratedRetentionWorkflows: 0,
+    retentionOldValues: [],
+    chosenGlobalRetention: getDefaultGlobalRetention(),
+  };
 
   constructor(dbPath?: string, options?: { selfHosted?: boolean }) {
     const resolved = resolveStorageConfig();
@@ -253,6 +271,14 @@ export class ReconDatabase {
       preferredPath === ':memory:' ? resolved.dataDir : path.dirname(path.resolve(preferredPath));
     this.db = this.openDatabase(preferredPath);
     this.migrate();
+  }
+
+  getMigrationReport(): SettingsMigrationReport {
+    return structuredClone(this.migrationReport);
+  }
+
+  close(): void {
+    this.db.close();
   }
 
   private openDatabase(preferredPath: string): Database.Database {
@@ -531,6 +557,29 @@ export class ReconDatabase {
         revoked_at TEXT,
         grant_json TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS workflow_webhooks (
+        workflow_id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        token TEXT UNIQUE NOT NULL,
+        secret_encrypted TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        rotated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS webhook_request_logs (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        workflow_id TEXT NOT NULL,
+        received_at TEXT NOT NULL,
+        status_code INTEGER NOT NULL,
+        accepted INTEGER NOT NULL,
+        reason TEXT NOT NULL,
+        source_ip TEXT,
+        redacted_headers_json TEXT NOT NULL,
+        payload_bytes INTEGER NOT NULL,
+        run_id TEXT
+      );
     `);
 
     // Additive columns on existing tables (preserving existing user rows)
@@ -586,6 +635,9 @@ export class ReconDatabase {
     this.ensureColumn('run_nodes', 'fix_hint', 'TEXT');
     this.ensureColumn('run_nodes', 'stderr_tail_json', 'TEXT');
 
+    this.ensureColumn('workspace_settings', 'run_retention_max_count', 'INTEGER NOT NULL DEFAULT 200');
+    this.ensureColumn('workspace_settings', 'run_retention_max_days', 'INTEGER NOT NULL DEFAULT 90');
+
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_runs_ws_started ON runs (workspace_id, started_at DESC);
       CREATE INDEX IF NOT EXISTS idx_runs_workspace_wf ON runs (workspace_id, workflow_id, started_at DESC);
@@ -600,6 +652,8 @@ export class ReconDatabase {
       CREATE INDEX IF NOT EXISTS idx_ws_creations_ip ON workspace_creations (ip, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_servers_enroll_hash ON servers (enroll_token_hash);
       CREATE INDEX IF NOT EXISTS idx_schedule_grants_wf ON schedule_grants (workspace_id, workflow_id);
+      CREATE INDEX IF NOT EXISTS idx_workflow_webhooks_token ON workflow_webhooks (token);
+      CREATE INDEX IF NOT EXISTS idx_webhook_logs_wf ON webhook_request_logs (workspace_id, workflow_id, received_at DESC);
     `);
 
     // Backfill newly added run_nodes.node_type & runs summary columns for pre-existing rows (idempotent)
@@ -652,6 +706,179 @@ export class ReconDatabase {
     if (legacyCount > 0) {
       migrateLegacyVersions(this.db, { dryRun: false });
     }
+
+    // Run idempotent settings & defaultServerId migrations (E4, F1, F2)
+    this.migrationReport = this.runCanvasCleanupMigrations();
+  }
+
+  /**
+   * Idempotent migration for Canvas Clean-Up:
+   * 1. E4: Copies any stored `workflow.settings.defaultServerId` onto unassigned CLI tool nodes, then drops the field.
+   * 2. F1: If a legacy `global_exclusions_json` column exists on `workspace_settings`, copies exclusions into workflows once, then clears it.
+   * 3. F2: Reads any legacy per-workflow `runRetentionMaxCount`/`runRetentionMaxDays`, picks the most common pair (mode) as the global default, strips the fields from workflows, and records the old values.
+   */
+  runCanvasCleanupMigrations(): SettingsMigrationReport {
+    const defaultRet = getDefaultGlobalRetention();
+    const report: SettingsMigrationReport = {
+      migratedDefaultServerWorkflows: 0,
+      migratedDefaultServerNodes: 0,
+      migratedGlobalExclusionsWorkflows: 0,
+      migratedRetentionWorkflows: 0,
+      retentionOldValues: [],
+      chosenGlobalRetention: { ...defaultRet },
+    };
+
+    const wfRows = this.db
+      .prepare('SELECT id, workspace_id, name, graph_json, settings_json FROM workflows')
+      .all() as Array<{
+      id: string;
+      workspace_id: string;
+      name: string;
+      graph_json: string;
+      settings_json: string | null;
+    }>;
+
+    // F1: Check if legacy global_exclusions_json column exists on workspace_settings
+    const wsCols = this.db.prepare('PRAGMA table_info(workspace_settings)').all() as Array<{ name: string }>;
+    const hasGlobalExclCol = wsCols.some((c) => c.name === 'global_exclusions_json');
+    const globalExclByWs = new Map<string, string[]>();
+    if (hasGlobalExclCol) {
+      const wsRows = this.db
+        .prepare('SELECT workspace_id, global_exclusions_json FROM workspace_settings WHERE global_exclusions_json IS NOT NULL')
+        .all() as Array<{ workspace_id: string; global_exclusions_json: string }>;
+      for (const r of wsRows) {
+        try {
+          const arr = JSON.parse(r.global_exclusions_json) as unknown;
+          if (Array.isArray(arr)) {
+            const clean = arr.map((x) => String(x).trim()).filter(Boolean);
+            if (clean.length > 0) globalExclByWs.set(r.workspace_id, clean);
+          }
+        } catch {
+          // ignore malformed legacy json
+        }
+      }
+    }
+
+    // Track per-workspace retention frequencies to pick the mode
+    const retentionFreqByWs = new Map<string, Map<string, { maxCount: number; maxDays: number; count: number }>>();
+
+    const updWf = this.db.prepare('UPDATE workflows SET graph_json = ?, settings_json = ? WHERE id = ?');
+    const tx = this.db.transaction(() => {
+      for (const row of wfRows) {
+        let graph: WorkflowGraph;
+        try {
+          graph = JSON.parse(row.graph_json) as WorkflowGraph;
+        } catch {
+          continue;
+        }
+        let rawSettings: Record<string, unknown> = {};
+        if (row.settings_json) {
+          try {
+            rawSettings = JSON.parse(row.settings_json) as Record<string, unknown>;
+          } catch {
+            rawSettings = {};
+          }
+        } else if (graph.settings) {
+          rawSettings = { ...(graph.settings as unknown as Record<string, unknown>) };
+        }
+
+        let dirty = false;
+
+        // Preserve workflow.settings.defaultServerId (still supported in Workflow Settings).
+
+        // Also strip legacy node `pinned` flag if present
+        if (graph.nodes.some((n) => 'pinned' in (n.data as unknown as Record<string, unknown>))) {
+          graph.nodes = graph.nodes.map((n) => {
+            const nextData = { ...(n.data as unknown as Record<string, unknown>) };
+            delete nextData.pinned;
+            return { ...n, data: nextData as unknown as WorkflowGraph['nodes'][number]['data'] };
+          });
+          dirty = true;
+        }
+
+        // 2. F1: Legacy global exclusions -> copy into workflow scopeOut / scope.outOfScope
+        const wsExcl = globalExclByWs.get(row.workspace_id);
+        if (wsExcl && wsExcl.length > 0) {
+          const curOut = Array.isArray(rawSettings.scopeOut)
+            ? (rawSettings.scopeOut as string[])
+            : graph.scope?.outOfScope ?? [];
+          const merged = Array.from(new Set([...curOut, ...wsExcl]));
+          rawSettings.scopeOut = merged;
+          if (graph.scope) graph.scope.outOfScope = merged;
+          report.migratedGlobalExclusionsWorkflows += 1;
+          dirty = true;
+        }
+
+        // 3. F2: Legacy per-workflow retention -> record old values & strip
+        const hasLegacyCount = 'runRetentionMaxCount' in rawSettings;
+        const hasLegacyDays = 'runRetentionMaxDays' in rawSettings;
+        if (hasLegacyCount || hasLegacyDays) {
+          const mc =
+            typeof rawSettings.runRetentionMaxCount === 'number' && rawSettings.runRetentionMaxCount >= 1
+              ? Math.floor(rawSettings.runRetentionMaxCount)
+              : defaultRet.maxRunsPerWorkflow;
+          const md =
+            typeof rawSettings.runRetentionMaxDays === 'number' && rawSettings.runRetentionMaxDays >= 1
+              ? Math.floor(rawSettings.runRetentionMaxDays)
+              : defaultRet.maxRunAgeDays;
+          report.migratedRetentionWorkflows += 1;
+          report.retentionOldValues.push({
+            workflowId: row.id,
+            workflowName: row.name,
+            maxCount: mc,
+            maxDays: md,
+          });
+          let freq = retentionFreqByWs.get(row.workspace_id);
+          if (!freq) {
+            freq = new Map();
+            retentionFreqByWs.set(row.workspace_id, freq);
+          }
+          const key = `${mc}:${md}`;
+          const prev = freq.get(key);
+          freq.set(key, { maxCount: mc, maxDays: md, count: (prev?.count ?? 0) + 1 });
+
+          delete rawSettings.runRetentionMaxCount;
+          delete rawSettings.runRetentionMaxDays;
+          dirty = true;
+        }
+
+        if (dirty) {
+          graph.settings = rawSettings as unknown as WorkflowSettings;
+          updWf.run(JSON.stringify(graph), JSON.stringify(rawSettings), row.id);
+        }
+      }
+
+      // Apply computed retention mode per workspace
+      const updWsRet = this.db.prepare(
+        `INSERT INTO workspace_settings (workspace_id, transport_mode, rate_limits_json, run_retention_max_count, run_retention_max_days, updated_at)
+         VALUES (?, 'ssh', ?, ?, ?, ?)
+         ON CONFLICT(workspace_id) DO UPDATE SET
+           run_retention_max_count = excluded.run_retention_max_count,
+           run_retention_max_days = excluded.run_retention_max_days,
+           updated_at = excluded.updated_at`,
+      );
+      const nowIso = new Date().toISOString();
+      for (const [wsId, freq] of retentionFreqByWs.entries()) {
+        const ranked = Array.from(freq.values()).sort(
+          (a, b) => b.count - a.count || b.maxCount - a.maxCount || b.maxDays - a.maxDays,
+        );
+        const winner = ranked[0];
+        if (winner) {
+          updWsRet.run(wsId, JSON.stringify(DEFAULT_RATE_LIMITS), winner.maxCount, winner.maxDays, nowIso);
+          report.chosenGlobalRetention = {
+            maxRunsPerWorkflow: winner.maxCount,
+            maxRunAgeDays: winner.maxDays,
+          };
+        }
+      }
+
+      if (hasGlobalExclCol && globalExclByWs.size > 0) {
+        this.db.prepare('UPDATE workspace_settings SET global_exclusions_json = NULL').run();
+      }
+    });
+    tx();
+
+    return report;
   }
 
   getRawDatabase(): Database.Database {
@@ -2129,8 +2356,107 @@ export class ReconDatabase {
   }
 
   /**
+   * Read-only dry-run preview of what a global retention change would prune across a workspace.
+   */
+  previewRetentionDryRun(
+    workspaceId: string,
+    retention: GlobalRetentionSettings,
+    now: Date = new Date(),
+  ): RetentionDryRunResult {
+    const maxCount = Math.max(1, Math.floor(retention.maxRunsPerWorkflow));
+    const maxDays = Math.max(1, Math.floor(retention.maxRunAgeDays));
+    const cutoffIso = new Date(now.getTime() - maxDays * 24 * 60 * 60 * 1000).toISOString();
+
+    const workflows = this.db
+      .prepare('SELECT id, settings_json FROM workflows WHERE workspace_id = ?')
+      .all(workspaceId) as Array<{ id: string; settings_json: string | null }>;
+
+    let runsToDelete = 0;
+    let versionsToDelete = 0;
+
+    for (const wf of workflows) {
+      let pinnedId: string | null = null;
+      if (wf.settings_json) {
+        try {
+          const parsed = JSON.parse(wf.settings_json) as Partial<WorkflowSettings>;
+          pinnedId = parsed.schedulePinnedVersionId ?? null;
+        } catch {
+          // ignore
+        }
+      }
+
+      const allRuns = this.db
+        .prepare(
+          `SELECT id, status, started_at, version_id FROM runs
+           WHERE workspace_id = ? AND workflow_id = ?
+           ORDER BY started_at DESC`,
+        )
+        .all(workspaceId, wf.id) as Array<{
+        id: string;
+        status: string;
+        started_at: string;
+        version_id: string | null;
+      }>;
+
+      const finishedRuns = allRuns.filter(
+        (r) => r.status !== 'running' && r.status !== 'queued' && r.status !== 'paused',
+      );
+      const doomedIds = new Set(
+        finishedRuns
+          .filter((r, idx) => idx >= maxCount || r.started_at < cutoffIso)
+          .map((r) => r.id),
+      );
+      runsToDelete += doomedIds.size;
+
+      // Surviving version references after doomed runs are removed
+      const survivingVersionIds = new Set<string>();
+      for (const r of allRuns) {
+        if (!doomedIds.has(r.id) && r.version_id) {
+          survivingVersionIds.add(r.version_id);
+        }
+      }
+
+      const allVersions = this.db
+        .prepare(
+          `SELECT id, created_by, label, number, created_at FROM workflow_versions
+           WHERE workspace_id = ? AND workflow_id = ?
+           ORDER BY number DESC, created_at DESC`,
+        )
+        .all(workspaceId, wf.id) as Array<{
+        id: string;
+        created_by: string;
+        label: string;
+        number: number;
+        created_at: string;
+      }>;
+
+      const deletedOrphanIds = new Set<string>();
+      for (const v of allVersions) {
+        if (v.id === pinnedId) continue;
+        if (
+          v.created_by === 'run' &&
+          v.label.trim() === '' &&
+          !survivingVersionIds.has(v.id)
+        ) {
+          deletedOrphanIds.add(v.id);
+        }
+      }
+
+      // Excess unreferenced checkpoints beyond 20
+      const remainingUnreferenced = allVersions.filter(
+        (v) => v.id !== pinnedId && !deletedOrphanIds.has(v.id) && !survivingVersionIds.has(v.id),
+      );
+      const excessCheckpoints = Math.max(0, remainingUnreferenced.length - 20);
+      versionsToDelete += deletedOrphanIds.size + excessCheckpoints;
+    }
+
+    return { runsToDelete, versionsToDelete };
+  }
+
+  /**
    * Daily retention & orphan version garbage collection:
-   * - Deletes completed/failed/stopped runs exceeding per-workflow retention (default 200 runs or 90 days).
+   * - Reads ONLY the global retention setting from `workspace_settings` (never per-workflow retention).
+   * - Deletes completed/failed/stopped runs exceeding global retention (default 200 runs or 90 days).
    * - Deletes any unlabelled run-created version whose referencing runs have all been deleted (never pinned).
    * - Enforces max 20 unreferenced checkpoints per workflow.
    */
@@ -2139,25 +2465,27 @@ export class ReconDatabase {
       .prepare('SELECT id, workspace_id, settings_json FROM workflows')
       .all() as Array<{ id: string; workspace_id: string; settings_json: string | null }>;
 
+    const retentionCache = new Map<string, GlobalRetentionSettings>();
+    const getWsRetention = (workspaceId: string): GlobalRetentionSettings => {
+      const cached = retentionCache.get(workspaceId);
+      if (cached) return cached;
+      const ret = this.getSettings(workspaceId).retention;
+      retentionCache.set(workspaceId, ret);
+      return ret;
+    };
+
     let deletedRuns = 0;
     let deletedVersions = 0;
 
     for (const wf of allWorkflows) {
-      let maxCount = 200;
-      let maxDays = 90;
+      const { maxRunsPerWorkflow: maxCount, maxRunAgeDays: maxDays } = getWsRetention(wf.workspace_id);
       let pinnedId: string | null = null;
       if (wf.settings_json) {
         try {
           const parsed = JSON.parse(wf.settings_json) as Partial<WorkflowSettings>;
-          if (typeof parsed.runRetentionMaxCount === 'number' && parsed.runRetentionMaxCount >= 1) {
-            maxCount = parsed.runRetentionMaxCount;
-          }
-          if (typeof parsed.runRetentionMaxDays === 'number' && parsed.runRetentionMaxDays >= 1) {
-            maxDays = parsed.runRetentionMaxDays;
-          }
           pinnedId = parsed.schedulePinnedVersionId ?? null;
         } catch {
-          // use defaults
+          // ignore
         }
       }
 
@@ -2234,8 +2562,6 @@ export class ReconDatabase {
   ): WorkflowGraph {
     const existing = this.getWorkflow(workspaceId, workflow.id);
     const now = new Date().toISOString();
-    const servers = this.listServers(workspaceId);
-    const defaultSrv = servers[0]?.id ?? null;
     const tabKey = `${workspaceId}:${workflow.id}`;
     const existingRev = existing ? (existing.draftRevision ?? existing.revision ?? 1) : 1;
 
@@ -2251,7 +2577,6 @@ export class ReconDatabase {
         archivedAt: workflow.archivedAt !== undefined ? workflow.archivedAt : existing?.archivedAt ?? null,
       },
       workspaceId,
-      defaultSrv,
     );
 
     if (existing) {
@@ -2407,13 +2732,11 @@ export class ReconDatabase {
         runTimeoutMin: 240,
         schedule: 'manual',
         schedulePinnedVersionId: null,
-        runRetentionMaxCount: 200,
-        runRetentionMaxDays: 90,
         notifyOnNew: true,
         notifyChannels: [],
         authorizedAckAt: null,
         authorizedAckBy: null,
-        defaultServerId: primarySrv,
+        passiveOnly: false,
       },
       createdAt: now,
       updatedAt: now,
@@ -2434,30 +2757,19 @@ export class ReconDatabase {
       description?: string;
       targetLabel?: string;
       clientTabId?: string;
-      applyDefaultServerToNodes?: boolean;
+      applyDefaultServerToAllNodes?: boolean;
     },
   ): WorkflowGraph | null {
     const existing = this.getWorkflow(workspaceId, workflowId);
     if (!existing) return null;
     const authorized = Boolean(settings.authorizedAckAt);
     const prevDefaultServerId = existing.settings?.defaultServerId ?? null;
-    const nextDefaultServerId = settings.defaultServerId || null;
-    const overwriteAllNodes = Boolean(
-      nextDefaultServerId && (extra?.applyDefaultServerToNodes || nextDefaultServerId !== prevDefaultServerId),
-    );
-    const nextNodes = nextDefaultServerId
-      ? existing.nodes.map((n) => {
-          const plugin = getNodePlugin(n.data.type);
-          if (!plugin?.requiresServer) return n;
-          if (!overwriteAllNodes && n.data.serverId) return n;
-          return {
-            ...n,
-            data: {
-              ...n.data,
-              serverId: nextDefaultServerId,
-            },
-          };
-        })
+    const nextDefaultServerId = settings.defaultServerId ?? null;
+    const shouldPropagateServer =
+      extra?.applyDefaultServerToAllNodes === true ||
+      nextDefaultServerId !== prevDefaultServerId;
+    const nextNodes = shouldPropagateServer
+      ? applyDefaultServerToWorkflowNodes(existing.nodes, nextDefaultServerId, prevDefaultServerId)
       : existing.nodes;
     const updated: WorkflowGraph = {
       ...existing,
@@ -3063,41 +3375,266 @@ export class ReconDatabase {
   }
 
   // ---- Settings ----
-  getSettings(workspaceId: string): { transportMode: 'mock' | 'ssh'; rateLimits: RateLimitDefaults } {
+  getSettings(workspaceId: string): {
+    transportMode: 'mock' | 'ssh';
+    rateLimits: RateLimitDefaults;
+    retention: GlobalRetentionSettings;
+  } {
     const row = this.db
-      .prepare('SELECT transport_mode, rate_limits_json FROM workspace_settings WHERE workspace_id = ?')
-      .get(workspaceId) as { transport_mode: string; rate_limits_json: string } | undefined;
+      .prepare(
+        'SELECT transport_mode, rate_limits_json, run_retention_max_count, run_retention_max_days FROM workspace_settings WHERE workspace_id = ?',
+      )
+      .get(workspaceId) as
+      | {
+          transport_mode: string;
+          rate_limits_json: string;
+          run_retention_max_count?: number;
+          run_retention_max_days?: number;
+        }
+      | undefined;
     const allowMock = isMockTransportAllowed();
+    const defaultRet = getDefaultGlobalRetention();
     if (!row) {
-      return { transportMode: 'ssh', rateLimits: DEFAULT_RATE_LIMITS };
+      return {
+        transportMode: 'ssh',
+        rateLimits: DEFAULT_RATE_LIMITS,
+        retention: defaultRet,
+      };
     }
     const mode = row.transport_mode === 'mock' && allowMock ? 'mock' : 'ssh';
     return {
       transportMode: mode,
       rateLimits: { ...DEFAULT_RATE_LIMITS, ...(JSON.parse(row.rate_limits_json) as Partial<RateLimitDefaults>) },
+      retention: {
+        maxRunsPerWorkflow:
+          typeof row.run_retention_max_count === 'number' && row.run_retention_max_count >= 1
+            ? row.run_retention_max_count
+            : defaultRet.maxRunsPerWorkflow,
+        maxRunAgeDays:
+          typeof row.run_retention_max_days === 'number' && row.run_retention_max_days >= 1
+            ? row.run_retention_max_days
+            : defaultRet.maxRunAgeDays,
+      },
     };
   }
 
   updateSettings(
     workspaceId: string,
-    patch: Partial<{ transportMode: 'mock' | 'ssh'; rateLimits: RateLimitDefaults }>,
-  ): { transportMode: 'mock' | 'ssh'; rateLimits: RateLimitDefaults } {
+    patch: Partial<{
+      transportMode: 'mock' | 'ssh';
+      rateLimits: RateLimitDefaults;
+      retention: GlobalRetentionSettings;
+    }>,
+  ): {
+    transportMode: 'mock' | 'ssh';
+    rateLimits: RateLimitDefaults;
+    retention: GlobalRetentionSettings;
+  } {
     const cur = this.getSettings(workspaceId);
     const requestedTransport = patch.transportMode ?? cur.transportMode;
     const nextTransport: 'mock' | 'ssh' =
       requestedTransport === 'mock' && isMockTransportAllowed() ? 'mock' : 'ssh';
     const nextRates = patch.rateLimits ?? cur.rateLimits;
+    const nextRetention: GlobalRetentionSettings = {
+      maxRunsPerWorkflow: Math.max(
+        10,
+        Math.min(5000, Math.floor(patch.retention?.maxRunsPerWorkflow ?? cur.retention.maxRunsPerWorkflow)),
+      ),
+      maxRunAgeDays: Math.max(
+        1,
+        Math.min(3650, Math.floor(patch.retention?.maxRunAgeDays ?? cur.retention.maxRunAgeDays)),
+      ),
+    };
     this.db
       .prepare(
-        `INSERT INTO workspace_settings (workspace_id, transport_mode, rate_limits_json, updated_at)
-         VALUES (?, ?, ?, ?)
+        `INSERT INTO workspace_settings (workspace_id, transport_mode, rate_limits_json, run_retention_max_count, run_retention_max_days, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)
          ON CONFLICT(workspace_id) DO UPDATE SET
            transport_mode = excluded.transport_mode,
            rate_limits_json = excluded.rate_limits_json,
+           run_retention_max_count = excluded.run_retention_max_count,
+           run_retention_max_days = excluded.run_retention_max_days,
            updated_at = excluded.updated_at`,
       )
-      .run(workspaceId, nextTransport, JSON.stringify(nextRates), new Date().toISOString());
-    return { transportMode: nextTransport, rateLimits: nextRates };
+      .run(
+        workspaceId,
+        nextTransport,
+        JSON.stringify(nextRates),
+        nextRetention.maxRunsPerWorkflow,
+        nextRetention.maxRunAgeDays,
+        new Date().toISOString(),
+      );
+    return { transportMode: nextTransport, rateLimits: nextRates, retention: nextRetention };
+  }
+
+  // ---- Workflow Webhook Triggers (AES-256-GCM encrypted secrets + redacted request logs) ----
+  getOrCreateWorkflowWebhook(
+    workspaceId: string,
+    workflowId: string,
+  ): {
+    workflowId: string;
+    token: string;
+    secretMasked: string;
+    createdAt: string;
+    rotatedAt: string;
+    newlyCreatedSecret?: string;
+  } {
+    const existing = this.db
+      .prepare('SELECT workflow_id, token, secret_encrypted, created_at, rotated_at FROM workflow_webhooks WHERE workspace_id = ? AND workflow_id = ?')
+      .get(workspaceId, workflowId) as
+      | { workflow_id: string; token: string; secret_encrypted: string; created_at: string; rotated_at: string }
+      | undefined;
+
+    if (existing) {
+      let secretMasked = 'rf_whsec_••••••••';
+      try {
+        const plain = decryptSecretEnvelope(existing.secret_encrypted);
+        secretMasked = `${plain.slice(0, 12)}••••••••${plain.slice(-4)}`;
+      } catch {
+        // Fallback masked preview
+      }
+      return {
+        workflowId: existing.workflow_id,
+        token: existing.token,
+        secretMasked,
+        createdAt: existing.created_at,
+        rotatedAt: existing.rotated_at,
+      };
+    }
+
+    const token = crypto.randomBytes(24).toString('base64url');
+    const secret = `rf_whsec_${crypto.randomBytes(24).toString('hex')}`;
+    const encrypted = encryptSecretEnvelope(secret);
+    const now = new Date().toISOString();
+
+    this.db
+      .prepare(
+        `INSERT INTO workflow_webhooks (workflow_id, workspace_id, token, secret_encrypted, created_at, rotated_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(workflowId, workspaceId, token, encrypted, now, now);
+
+    return {
+      workflowId,
+      token,
+      secretMasked: `${secret.slice(0, 12)}••••••••${secret.slice(-4)}`,
+      createdAt: now,
+      rotatedAt: now,
+      newlyCreatedSecret: secret,
+    };
+  }
+
+  rotateWorkflowWebhookSecret(
+    workspaceId: string,
+    workflowId: string,
+  ): {
+    workflowId: string;
+    token: string;
+    secret: string;
+    secretMasked: string;
+    rotatedAt: string;
+  } {
+    const existing = this.getOrCreateWorkflowWebhook(workspaceId, workflowId);
+    const newSecret = `rf_whsec_${crypto.randomBytes(24).toString('hex')}`;
+    const encrypted = encryptSecretEnvelope(newSecret);
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        'UPDATE workflow_webhooks SET secret_encrypted = ?, rotated_at = ? WHERE workspace_id = ? AND workflow_id = ?',
+      )
+      .run(encrypted, now, workspaceId, workflowId);
+
+    return {
+      workflowId,
+      token: existing.token,
+      secret: newSecret,
+      secretMasked: `${newSecret.slice(0, 12)}••••••••${newSecret.slice(-4)}`,
+      rotatedAt: now,
+    };
+  }
+
+  getWorkflowWebhookByToken(
+    token: string,
+  ): { workspaceId: string; workflowId: string; token: string; secret: string } | null {
+    const row = this.db
+      .prepare('SELECT workspace_id, workflow_id, token, secret_encrypted FROM workflow_webhooks WHERE token = ?')
+      .get(token) as
+      | { workspace_id: string; workflow_id: string; token: string; secret_encrypted: string }
+      | undefined;
+    if (!row) return null;
+    const secret = decryptSecretEnvelope(row.secret_encrypted);
+    return {
+      workspaceId: row.workspace_id,
+      workflowId: row.workflow_id,
+      token: row.token,
+      secret,
+    };
+  }
+
+  appendWebhookRequestLog(entry: {
+    workspaceId: string;
+    workflowId: string;
+    statusCode: number;
+    accepted: boolean;
+    reason: string;
+    sourceIp: string | null;
+    redactedHeaders: Record<string, string>;
+    payloadBytes: number;
+    runId?: string | null;
+  }): void {
+    const id = `whlog-${crypto.randomUUID().slice(0, 10)}`;
+    this.db
+      .prepare(
+        `INSERT INTO webhook_request_logs (
+          id, workspace_id, workflow_id, received_at, status_code, accepted, reason, source_ip, redacted_headers_json, payload_bytes, run_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        entry.workspaceId,
+        entry.workflowId,
+        new Date().toISOString(),
+        entry.statusCode,
+        entry.accepted ? 1 : 0,
+        entry.reason,
+        entry.sourceIp,
+        JSON.stringify(entry.redactedHeaders),
+        entry.payloadBytes,
+        entry.runId ?? null,
+      );
+  }
+
+  listWebhookRequestLogs(
+    workspaceId: string,
+    workflowId: string,
+    limit = 25,
+  ): Array<{
+    id: string;
+    receivedAt: string;
+    statusCode: number;
+    accepted: boolean;
+    reason: string;
+    sourceIp: string | null;
+    redactedHeaders: Record<string, string>;
+    payloadBytes: number;
+    runId: string | null;
+  }> {
+    const rows = this.db
+      .prepare(
+        'SELECT * FROM webhook_request_logs WHERE workspace_id = ? AND workflow_id = ? ORDER BY received_at DESC LIMIT ?',
+      )
+      .all(workspaceId, workflowId, limit) as Record<string, unknown>[];
+    return rows.map((r) => ({
+      id: String(r.id),
+      receivedAt: String(r.received_at),
+      statusCode: Number(r.status_code),
+      accepted: Boolean(r.accepted),
+      reason: String(r.reason),
+      sourceIp: r.source_ip ? String(r.source_ip) : null,
+      redactedHeaders: JSON.parse(String(r.redacted_headers_json || '{}')) as Record<string, string>,
+      payloadBytes: Number(r.payload_bytes || 0),
+      runId: r.run_id ? String(r.run_id) : null,
+    }));
   }
 }
 

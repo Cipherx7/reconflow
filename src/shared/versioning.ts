@@ -194,15 +194,13 @@ export function buildCanonicalVersionPayload(wf: WorkflowGraph): Record<string, 
     runTimeoutMin: s?.runTimeoutMin ?? 240,
     schedule: s?.schedule ?? 'manual',
     schedulePinnedVersionId: s?.schedulePinnedVersionId ?? null,
-    runRetentionMaxCount: s?.runRetentionMaxCount ?? 200,
-    runRetentionMaxDays: s?.runRetentionMaxDays ?? 90,
+    passiveOnly: Boolean(s?.passiveOnly),
     notifyOnNew: s?.notifyOnNew ?? true,
     notifyChannels: (s?.notifyChannels ?? []).map((c) => ({
       type: c.type,
       enabled: c.enabled,
       endpointUrl: c.endpointUrl,
     })),
-    defaultServerId: s?.defaultServerId ?? null,
   };
 
   return {
@@ -263,11 +261,9 @@ const SETTING_LABELS: Record<string, string> = {
   runTimeoutMin: 'run timeout',
   schedule: 'schedule',
   schedulePinnedVersionId: 'schedule pin',
-  runRetentionMaxCount: 'run retention count',
-  runRetentionMaxDays: 'run retention days',
+  passiveOnly: 'passive-only mode',
   notifyOnNew: 'new-finding alerts',
   notifyChannels: 'notification channels',
-  defaultServerId: 'default server',
 };
 
 function edgeKey(e: WorkflowEdgeInstance): string {

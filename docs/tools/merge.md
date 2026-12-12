@@ -1,6 +1,6 @@
 # Merge / Dedupe (`merge`)
 
-> **Category:** Utilities · **Risk:** Passive · **Execution:** `local`
+> **Category:** Utilities · **Risk:** None (local / control) · **Execution:** `local`
 
 Combines multiple branches, normalizes hosts and URLs, collapses duplicates, and records per-source discovery counts.
 
@@ -13,6 +13,8 @@ Combines multiple branches, normalizes hosts and URLs, collapses duplicates, and
 - **Verified on:** `2026-12-09` (version `1.0.0`)
 - **Input item types:** `domain`, `host`, `url`, `endpoint`, `param`, `port`, `tech`, `finding`, `secret`, `screenshot`, `asn`
 - **Output item type:** `host`
+- **Base risk:** None (local / control)
+- **Options that raise risk:** None (risk does not change with options).
 
 ## Options
 

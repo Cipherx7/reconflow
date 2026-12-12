@@ -13,6 +13,8 @@ Black Lantern Security modular OSINT & subdomain discovery engine supporting str
 - **Verified on:** `2026-12-09` (version `2.x`)
 - **Input item types:** `domain`, `host`
 - **Output item type:** `host`
+- **Base risk:** Passive
+- **Options that raise risk:** `requirePassive` → **Active** (Passive-only flag (-rf passive) is off)
 
 ## Options
 

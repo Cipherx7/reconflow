@@ -27,7 +27,7 @@ export const gfManifest: NodeManifest = validateNodeManifest({
   description: 'Offline regex classifier grouping parameterized URLs by vulnerability class (ssrf, redirect, idor, lfi, etc.) — classification only, never sends payloads.',
   category: 'Params',
   legacyCategory: 'Transform',
-  riskClass: 'passive',
+  riskClass: 'none',
   binary: 'gf',
   executionKind: 'cli',
   manDocUrl: 'https://github.com/tomnomnom/gf',

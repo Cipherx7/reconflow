@@ -16,6 +16,15 @@ export const nucleiManifest: NodeManifest = validateNodeManifest({
   category: 'Checks',
   legacyCategory: 'Scan',
   riskClass: 'active-light',
+  riskRules: [
+    {
+      optionKey: 'safeMode',
+      when: 'falsy',
+      raisesTo: 'active',
+      dangerOverride: true,
+      reason: 'Safe mode is off — requires explicit confirmation',
+    },
+  ],
   binary: 'nuclei',
   executionKind: 'cli',
   manDocUrl: 'https://docs.projectdiscovery.io/tools/nuclei/overview',

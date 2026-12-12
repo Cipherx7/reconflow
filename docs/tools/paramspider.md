@@ -13,6 +13,8 @@ Mines parameterized URLs from Wayback Machine archives without touching target s
 - **Verified on:** `2026-12-09` (version `1.x`)
 - **Input item types:** `domain`, `host`
 - **Output item type:** `param`
+- **Base risk:** Passive
+- **Options that raise risk:** None (risk does not change with options).
 
 ## Options
 

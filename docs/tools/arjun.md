@@ -1,6 +1,6 @@
 # Arjun (`arjun`)
 
-> **Category:** Params · **Risk:** Active-light · **Execution:** `cli` · **Binary:** `arjun`
+> **Category:** Params · **Risk:** Active · **Execution:** `cli` · **Binary:** `arjun`
 
 Discovers hidden HTTP query/body parameters on in-scope endpoints with strict rate and wordlist caps.
 
@@ -14,6 +14,8 @@ Discovers hidden HTTP query/body parameters on in-scope endpoints with strict ra
 - **Input item types:** `url`, `endpoint`
 - **Output item type:** `param`
 - **Default rate limit:** 10 (hard cap: 50)
+- **Base risk:** Active
+- **Options that raise risk:** None (risk does not change with options).
 
 ## Options
 

@@ -1,6 +1,6 @@
 # dnsrecon (`dnsrecon`)
 
-> **Category:** Resolve and probe · **Risk:** Active-light · **Execution:** `cli` · **Binary:** `dnsrecon`
+> **Category:** Resolve and probe · **Risk:** Active · **Execution:** `cli` · **Binary:** `dnsrecon`
 
 DNS enumeration supporting standard records (std), zone transfers (axfr), wordlist brute (brt), and in-scope reverse lookup (rvl).
 
@@ -14,6 +14,8 @@ DNS enumeration supporting standard records (std), zone transfers (axfr), wordli
 - **Input item types:** `domain`, `host`, `asn`
 - **Output item type:** `host`
 - **Default rate limit:** 8
+- **Base risk:** Active
+- **Options that raise risk:** None (risk does not change with options).
 
 ## Options
 

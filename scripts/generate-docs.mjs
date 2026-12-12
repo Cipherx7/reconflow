@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { ALL_NODE_MANIFESTS } from '../packages/nodes/registry.ts';
 import { PALETTE_CATEGORIES } from '../packages/nodes/schema.ts';
 import { BUILTIN_TEMPLATE_FILES } from '../src/shared/templates.ts';
+import { OPEN_SOURCE_CREDITS } from '../src/shared/canvasConfig.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -26,9 +27,10 @@ fs.mkdirSync(TOOLS_DIR, { recursive: true });
 fs.mkdirSync(TEMPLATES_DIR, { recursive: true });
 
 function riskBadgeText(risk) {
+  if (risk === 'none') return 'None (local / control)';
   if (risk === 'passive') return 'Passive';
-  if (risk === 'active-light') return 'Active-light';
-  return 'Third-party (opt-in)';
+  if (risk === 'active-light' || risk === 'active') return 'Active';
+  return 'Third-party probe (opt-in)';
 }
 
 function escapeCell(val) {
@@ -66,6 +68,16 @@ function renderToolDoc(m) {
   }
   if (m.offByDefault) {
     lines.push('- **Safety gate:** Off by default — requires explicit operator confirmation before querying third-party infrastructure.');
+  }
+  lines.push(`- **Base risk:** ${riskBadgeText(m.riskClass)}`);
+  if (m.riskRules && m.riskRules.length > 0) {
+    lines.push(
+      `- **Options that raise risk:** ${m.riskRules
+        .map((r) => `\`${r.optionKey}\` → **${r.dangerOverride ? 'Unsafe warning override' : riskBadgeText(r.raisesTo)}** (${r.reason})`)
+        .join('; ')}`,
+    );
+  } else {
+    lines.push('- **Options that raise risk:** None (risk does not change with options).');
   }
   if (m.provenance.notes) {
     lines.push(`- **Install notes:** ${m.provenance.notes}`);
@@ -229,6 +241,27 @@ export const GENERATED_CATALOG = ${JSON.stringify(catalogPayload, null, 2)} as c
 `;
 fs.writeFileSync(LANDING_CATALOG_FILE, tsOut, 'utf8');
 
+// 5. Write /docs/OPEN_SOURCE_CREDITS.md
+const creditsLines = [
+  '# Open-Source Credits',
+  '',
+  'ReconFlow is built on the following open-source libraries. Attribution is maintained here and in **Settings → About → Open-source credits**.',
+  '',
+  '| Library | License | Purpose | Notes |',
+  '| --- | --- | --- | --- |',
+];
+for (const lib of OPEN_SOURCE_CREDITS) {
+  creditsLines.push(
+    `| [${escapeCell(lib.name)}](${lib.url}) | ${escapeCell(lib.license)} | ${escapeCell(lib.purpose)} | ${escapeCell(lib.note ?? '—')} |`,
+  );
+}
+creditsLines.push(
+  '',
+  '> **Note on React Flow (`@xyflow/react`):** React Flow is licensed under the MIT license. The maintainers ask commercial products that hide the canvas attribution badge to support the project with a [React Flow Pro subscription](https://reactflow.dev/pro).',
+  '',
+);
+fs.writeFileSync(path.join(DOCS_DIR, 'OPEN_SOURCE_CREDITS.md'), creditsLines.join('\n'), 'utf8');
+
 console.log(
-  `Generated ${ALL_NODE_MANIFESTS.length} tool docs, ${BUILTIN_TEMPLATE_FILES.length} template docs, docs/README.md, and apps/landing/src/generatedCatalog.ts.`,
+  `Generated ${ALL_NODE_MANIFESTS.length} tool docs, ${BUILTIN_TEMPLATE_FILES.length} template docs, docs/README.md, docs/OPEN_SOURCE_CREDITS.md, and apps/landing/src/generatedCatalog.ts.`,
 );

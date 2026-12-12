@@ -6,7 +6,7 @@ export const webhookManifest: NodeManifest = validateNodeManifest({
   description: 'Delivers summary alerts of new recon discoveries to Discord, Slack, Telegram, or a custom HTTPS webhook.',
   category: 'Utilities',
   legacyCategory: 'Output',
-  riskClass: 'passive',
+  riskClass: 'none',
   binary: null,
   executionKind: 'local',
   manDocUrl: 'reconflow://docs/webhook',

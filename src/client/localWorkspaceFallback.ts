@@ -47,6 +47,7 @@ export function createDefaultWorkflowSettings(targetLabel = ''): WorkflowSetting
   return {
     scopeIn,
     scopeOut: [],
+    defaultServerId: null,
     defaultRate: 50,
     concurrencyPerServer: 3,
     nodeTimeoutMin: 30,
@@ -56,7 +57,7 @@ export function createDefaultWorkflowSettings(targetLabel = ''): WorkflowSetting
     notifyChannels: [],
     authorizedAckAt: null,
     authorizedAckBy: null,
-    defaultServerId: null,
+    passiveOnly: false,
   };
 }
 

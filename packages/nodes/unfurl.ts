@@ -10,7 +10,7 @@ export const unfurlManifest: NodeManifest = validateNodeManifest({
   description: 'Extracts unique domains, paths, query parameter keys, or key-value pairs from URL streams offline.',
   category: 'Params',
   legacyCategory: 'Transform',
-  riskClass: 'passive',
+  riskClass: 'none',
   binary: 'unfurl',
   executionKind: 'cli',
   manDocUrl: 'https://github.com/tomnomnom/unfurl',

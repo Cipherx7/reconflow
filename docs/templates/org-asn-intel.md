@@ -1,6 +1,6 @@
 # Organisation & ASN Intel
 
-> **ID:** `org-asn-intel` · **Version:** `undefined` · **Category:** Infrastructure · **Difficulty:** advanced · **Risk:** Third-party (opt-in) · **Est. Runtime:** undefined
+> **ID:** `org-asn-intel` · **Version:** `undefined` · **Category:** Infrastructure · **Difficulty:** advanced · **Risk:** Third-party probe (opt-in) · **Est. Runtime:** undefined
 
 Map infrastructure ownership via Amass Intel (ASN/WHOIS), DNSRecon, theHarvester, DNSX, Naabu (top-100 ports), and Nmap service identification (safe scripts only).
 

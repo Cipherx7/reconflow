@@ -14,6 +14,8 @@ Fast passive subdomain enumeration using public certificate and OSINT sources.
 - **Input item types:** `domain`, `host`
 - **Output item type:** `host`
 - **Default rate limit:** 50 (hard cap: 500)
+- **Base risk:** Passive
+- **Options that raise risk:** `activeResolve` → **Active** (Active resolve is on)
 
 ## API Keys
 

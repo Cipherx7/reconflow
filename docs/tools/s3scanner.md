@@ -1,6 +1,6 @@
 # S3Scanner (Read-only) (`s3scanner`)
 
-> **Category:** Cloud · **Risk:** Third-party (opt-in) · **Execution:** `cli` · **Binary:** `s3scanner`
+> **Category:** Cloud · **Risk:** Third-party probe (opt-in) · **Execution:** `cli` · **Binary:** `s3scanner`
 
 Read-only check for existence and ACL posture of S3-compatible bucket names (OFF by default; NEVER enumerates/dumps/writes objects).
 
@@ -15,6 +15,8 @@ Read-only check for existence and ACL posture of S3-compatible bucket names (OFF
 - **Output item type:** `finding`
 - **Default rate limit:** 4
 - **Safety gate:** Off by default — requires explicit operator confirmation before querying third-party infrastructure.
+- **Base risk:** Third-party probe (opt-in)
+- **Options that raise risk:** None (risk does not change with options).
 
 ## Options
 

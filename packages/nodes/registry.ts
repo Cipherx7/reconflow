@@ -7,6 +7,13 @@ import {
 import { CANONICAL_TO_PORT_TYPE } from './edgeValidator';
 import type { NodeManifest, RequiredApiKeySpec } from './schema';
 
+// Part 14 Trigger manifests
+import { triggerManualManifest } from './trigger_manual';
+import { triggerScheduleManifest } from './trigger_schedule';
+import { triggerWebhookManifest } from './trigger_webhook';
+import { triggerTelegramManifest } from './trigger_telegram';
+import { triggerWhatsappManifest } from './trigger_whatsapp';
+
 // Existing 16 node manifests
 import { targetManifest } from './target';
 import { scopeGuardManifest } from './scope_guard';
@@ -55,6 +62,12 @@ import { cloudEnumManifest } from './cloud_enum';
 import { s3scannerManifest } from './s3scanner';
 
 export const ALL_NODE_MANIFESTS: NodeManifest[] = [
+  // Triggers (first in palette)
+  triggerManualManifest,
+  triggerScheduleManifest,
+  triggerWebhookManifest,
+  triggerTelegramManifest,
+  triggerWhatsappManifest,
   // Input
   targetManifest,
   // Sources
@@ -180,6 +193,9 @@ export const WORKSPACE_API_KEY_CATALOG: RequiredApiKeySpec[] = (() => {
 
 function deriveInputPorts(manifest: NodeManifest): PortSpec[] {
   if (manifest.inputTypes.length === 0) return [];
+  if (manifest.id === 'target') {
+    return [{ id: 'in', label: 'trigger', type: 'trigger', multiple: true }];
+  }
   if (manifest.inputTypes.length >= 6 || manifest.executionKind === 'local') {
     return [{ id: 'in', label: 'Items', type: 'any', multiple: true }];
   }
@@ -196,6 +212,9 @@ function deriveInputPorts(manifest: NodeManifest): PortSpec[] {
 
 function deriveOutputPorts(manifest: NodeManifest): PortSpec[] {
   if (!manifest.outputItemType) return [];
+  if (manifest.isTrigger || manifest.outputItemType === 'trigger') {
+    return [{ id: 'out', label: 'trigger', type: 'trigger' }];
+  }
   if (manifest.executionKind === 'local' && manifest.id !== 'target') {
     return [{ id: 'out', label: 'Items', type: 'any' }];
   }
@@ -218,6 +237,8 @@ export function manifestToReconPlugin(manifest: NodeManifest): ReconNodePlugin<R
     paletteCategory: manifest.category,
     riskClass: manifest.riskClass,
     executionKind: manifest.executionKind,
+    isTrigger: manifest.isTrigger,
+    comingSoon: manifest.comingSoon,
     label: manifest.label,
     description: manifest.description,
     docs: {

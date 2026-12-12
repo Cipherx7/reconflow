@@ -1,6 +1,6 @@
 # Nmap (Safe Recon) (`nmap`)
 
-> **Category:** Ports · **Risk:** Active-light · **Execution:** `cli` · **Binary:** `nmap`
+> **Category:** Ports · **Risk:** Active · **Execution:** `cli` · **Binary:** `nmap`
 
 Service version and safe-script banner fingerprinting via Nmap XML parser (safe profiles only; zero vuln/exploit/brute/dos scripts).
 
@@ -15,6 +15,8 @@ Service version and safe-script banner fingerprinting via Nmap XML parser (safe 
 - **Output item type:** `port`
 - **Default rate limit:** 100
 - **Privileges:** Requires `sudo` / `CAP_NET_RAW` on the recon server for SYN/OS detection; falls back to TCP connect if unprivileged.
+- **Base risk:** Active
+- **Options that raise risk:** None (risk does not change with options).
 - **Install notes:** Installed via system package manager (requires sudo/root on recon server).
 
 ## Options

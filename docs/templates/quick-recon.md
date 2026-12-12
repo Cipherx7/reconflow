@@ -1,6 +1,6 @@
 # Quick Recon
 
-> **ID:** `quick-recon` · **Version:** `undefined` · **Category:** Starter · **Difficulty:** beginner · **Risk:** Third-party (opt-in) · **Est. Runtime:** undefined
+> **ID:** `quick-recon` · **Version:** `undefined` · **Category:** Starter · **Difficulty:** beginner · **Risk:** Third-party probe (opt-in) · **Est. Runtime:** undefined
 
 Fast first-pass asset discovery and live web probing: subfinder + crt.sh merged, probed with httpx, and exported as an Attack Surface Map.
 

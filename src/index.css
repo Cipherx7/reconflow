@@ -2,24 +2,27 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 :root {
-  --rf-bg: #f3f5f7;
+  --rf-bg: #f4f6f9;
   --rf-panel: #ffffff;
-  --rf-panel2: #eaeef2;
-  --rf-line: #d5dbe2;
-  --rf-fg: #16202a;
-  --rf-mut: #5d6b79;
-  --rf-accent: #1f6fb2;
+  --rf-panel2: #e9eef4;
+  --rf-line: #cfd7e0;
+  --rf-fg: #131c26;
+  --rf-mut: #4a5968;
+  --rf-edge: #5d6f82;
+  --rf-accent: #1864a8;
   --rf-accent-fg: #ffffff;
-  --rf-ok: #1c8a4a;
-  --rf-warn: #a86a00;
-  --rf-bad: #c0392b;
-  --grid-dot: #b7c2cd;
+  --rf-ok: #157a40;
+  --rf-warn: #945c00;
+  --rf-bad: #b83226;
+  --grid-dot: #b4c0cc;
   --grid: var(--grid-dot);
   --rf-grid: var(--grid-dot);
   --rf-code: #0f1820;
   --rf-code-fg: #cfe3f1;
+  --rf-minimap-mask: rgba(226, 232, 240, 0.62);
   --rf-sans: 'IBM Plex Sans', system-ui, -apple-system, 'Segoe UI', sans-serif;
   --rf-mono: 'IBM Plex Mono', ui-monospace, Menlo, Consolas, monospace;
+  color-scheme: light;
 }
 
 .dark,
@@ -29,7 +32,8 @@
   --rf-panel2: #18232d;
   --rf-line: #25333f;
   --rf-fg: #dbe6ee;
-  --rf-mut: #8396a5;
+  --rf-mut: #8a9eae;
+  --rf-edge: #7c93a8;
   --rf-accent: #5aaee8;
   --rf-accent-fg: #06121b;
   --rf-ok: #4cc380;
@@ -40,6 +44,7 @@
   --rf-grid: var(--grid-dot);
   --rf-code: #070c11;
   --rf-code-fg: #bcd3e3;
+  --rf-minimap-mask: rgba(12, 18, 24, 0.62);
   color-scheme: dark;
 }
 
@@ -73,7 +78,7 @@ html, body, #root {
   --xy-background-color: var(--rf-bg);
   --xy-background-pattern-dots-color-default: var(--grid-dot);
   --xy-minimap-background-color: var(--rf-panel);
-  --xy-minimap-mask-background-color: rgba(12, 18, 24, 0.55);
+  --xy-minimap-mask-background-color: var(--rf-minimap-mask);
   --xy-attribution-background-color: transparent;
   background-color: var(--rf-bg) !important;
 }
@@ -115,6 +120,16 @@ html, body, #root {
 
 .react-flow__node.dragging {
   will-change: transform;
+}
+
+.rf-layout-animating .react-flow__node:not(.dragging) {
+  transition: transform 300ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rf-layout-animating .react-flow__node:not(.dragging) {
+    transition: none !important;
+  }
 }
 
 .react-flow__edgelabel-renderer {

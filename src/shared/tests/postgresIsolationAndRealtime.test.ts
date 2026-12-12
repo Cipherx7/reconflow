@@ -68,13 +68,10 @@ function makeWorkflow(workspaceId: string, id: string, name: string, target = 'e
     runTimeoutMin: 240,
     schedule: 'manual',
     schedulePinnedVersionId: null,
-    runRetentionMaxCount: 200,
-    runRetentionMaxDays: 90,
     notifyOnNew: true,
     notifyChannels: [],
     authorizedAckAt: now,
     authorizedAckBy: 'isolation-test',
-    defaultServerId: null,
   };
   return {
     id,

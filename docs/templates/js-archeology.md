@@ -1,6 +1,6 @@
 # JS Archeology
 
-> **ID:** `js-archeology` · **Version:** `undefined` · **Category:** JavaScript · **Difficulty:** intermediate · **Risk:** Third-party (opt-in) · **Est. Runtime:** undefined
+> **ID:** `js-archeology` · **Version:** `undefined` · **Category:** JavaScript · **Difficulty:** intermediate · **Risk:** Third-party probe (opt-in) · **Est. Runtime:** undefined
 
 Harvest JavaScript bundles from live hosts via Katana + JS Finder (subjs), then extract hidden API endpoints with LinkFinder and masked secrets with SecretFinder.
 

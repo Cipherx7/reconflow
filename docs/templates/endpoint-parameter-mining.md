@@ -1,6 +1,6 @@
 # Endpoint & Parameter Mining
 
-> **ID:** `endpoint-parameter-mining` · **Version:** `undefined` · **Category:** Web Surface · **Difficulty:** intermediate · **Risk:** Third-party (opt-in) · **Est. Runtime:** undefined
+> **ID:** `endpoint-parameter-mining` · **Version:** `undefined` · **Category:** Web Surface · **Difficulty:** intermediate · **Risk:** Third-party probe (opt-in) · **Est. Runtime:** undefined
 
 Collect archived URLs via GAU, Waybackurls, Waymore, and ParamSpider, deduplicate with Uro, parse keys with Unfurl, classify with GF, and discover hidden parameters via Arjun.
 

@@ -9,6 +9,7 @@ import { applyFilterConfig, applyMergeAndDedupe, applySortAndLimit } from '../sh
 import { NoActionableTargetsError, redactSecrets, renderCommandPreview } from '../shared/safeCommand';
 import { maskSecretsInLogLine } from '../../packages/nodes/secretMask';
 import { extractValidDomains } from '../../packages/nodes/commandBuilder';
+import { effectiveRisk as computeNodeEffectiveRisk } from '../../packages/nodes/risk';
 import { ScopeEngine } from '../shared/scope';
 import { getEffectiveNextCronDate } from '../shared/cron';
 import {
@@ -780,6 +781,8 @@ export interface StartRunOptions {
   pinnedInput?: ReconItem[];
   carryOverNodeResults?: Record<string, NodeRunResult>;
   trigger?: RunTrigger;
+  triggerSourceId?: string | null;
+  triggerPayloadTargets?: string[];
   waitForCompletion?: boolean;
   fastReconnectBackoff?: boolean;
   ephemeralServerSecrets?: Record<string, StoredServerSecrets>;
@@ -800,6 +803,8 @@ export async function startWorkflowRun(options: StartRunOptions): Promise<RunRec
     pinnedInput,
     carryOverNodeResults,
     trigger = 'manual',
+    triggerSourceId = null,
+    triggerPayloadTargets = [],
     fastReconnectBackoff = false,
     ephemeralServerSecrets,
     ephemeralApiKeys,
@@ -861,6 +866,9 @@ export async function startWorkflowRun(options: StartRunOptions): Promise<RunRec
     targetNodeIds = getDownstreamSubgraph(graph.edges, targetNodeId);
   }
 
+  const resolveNodeServerId = (node: { data: { serverId: string | null } }): string | null =>
+    node.data.serverId || graph.settings?.defaultServerId || null;
+
   const plan = validateAndPlanDag(graph, { serverIds, targetNodeIds });
   if (!plan.valid) {
     const first = plan.errors[0]!;
@@ -881,7 +889,9 @@ export async function startWorkflowRun(options: StartRunOptions): Promise<RunRec
   const nodeOutputs = new Map<string, ReconItem[]>();
 
   for (const node of graph.nodes) {
-    const srv = node.data.serverId ? serverMap.get(node.data.serverId) : null;
+    const plugin = getNodePlugin(node.data.type);
+    const boundServerId = plugin?.requiresServer ? resolveNodeServerId(node) : node.data.serverId;
+    const srv = boundServerId ? serverMap.get(boundServerId) : null;
     const isIncluded = !targetNodeIds || targetNodeIds.has(node.id);
     const carried = !isIncluded && carryOverNodeResults?.[node.id]?.status === 'done' ? carryOverNodeResults[node.id] : null;
 
@@ -893,7 +903,7 @@ export async function startWorkflowRun(options: StartRunOptions): Promise<RunRec
         nodeId: node.id,
         nodeType: node.data.type,
         nodeLabel: node.data.label,
-        serverId: node.data.serverId,
+        serverId: boundServerId,
         serverName: srv?.name ?? null,
         status: isIncluded ? 'queued' : 'skipped',
         progress: 0,
@@ -921,7 +931,10 @@ export async function startWorkflowRun(options: StartRunOptions): Promise<RunRec
     transport.mode !== 'mock' &&
     graph.nodes.some((n) => {
       if (targetNodeIds && !targetNodeIds.has(n.id)) return false;
-      const srv = n.data.serverId ? serverMap.get(n.data.serverId) : null;
+      const plugin = getNodePlugin(n.data.type);
+      if (!plugin?.requiresServer) return false;
+      const effSrvId = resolveNodeServerId(n);
+      const srv = effSrvId ? serverMap.get(effSrvId) : null;
       return srv?.connectionType === 'agent';
     });
 
@@ -935,6 +948,7 @@ export async function startWorkflowRun(options: StartRunOptions): Promise<RunRec
     versionNumber: runVersion.number,
     status: 'running',
     trigger,
+    triggerSourceId,
     transportMode: usesAgentServer ? 'agent' : transport.mode,
     startedAt,
     finishedAt: null,
@@ -973,7 +987,8 @@ export async function startWorkflowRun(options: StartRunOptions): Promise<RunRec
         const plugin = getNodePlugin(node.data.type);
         if (!plugin?.requiresServer) continue;
 
-        const srv = node.data.serverId ? serverMap.get(node.data.serverId) : null;
+        const effSrvId = resolveNodeServerId(node);
+        const srv = effSrvId ? serverMap.get(effSrvId) : null;
         if (!srv) {
           preflightFailure = {
             nodeId: node.id,
@@ -1303,11 +1318,13 @@ export async function startWorkflowRun(options: StartRunOptions): Promise<RunRec
             const manifest = getNodeManifest(node.data.type);
             nr.inputCount = incoming.length;
 
-            // Global Passive-Only Run Mode (Part G): skip active-light and third-party nodes with clear reason
-            const effectiveRisk = manifest?.riskClass ?? plugin.riskClass ?? 'passive';
-            if (effectivePassiveOnly && effectiveRisk !== 'passive') {
+            // Global Passive-Only Run Mode (Part G + Part 14 dynamic risk):
+            // Never skip 'none' or 'passive' nodes; skip active-light / third-party nodes (including passive tools upgraded by active options).
+            const riskEval = manifest ? computeNodeEffectiveRisk(manifest, node.data.config) : null;
+            const nodeEffRisk = riskEval?.level ?? plugin.riskClass ?? 'none';
+            if (effectivePassiveOnly && nodeEffRisk !== 'passive' && nodeEffRisk !== 'none') {
               nr.status = 'skipped';
-              nr.skippedReason = `Skipped by Passive-Only run mode (${effectiveRisk} node).`;
+              nr.skippedReason = `Skipped by Passive-Only run mode (${riskEval?.reasons.join('; ') || nodeEffRisk}).`;
               nr.finishedAt = new Date().toISOString();
               nr.durationMs = 0;
               nodeOutputs.set(nodeId, []);
@@ -1335,9 +1352,50 @@ export async function startWorkflowRun(options: StartRunOptions): Promise<RunRec
               const cfg = plugin.configSchema.parse(node.data.config);
               let produced: ReconItem[] = [];
 
-              if (node.data.type === 'target') {
+              if (plugin.isTrigger || node.data.type.startsWith('trigger_')) {
+                const triggerEvent: ReconItem = {
+                  key: `trigger:${runId}:${node.id}`,
+                  kind: 'trigger',
+                  value: `${trigger}${triggerSourceId ? ` (${triggerSourceId})` : ''}`,
+                  source: node.data.label,
+                  sources: [node.data.label],
+                  firstSeen: startedAt,
+                  metadata: {
+                    triggerType: trigger,
+                    triggerSourceId: triggerSourceId ?? undefined,
+                    payloadTargets: triggerPayloadTargets,
+                  },
+                };
+                produced = [triggerEvent];
+                pushLog(
+                  nodeId,
+                  'ok',
+                  `Triggered via ${trigger}${triggerSourceId ? ` (${triggerSourceId})` : ''}${triggerPayloadTargets.length > 0 ? ` with ${triggerPayloadTargets.length} candidate target(s)` : ''}.`,
+                );
+              } else if (node.data.type === 'target') {
+                const targetSource = String(cfg.targetSource ?? 'fixed');
+                const incomingTriggerTargets: string[] = [];
+                for (const inc of incoming) {
+                  if (inc.kind === 'trigger' && Array.isArray(inc.metadata?.payloadTargets)) {
+                    for (const t of inc.metadata.payloadTargets) {
+                      if (typeof t === 'string' && t.trim()) incomingTriggerTargets.push(t.trim());
+                    }
+                  }
+                }
+                if (incomingTriggerTargets.length === 0 && triggerPayloadTargets.length > 0) {
+                  incomingTriggerTargets.push(...triggerPayloadTargets);
+                }
+
+                const combinedLines: string[] = [];
+                if (targetSource === 'fixed' || targetSource === 'both') {
+                  combinedLines.push(String(cfg.targets ?? ''));
+                }
+                if (targetSource === 'trigger' || targetSource === 'both') {
+                  combinedLines.push(...incomingTriggerTargets);
+                }
+
                 const rawTargets = parseTargetList(
-                  String(cfg.targets),
+                  combinedLines.join('\n'),
                   node.data.label,
                   Boolean(cfg.deduplicate),
                 );
@@ -1346,7 +1404,7 @@ export async function startWorkflowRun(options: StartRunOptions): Promise<RunRec
                 nr.droppedOutOfScope += scoped.dropped.length;
                 run.totalDroppedOutOfScope += scoped.dropped.length;
                 logScopeDrops(nodeId, null, null, scoped.dropped, 'Dropped out-of-scope target');
-                pushLog(nodeId, 'ok', `Validated ${produced.length} target(s): ${produced.map((i) => i.value).join(', ')}`);
+                pushLog(nodeId, 'ok', `Validated ${produced.length} target(s) (${targetSource}): ${produced.map((i) => i.value).join(', ')}`);
               } else if (node.data.type === 'scope_guard') {
                 const extraOut = String(cfg.extraOutOfScope ?? '')
                   .split(',')
@@ -1506,7 +1564,8 @@ export async function startWorkflowRun(options: StartRunOptions): Promise<RunRec
                 }
                 produced = toNotify;
               } else if (plugin.requiresServer && plugin.buildCommand && plugin.parseOutput && plugin.tool) {
-                const server = node.data.serverId ? db.getServer(workspaceId, node.data.serverId) : null;
+                const resolvedServerId = resolveNodeServerId(node);
+                const server = resolvedServerId ? db.getServer(workspaceId, resolvedServerId) : null;
                 if (!server) {
                   throw new Error(`Bound server not found for node "${node.data.label}".`);
                 }

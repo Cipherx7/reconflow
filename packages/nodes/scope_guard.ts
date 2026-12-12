@@ -6,7 +6,7 @@ export const scopeGuardManifest: NodeManifest = validateNodeManifest({
   description: 'Explicitly filters items against workflow scope plus optional extra out-of-scope rules.',
   category: 'Utilities',
   legacyCategory: 'Input',
-  riskClass: 'passive',
+  riskClass: 'none',
   binary: null,
   executionKind: 'local',
   manDocUrl: 'reconflow://docs/scope_guard',

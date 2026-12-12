@@ -13,6 +13,8 @@ Fetches historical URLs from the Wayback Machine for target domains without cont
 - **Verified on:** `2026-12-09` (version `v0.1.0`)
 - **Input item types:** `domain`, `host`
 - **Output item type:** `url`
+- **Base risk:** Passive
+- **Options that raise risk:** None (risk does not change with options).
 
 ## Options
 

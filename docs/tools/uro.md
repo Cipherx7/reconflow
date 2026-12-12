@@ -1,6 +1,6 @@
 # uro (`uro`)
 
-> **Category:** Params · **Risk:** Passive · **Execution:** `cli` · **Binary:** `uro`
+> **Category:** Params · **Risk:** None (local / control) · **Execution:** `cli` · **Binary:** `uro`
 
 Declutters URL lists by collapsing redundant pagination, blog slugs, and static assets offline without sending HTTP requests.
 
@@ -13,6 +13,8 @@ Declutters URL lists by collapsing redundant pagination, blog slugs, and static 
 - **Verified on:** `2026-12-09` (version `1.x`)
 - **Input item types:** `url`, `endpoint`, `param`
 - **Output item type:** `url`
+- **Base risk:** None (local / control)
+- **Options that raise risk:** None (risk does not change with options).
 
 ## Options
 

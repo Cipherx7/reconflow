@@ -1,18 +1,20 @@
 # Target (`target`)
 
-> **Category:** Input · **Risk:** Passive · **Execution:** `local`
+> **Category:** Input · **Risk:** None (local / control) · **Execution:** `local`
 
 Entry node supplying authorized domains, IPs, CIDRs, or ASNs for the recon workflow.
 
-**Notes:** Every workflow begins with a Target node validated against the workflow scope.
+**Notes:** Works only on configured or trigger-supplied target lists; never touches a target network itself. Trigger targets are strictly filtered by workflow scope.
 
 ## Metadata & Provenance
 
 - **Official documentation:** [reconflow://docs/target](reconflow://docs/target)
 - **Install method:** `none` (`built-in`)
-- **Verified on:** `2026-12-09` (version `1.0.0`)
-- **Input item types:** _None (source node)_
+- **Verified on:** `2026-12-10` (version `1.1.0`)
+- **Input item types:** `trigger`
 - **Output item type:** `domain`
+- **Base risk:** None (local / control)
+- **Options that raise risk:** None (risk does not change with options).
 
 ## Options
 
@@ -20,6 +22,7 @@ Entry node supplying authorized domains, IPs, CIDRs, or ASNs for the recon workf
 
 | Option | Flag | Type | Default | Description |
 | --- | --- | --- | --- | --- |
+| `targetSource` (Source of targets) | — | `enum` | `fixed` | Choose Fixed list, From trigger payload (always scope-checked), or Both. |
 | `targets` (Targets (one per line)) | — | `string` | `example.com` | Authorized domains, wildcards, IPs, or CIDRs to feed into the workflow. |
 
 ### Advanced

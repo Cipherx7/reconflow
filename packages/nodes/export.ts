@@ -6,7 +6,7 @@ export const exportManifest: NodeManifest = validateNodeManifest({
   description: 'Exports deduplicated results as JSON, CSV, plain text list per item type, or a Markdown Attack Surface Map report.',
   category: 'Utilities',
   legacyCategory: 'Output',
-  riskClass: 'passive',
+  riskClass: 'none',
   binary: null,
   executionKind: 'local',
   manDocUrl: 'reconflow://docs/export',

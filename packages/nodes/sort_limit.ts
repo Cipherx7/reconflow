@@ -6,7 +6,7 @@ export const sortLimitManifest: NodeManifest = validateNodeManifest({
   description: 'Sorts items by value, status code, severity, or source count and caps list size.',
   category: 'Utilities',
   legacyCategory: 'Transform',
-  riskClass: 'passive',
+  riskClass: 'none',
   binary: null,
   executionKind: 'local',
   manDocUrl: 'reconflow://docs/sort_limit',

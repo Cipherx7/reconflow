@@ -1,6 +1,6 @@
 # nuclei (`nuclei`)
 
-> **Category:** Checks · **Risk:** Active-light · **Execution:** `cli` · **Binary:** `nuclei`
+> **Category:** Checks · **Risk:** Active · **Execution:** `cli` · **Binary:** `nuclei`
 
 Template-based security exposure and misconfiguration checks with mandatory Safe Mode guardrails.
 
@@ -14,6 +14,8 @@ Template-based security exposure and misconfiguration checks with mandatory Safe
 - **Input item types:** `host`, `url`, `endpoint`, `port`
 - **Output item type:** `finding`
 - **Default rate limit:** 50 (hard cap: 300)
+- **Base risk:** Active
+- **Options that raise risk:** `safeMode` → **Unsafe warning override** (Safe mode is off — requires explicit confirmation)
 
 ## Options
 

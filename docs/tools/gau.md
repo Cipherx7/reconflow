@@ -14,6 +14,8 @@ Fetch known archived URLs from AlienVault OTX, Wayback Machine, Common Crawl, an
 - **Input item types:** `domain`, `host`
 - **Output item type:** `url`
 - **Default rate limit:** 5
+- **Base risk:** Passive
+- **Options that raise risk:** None (risk does not change with options).
 
 ## Options
 

@@ -11,6 +11,14 @@ export const bbotManifest: NodeManifest = validateNodeManifest({
   category: 'Sources',
   legacyCategory: 'Recon',
   riskClass: 'passive',
+  riskRules: [
+    {
+      optionKey: 'requirePassive',
+      when: 'falsy',
+      raisesTo: 'active',
+      reason: 'Passive-only flag (-rf passive) is off',
+    },
+  ],
   binary: 'bbot',
   executionKind: 'cli',
   manDocUrl: 'https://www.blacklanternsecurity.com/bbot/',

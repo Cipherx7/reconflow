@@ -1,6 +1,6 @@
 # SecretFinder (`secretfinder`)
 
-> **Category:** JavaScript · **Risk:** Active-light · **Execution:** `cli` · **Binary:** `secretfinder`
+> **Category:** JavaScript · **Risk:** Active · **Execution:** `cli` · **Binary:** `secretfinder`
 
 Scans JavaScript files for exposed keys/tokens and ALWAYS masks findings (first 4 + last 2 + SHA-256 hash) before storage or logging.
 
@@ -14,6 +14,8 @@ Scans JavaScript files for exposed keys/tokens and ALWAYS masks findings (first 
 - **Input item types:** `url`, `endpoint`
 - **Output item type:** `secret`
 - **Default rate limit:** 10
+- **Base risk:** Active
+- **Options that raise risk:** None (risk does not change with options).
 - **Install notes:** Installed into /opt/secretfinder with an isolated virtualenv and wrapper at /usr/local/bin/secretfinder. Uses -o cli (not -o secrets.json).
 
 ## Options

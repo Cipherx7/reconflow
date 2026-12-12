@@ -138,10 +138,14 @@ function nodeStatusTextClass(status: NodeRunResult['status']): string {
   }
 }
 
-function triggerLabel(trigger: RunRecord['trigger']): string {
-  if (trigger === 'schedule') return 'Schedule';
-  if (trigger === 'api') return 'API';
-  return 'Manual';
+function triggerLabel(trigger: RunRecord['trigger'], sourceId?: string | null): string {
+  let base = 'Manual';
+  if (trigger === 'schedule') base = 'Schedule';
+  else if (trigger === 'webhook') base = 'Webhook';
+  else if (trigger === 'telegram') base = 'Telegram';
+  else if (trigger === 'whatsapp') base = 'WhatsApp';
+  else if (trigger === 'api') base = 'API';
+  return sourceId ? `${base} (${sourceId})` : base;
 }
 
 function connectionLabel(mode: RunRecord['transportMode']): string {
@@ -150,7 +154,16 @@ function connectionLabel(mode: RunRecord['transportMode']): string {
   return mode.toUpperCase();
 }
 
-export function RunsView({ workflowIdFilter }: { workflowIdFilter?: string | null }) {
+export function RunsView({
+  workflowId,
+  workflowIdFilter,
+  lockedWorkflowName,
+}: {
+  workflowId?: string | null;
+  workflowIdFilter?: string | null;
+  lockedWorkflowName?: string | null;
+}) {
+  const lockedWorkflowId = workflowId ?? workflowIdFilter ?? null;
   const storeRuns = useReconStore((s) => s.runs);
   const activeRun = useReconStore((s) => s.activeRun);
   const workflows = useReconStore((s) => s.workflows);
@@ -160,28 +173,42 @@ export function RunsView({ workflowIdFilter }: { workflowIdFilter?: string | nul
   const rerunHistoricalRun = useReconStore((s) => s.rerunHistoricalRun);
   const fetchFilteredRuns = useReconStore((s) => s.fetchFilteredRuns);
   const openWorkflow = useReconStore((s) => s.openWorkflow);
+  const setView = useReconStore((s) => s.setView);
   const setToast = useReconStore((s) => s.setToast);
 
   const tz = useMemo(() => getBrowserTimeZone(), []);
 
-  // Initialize filters from URL search params (or workflowIdFilter when embedded inside a workflow tab)
-  const [filters, setFilters] = useState<RunsFilterState>(() => {
+  // Initialize filters from URL search params; when locked to a workflow, ALWAYS override workflowIds
+  const [filters, setFiltersRaw] = useState<RunsFilterState>(() => {
     const fromUrl = parseRunsFilterFromSearchParams(window.location.search, tz);
-    if (workflowIdFilter && fromUrl.workflowIds.length === 0) {
-      return { ...fromUrl, workflowIds: [workflowIdFilter] };
+    if (lockedWorkflowId) {
+      return { ...fromUrl, workflowIds: [lockedWorkflowId] };
     }
     return fromUrl;
   });
 
-  // Keep workflowIdFilter synchronized when switching between workflows in workflow-tab mode
+  const setFilters = useCallback(
+    (updater: RunsFilterState | ((prev: RunsFilterState) => RunsFilterState)) => {
+      setFiltersRaw((prev) => {
+        const next = typeof updater === 'function' ? updater(prev) : updater;
+        if (lockedWorkflowId) {
+          return { ...next, workflowIds: [lockedWorkflowId] };
+        }
+        return next;
+      });
+    },
+    [lockedWorkflowId],
+  );
+
+  // Keep lockedWorkflowId synchronized when switching between workflows in workflow-tab mode
   useEffect(() => {
-    if (workflowIdFilter) {
-      setFilters((prev) => {
-        if (prev.workflowIds.length === 1 && prev.workflowIds[0] === workflowIdFilter) return prev;
-        return { ...prev, workflowIds: [workflowIdFilter], offset: 0 };
+    if (lockedWorkflowId) {
+      setFiltersRaw((prev) => {
+        if (prev.workflowIds.length === 1 && prev.workflowIds[0] === lockedWorkflowId) return prev;
+        return { ...prev, workflowIds: [lockedWorkflowId], offset: 0 };
       });
     }
-  }, [workflowIdFilter]);
+  }, [lockedWorkflowId]);
 
   const [visibleCols, setVisibleCols] = useState<Record<OptionalColumnKey, boolean>>(loadVisibleColumns);
   const [compact, setCompact] = useState<boolean>(loadCompactDensity);
@@ -189,7 +216,7 @@ export function RunsView({ workflowIdFilter }: { workflowIdFilter?: string | nul
   const columnsBtnRef = useRef<HTMLDivElement | null>(null);
 
   const [fetchedRuns, setFetchedRuns] = useState<RunRecord[]>(() =>
-    workflowIdFilter ? storeRuns.filter((r) => r.workflowId === workflowIdFilter) : storeRuns,
+    lockedWorkflowId ? storeRuns.filter((r) => r.workflowId === lockedWorkflowId) : storeRuns,
   );
   const [total, setTotal] = useState<number>(fetchedRuns.length);
   const [facets, setFacets] = useState<RunsListFacets>(() => ({
@@ -205,9 +232,10 @@ export function RunsView({ workflowIdFilter }: { workflowIdFilter?: string | nul
   const [rerunningId, setRerunningId] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
-  const targetWorkflow = workflowIdFilter
-    ? workflows.find((w) => w.id === workflowIdFilter) ?? null
+  const targetWorkflow = lockedWorkflowId
+    ? workflows.find((w) => w.id === lockedWorkflowId) ?? null
     : workflows[0] ?? null;
+  const resolvedLockedWorkflowName = lockedWorkflowName ?? (lockedWorkflowId ? targetWorkflow?.name ?? lockedWorkflowId : null);
 
   // Persist column visibility & density
   useEffect(() => {
@@ -243,8 +271,9 @@ export function RunsView({ workflowIdFilter }: { workflowIdFilter?: string | nul
     };
   }, [columnsPopoverOpen]);
 
-  // Sync filters -> URL query string (survives reload and shareable)
+  // Sync filters -> URL query string (only in global Runs page; workflow tab stays locked)
   useEffect(() => {
+    if (lockedWorkflowId) return;
     const params = serializeRunsFilterToSearchParams(filters);
     const qs = params.toString();
     const nextUrl = `${window.location.pathname}${qs ? `?${qs}` : ''}${window.location.hash}`;
@@ -252,14 +281,19 @@ export function RunsView({ workflowIdFilter }: { workflowIdFilter?: string | nul
     if (nextUrl !== currentUrl) {
       window.history.replaceState(window.history.state, '', nextUrl);
     }
-  }, [filters]);
+  }, [filters, lockedWorkflowId]);
 
-  const queryKey = useMemo(() => buildRunsApiQueryString(filters, tz), [filters, tz]);
+  const effectiveFilters = useMemo<RunsFilterState>(
+    () => (lockedWorkflowId ? { ...filters, workflowIds: [lockedWorkflowId] } : filters),
+    [filters, lockedWorkflowId],
+  );
+
+  const queryKey = useMemo(() => buildRunsApiQueryString(effectiveFilters, tz), [effectiveFilters, tz]);
 
   const loadRuns = useCallback(
     async (silent = false) => {
       if (!backendAvailable) {
-        const base = workflowIdFilter ? storeRuns.filter((r) => r.workflowId === workflowIdFilter) : storeRuns;
+        const base = lockedWorkflowId ? storeRuns.filter((r) => r.workflowId === lockedWorkflowId) : storeRuns;
         setFetchedRuns(base);
         setTotal(base.length);
         setLoading(false);
@@ -270,7 +304,10 @@ export function RunsView({ workflowIdFilter }: { workflowIdFilter?: string | nul
       setErrorMsg(null);
       try {
         const res = await fetchFilteredRuns(queryKey);
-        setFetchedRuns(res.runs);
+        const safeRuns = lockedWorkflowId
+          ? res.runs.filter((r) => r.workflowId === lockedWorkflowId)
+          : res.runs;
+        setFetchedRuns(safeRuns);
         setTotal(res.total);
         setFacets(res.facets);
       } catch (err) {
@@ -279,7 +316,7 @@ export function RunsView({ workflowIdFilter }: { workflowIdFilter?: string | nul
         if (!silent) setLoading(false);
       }
     },
-    [backendAvailable, fetchFilteredRuns, queryKey, storeRuns, workflowIdFilter],
+    [backendAvailable, fetchFilteredRuns, queryKey, storeRuns, lockedWorkflowId],
   );
 
   useEffect(() => {
@@ -358,7 +395,7 @@ export function RunsView({ workflowIdFilter }: { workflowIdFilter?: string | nul
   const handleClearAll = () => {
     setFilters({
       ...DEFAULT_RUNS_FILTER_STATE,
-      workflowIds: workflowIdFilter ? [workflowIdFilter] : [],
+      workflowIds: lockedWorkflowId ? [lockedWorkflowId] : [],
     });
   };
 
@@ -390,11 +427,11 @@ export function RunsView({ workflowIdFilter }: { workflowIdFilter?: string | nul
   };
 
   const visibleColCount =
-    4 + // expander + status + workflow + actions
+    (lockedWorkflowId ? 3 : 4) + // expander + status + (workflow if global) + actions
     OPTIONAL_COLUMNS.filter((c) => visibleCols[c.key]).length;
 
   const filtersActive = hasActiveRunsFilters(
-    workflowIdFilter ? { ...filters, workflowIds: [] } : filters,
+    lockedWorkflowId ? { ...effectiveFilters, workflowIds: [] } : effectiveFilters,
   );
 
   const pageStart = total === 0 ? 0 : filters.offset + 1;
@@ -429,9 +466,25 @@ export function RunsView({ workflowIdFilter }: { workflowIdFilter?: string | nul
         {/* Header Bar */}
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="min-w-0">
-            <h1 className="text-[18px] font-semibold text-[var(--rf-fg)]">Execution history</h1>
+            <div className="flex flex-wrap items-center gap-2.5">
+              <h1 className="text-[18px] font-semibold text-[var(--rf-fg)]">
+                {resolvedLockedWorkflowName ? `Runs — ${resolvedLockedWorkflowName}` : 'Execution history'}
+              </h1>
+              {lockedWorkflowId && (
+                <button
+                  type="button"
+                  data-testid="runs-view-all-link"
+                  onClick={() => setView('runs')}
+                  className="text-[12px] font-medium text-[var(--rf-accent)] hover:underline"
+                >
+                  View all runs &rarr;
+                </button>
+              )}
+            </div>
             <p className="mt-0.5 text-[12.5px] text-[var(--rf-mut)]">
-              Every workflow run with version provenance, per-node timings, failure reasons, and item diffs.
+              {resolvedLockedWorkflowName
+                ? 'Filtered to this workflow. Every run snapshots the workflow graph, scope rules, and per-node timings.'
+                : 'Every workflow run with version provenance, per-node timings, failure reasons, and item diffs.'}
             </p>
           </div>
 
@@ -514,11 +567,12 @@ export function RunsView({ workflowIdFilter }: { workflowIdFilter?: string | nul
 
         {/* Filter Bar */}
         <RunsFilterBar
-          filters={filters}
+          filters={effectiveFilters}
           facets={facets}
           tz={tz}
           total={total}
           loading={loading}
+          lockedWorkflowName={resolvedLockedWorkflowName}
           onChange={setFilters}
           onClearAll={handleClearAll}
         />
@@ -617,18 +671,20 @@ export function RunsView({ workflowIdFilter }: { workflowIdFilter?: string | nul
                       </button>
                     </th>
 
-                    {/* 3. Workflow (sortable) */}
-                    <th scope="col" aria-sort={ariaSort('workflow')} className="px-2.5 py-2.5 min-w-[180px]">
-                      <button
-                        type="button"
-                        onClick={() => handleSort('workflow')}
-                        data-testid="sort-workflow"
-                        className="inline-flex items-center gap-1 hover:text-[var(--rf-fg)] uppercase"
-                      >
-                        <span>Workflow</span>
-                        {renderSortIcon('workflow')}
-                      </button>
-                    </th>
+                    {/* 3. Workflow (sortable — hidden when locked to a single workflow) */}
+                    {!lockedWorkflowId && (
+                      <th scope="col" aria-sort={ariaSort('workflow')} className="px-2.5 py-2.5 min-w-[180px]">
+                        <button
+                          type="button"
+                          onClick={() => handleSort('workflow')}
+                          data-testid="sort-workflow"
+                          className="inline-flex items-center gap-1 hover:text-[var(--rf-fg)] uppercase"
+                        >
+                          <span>Workflow</span>
+                          {renderSortIcon('workflow')}
+                        </button>
+                      </th>
+                    )}
 
                     {/* 4. Run ID */}
                     {visibleCols.run_id && (
@@ -834,19 +890,21 @@ export function RunsView({ workflowIdFilter }: { workflowIdFilter?: string | nul
                             </span>
                           </td>
 
-                          {/* 3. Workflow (+ failure reason line underneath when failed) */}
-                          <td className={`px-2.5 ${rowPadY} align-middle max-w-[280px]`}>
-                            <div className="font-medium text-[var(--rf-fg)] truncate">{run.workflowName}</div>
-                            {(displayStatus === 'failed' || displayStatus === 'partial') && runFailureReason && (
-                              <div
-                                data-testid={`run-failure-reason-${run.id}`}
-                                title={runFailureReason}
-                                className="mt-0.5 text-[11px] text-[var(--rf-err)] truncate"
-                              >
-                                {runFailureReason}
-                              </div>
-                            )}
-                          </td>
+                          {/* 3. Workflow (+ failure reason line underneath when failed — hidden when locked to single workflow) */}
+                          {!lockedWorkflowId && (
+                            <td className={`px-2.5 ${rowPadY} align-middle max-w-[280px]`}>
+                              <div className="font-medium text-[var(--rf-fg)] truncate">{run.workflowName}</div>
+                              {(displayStatus === 'failed' || displayStatus === 'partial') && runFailureReason && (
+                                <div
+                                  data-testid={`run-failure-reason-${run.id}`}
+                                  title={runFailureReason}
+                                  className="mt-0.5 text-[11px] text-[var(--rf-err)] truncate"
+                                >
+                                  {runFailureReason}
+                                </div>
+                              )}
+                            </td>
+                          )}
 
                           {/* 4. Run ID + copy */}
                           {visibleCols.run_id && (
@@ -899,7 +957,7 @@ export function RunsView({ workflowIdFilter }: { workflowIdFilter?: string | nul
                           {/* 6. Trigger */}
                           {visibleCols.trigger && (
                             <td className={`px-2.5 ${rowPadY} whitespace-nowrap align-middle text-[var(--rf-mut)]`}>
-                              {triggerLabel(run.trigger)}
+                              {triggerLabel(run.trigger, run.triggerSourceId)}
                             </td>
                           )}
 

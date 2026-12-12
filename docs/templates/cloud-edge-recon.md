@@ -1,6 +1,6 @@
 # Cloud & Edge Recon
 
-> **ID:** `cloud-edge-recon` · **Version:** `undefined` · **Category:** Cloud · **Difficulty:** advanced · **Risk:** Third-party (opt-in) · **Est. Runtime:** undefined
+> **ID:** `cloud-edge-recon` · **Version:** `undefined` · **Category:** Cloud · **Difficulty:** advanced · **Risk:** Third-party probe (opt-in) · **Est. Runtime:** undefined
 
 Identify CDN/WAF edges via HTTPX + WAFW00F alongside opt-in read-only cloud storage checks (cloud_enum and S3Scanner, both OFF until confirmed in the inspector).
 

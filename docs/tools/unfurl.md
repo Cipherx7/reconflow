@@ -1,6 +1,6 @@
 # unfurl (`unfurl`)
 
-> **Category:** Params · **Risk:** Passive · **Execution:** `cli` · **Binary:** `unfurl`
+> **Category:** Params · **Risk:** None (local / control) · **Execution:** `cli` · **Binary:** `unfurl`
 
 Extracts unique domains, paths, query parameter keys, or key-value pairs from URL streams offline.
 
@@ -13,6 +13,8 @@ Extracts unique domains, paths, query parameter keys, or key-value pairs from UR
 - **Verified on:** `2026-12-09` (version `v0.4.x`)
 - **Input item types:** `url`, `endpoint`, `param`
 - **Output item type:** `param`
+- **Base risk:** None (local / control)
+- **Options that raise risk:** None (risk does not change with options).
 
 ## Options
 

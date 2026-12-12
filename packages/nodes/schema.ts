@@ -2,18 +2,20 @@ import { z } from 'zod';
 import type { ParseOutputOptions, ReconItem, SafeCommand, ToolSpec } from '../../src/shared/types';
 
 /**
- * Risk classification for every ReconFlow node (Part A1).
- * - passive: reads public datasets / local transforms / zero packets to target
- * - active-light: sends bounded, non-intrusive recon traffic directly to in-scope targets
- * - third-party: queries external cloud storage / third-party infrastructure (requires opt-in confirmation)
+ * Base risk classification for every ReconFlow node (Part A2/A3).
+ * - none: works only on already-collected data or controls workflow execution (no target network traffic)
+ * - passive: reads public or third-party data; sends nothing to the target
+ * - active-light: sends bounded, read-only recon requests directly to in-scope targets
+ * - third-party: probes public cloud services by target keyword (off by default, requires confirmation)
  */
-export const RiskClassSchema = z.enum(['passive', 'active-light', 'third-party']);
+export const RiskClassSchema = z.enum(['none', 'passive', 'active-light', 'third-party']);
 export type RiskClass = z.infer<typeof RiskClassSchema>;
 
 /**
- * Part E Palette Categories.
+ * Palette Categories (Triggers first per Part B1, followed by Part 13 taxonomy).
  */
 export const PaletteCategorySchema = z.enum([
+  'Triggers',
   'Input',
   'Sources',
   'Resolve and probe',
@@ -31,6 +33,7 @@ export const PaletteCategorySchema = z.enum([
 export type PaletteCategory = z.infer<typeof PaletteCategorySchema>;
 
 export const PALETTE_CATEGORIES: PaletteCategory[] = [
+  'Triggers',
   'Input',
   'Sources',
   'Resolve and probe',
@@ -47,9 +50,10 @@ export const PALETTE_CATEGORIES: PaletteCategory[] = [
 ];
 
 /**
- * Part B6 Canonical Item Types.
+ * Canonical Item Types (11 recon types + trigger envelope).
  */
 export const CanonicalItemTypeSchema = z.enum([
+  'trigger',
   'domain',
   'host',
   'url',
@@ -65,6 +69,7 @@ export const CanonicalItemTypeSchema = z.enum([
 export type CanonicalItemType = z.infer<typeof CanonicalItemTypeSchema>;
 
 export const CANONICAL_ITEM_TYPES: CanonicalItemType[] = [
+  'trigger',
   'domain',
   'host',
   'url',
@@ -155,13 +160,30 @@ export const InstallProvenanceSchema = z.object({
 });
 export type InstallProvenance = z.input<typeof InstallProvenanceSchema>;
 
+export const RiskRuleSchema = z.object({
+  optionKey: z.string().min(1),
+  when: z.enum(['truthy', 'falsy', 'equals', 'not_equals']).default('truthy'),
+  value: z.union([z.string(), z.number(), z.boolean()]).optional(),
+  raisesTo: z.enum(['active', 'third-party']).default('active'),
+  reason: z.string().min(1),
+  /** True when the option triggers a high-risk override warning (e.g. Nuclei Safe mode off). */
+  dangerOverride: z.boolean().optional(),
+});
+export type RiskRule = z.input<typeof RiskRuleSchema>;
+
 export const NodeManifestMetadataSchema = z.object({
   id: z.string().regex(/^[a-z0-9_]+$/),
   label: z.string().min(1),
   description: z.string().min(1),
   category: PaletteCategorySchema,
-  legacyCategory: z.enum(['Input', 'Recon', 'Scan', 'Transform', 'Output']),
+  legacyCategory: z.enum(['Trigger', 'Input', 'Recon', 'Scan', 'Transform', 'Output']),
   riskClass: RiskClassSchema,
+  /** Optional dynamic rules that raise effective risk based on the node's current options (Part A3). */
+  riskRules: z.array(RiskRuleSchema).optional(),
+  /** True for start/trigger nodes (Part B1). */
+  isTrigger: z.boolean().optional(),
+  /** True for preview/coming-soon nodes (e.g. WhatsApp Cloud API setup). */
+  comingSoon: z.boolean().optional(),
   /** CLI binary name, or null for local/built-in HTTP nodes */
   binary: z.string().nullable(),
   /** Execution mode: remote CLI binary, server-side built-in HTTPS, or local transform */

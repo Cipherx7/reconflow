@@ -1,6 +1,6 @@
 # gowitness (`gowitness`)
 
-> **Category:** Screenshots · **Risk:** Active-light · **Execution:** `cli` · **Binary:** `gowitness`
+> **Category:** Screenshots · **Risk:** Active · **Execution:** `cli` · **Binary:** `gowitness`
 
 Headless Chrome visual screenshot triage returning lightweight metadata JSON (file ref, hash, title); thumbnails load on demand.
 
@@ -14,6 +14,8 @@ Headless Chrome visual screenshot triage returning lightweight metadata JSON (fi
 - **Input item types:** `host`, `url`
 - **Output item type:** `screenshot`
 - **Default rate limit:** 4
+- **Base risk:** Active
+- **Options that raise risk:** None (risk does not change with options).
 
 ## Options
 

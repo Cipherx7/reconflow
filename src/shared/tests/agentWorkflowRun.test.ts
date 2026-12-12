@@ -154,7 +154,6 @@ test('workflow bound to BYOS agent server executes via browser-signed ECDSA P-25
       notifyChannels: [],
       authorizedAckAt: now,
       authorizedAckBy: 'tester@example.com',
-      defaultServerId: srv.id,
     },
     nodes: [
       {
