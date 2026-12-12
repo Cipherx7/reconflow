@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useRef, useState } from 'react';
 import {
   BaseEdge,
   EdgeLabelRenderer,
@@ -10,7 +10,7 @@ import { X } from 'lucide-react';
 import { buildRoundedOrthogonalSvgPath } from '../shared/layout';
 import { useReconStore } from '../store/useReconStore';
 
-export function DeletableEdge({
+function DeletableEdgeInner({
   id,
   source,
   target,
@@ -175,3 +175,5 @@ export function DeletableEdge({
     </>
   );
 }
+
+export const DeletableEdge = memo(DeletableEdgeInner);

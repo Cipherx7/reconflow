@@ -1,3 +1,14 @@
+export const DETAILED_NODE_MIN_ZOOM = 0.5;
+
+/**
+ * Detailed nodes stay visible down to and including 50% zoom (`Math.round(zoom * 100) >= 50`).
+ * Only zooms strictly below 50% (49% and lower) switch to compact node cards.
+ */
+export function isCompactNodeZoom(zoom: number): boolean {
+  if (!Number.isFinite(zoom)) return false;
+  return Math.round(zoom * 100) < 50;
+}
+
 export interface CompactNodeTypography {
   fontSizePx: number;
   iconSizePx: number;
@@ -5,9 +16,9 @@ export interface CompactNodeTypography {
 }
 
 /**
- * Computes world-space font & icon sizes for compact zoomed-out nodes (< 55% zoom).
+ * Computes world-space font & icon sizes for compact zoomed-out nodes (< 50% zoom).
  * Targets ~10.5px apparent screen size so node titles remain crisp and readable at
- * 30%-54% zoom without overflowing the 224x82 compact card.
+ * 25%-49% zoom without overflowing the 224x82 compact card.
  */
 export function computeCompactNodeTypography(zoom: number): CompactNodeTypography {
   const safeZoom = Math.max(0.25, Number.isFinite(zoom) ? zoom : 0.4);

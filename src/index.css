@@ -120,6 +120,12 @@ html, body, #root {
 
 .react-flow__node.dragging {
   will-change: transform;
+  transition: none !important;
+  z-index: 1000 !important;
+}
+
+.react-flow__node.dragging [data-testid^="recon-node-"] {
+  box-shadow: 0 12px 28px -8px rgba(0, 0, 0, 0.28);
 }
 
 .rf-layout-animating .react-flow__node:not(.dragging) {

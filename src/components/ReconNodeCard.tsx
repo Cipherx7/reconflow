@@ -1,5 +1,11 @@
 import { memo, useMemo, useRef, useState } from 'react';
-import { Handle, Position, useViewport, type NodeProps } from '@xyflow/react';
+import {
+  Handle,
+  Position,
+  useReactFlow,
+  useViewportStore as useFlowStore,
+  type NodeProps,
+} from '@xyflow/react';
 import {
   AlertTriangle,
   Code2,
@@ -20,10 +26,8 @@ import { isJsNodeValidated, isServerRequiringNode } from '../shared/dag';
 import { getNodePlugin } from '../shared/nodes';
 import type { WorkflowNodeData } from '../shared/types';
 import { useReconStore } from '../store/useReconStore';
-import { computeCompactNodeTypography } from '../utils/compactNodeSizing';
+import { computeCompactNodeTypography, isCompactNodeZoom } from '../utils/compactNodeSizing';
 import { RiskBadge } from './RiskBadge';
-
-const COMPACT_ZOOM_THRESHOLD = 0.55;
 
 function getNodeTypeIcon(nodeType: string, isTrigger: boolean) {
   if (isTrigger) return Zap;
@@ -38,7 +42,7 @@ function getNodeTypeIcon(nodeType: string, isTrigger: boolean) {
   return Terminal;
 }
 
-function ReconNodeCardInner({ id, data, selected, positionAbsoluteX, positionAbsoluteY }: NodeProps) {
+function ReconNodeCardInner({ id, data, selected, dragging }: NodeProps) {
   const rawData = data as unknown as WorkflowNodeData & {
     __issueSeverity?: 'blocking' | 'warning' | null;
     __issueTooltip?: string | null;
@@ -54,13 +58,14 @@ function ReconNodeCardInner({ id, data, selected, positionAbsoluteX, positionAbs
   const setQuickAddAnchor = useReconStore((s) => s.setQuickAddAnchor);
   const setHoveredNodeId = useReconStore((s) => s.setHoveredNodeId);
   const layoutAnimating = useReconStore((s) => s.layoutAnimating);
-  const { zoom } = useViewport();
+  const zoom = useFlowStore((s) => s.transform[2]);
+  const { getInternalNode } = useReactFlow();
 
   const cardRef = useRef<HTMLDivElement>(null);
   const [hoveredPlusPort, setHoveredPlusPort] = useState<string | null>(null);
   const [cardHovered, setCardHovered] = useState(false);
 
-  const isCompactZoom = zoom < COMPACT_ZOOM_THRESHOLD;
+  const isCompactZoom = isCompactNodeZoom(zoom);
   const requiresExecutionServer = isServerRequiringNode(nodeData.type);
   const effectiveServerId = nodeData.serverId || workflowDefaultServerId || null;
   const server = effectiveServerId ? (servers.find((srv) => srv.id === effectiveServerId) ?? null) : null;
@@ -96,15 +101,15 @@ function ReconNodeCardInner({ id, data, selected, positionAbsoluteX, positionAbs
           ? 'This node has a warning.'
           : null;
 
-  let summary = plugin?.description ?? '';
-  if (plugin) {
+  const summary = useMemo(() => {
+    if (!plugin) return '';
     try {
       const parsed = plugin.configSchema.safeParse(nodeData.config);
-      summary = plugin.summarizeConfig(parsed.success ? parsed.data : plugin.defaultConfig);
+      return plugin.summarizeConfig(parsed.success ? parsed.data : plugin.defaultConfig);
     } catch {
-      summary = plugin.description;
+      return plugin.description;
     }
-  }
+  }, [plugin, nodeData.config]);
 
   const isJsNode = nodeData.type === 'javascript';
   const jsValidation = isJsNode ? isJsNodeValidated(nodeData.config) : null;
@@ -201,6 +206,7 @@ function ReconNodeCardInner({ id, data, selected, positionAbsoluteX, positionAbs
       data-effective-risk={effRiskClass}
       data-compact-view={isCompactZoom ? 'true' : 'false'}
       onMouseEnter={() => {
+        if (dragging) return;
         setCardHovered(true);
         setHoveredNodeId(id);
       }}
@@ -210,7 +216,11 @@ function ReconNodeCardInner({ id, data, selected, positionAbsoluteX, positionAbs
         setHoveredNodeId(null);
       }}
       className={`group relative w-[224px] min-h-[82px] rounded-lg border bg-[var(--rf-panel)] select-none ${
-        layoutAnimating ? 'transition-all duration-300 ease-out' : 'transition-[border-color,box-shadow] duration-150 ease-out'
+        dragging
+          ? 'cursor-grabbing'
+          : layoutAnimating
+            ? 'cursor-grab transition-all duration-300 ease-out'
+            : 'cursor-grab transition-[border-color,box-shadow] duration-150 ease-out'
       } ${
         willBeSkippedByPassive ? 'opacity-65 border-dashed' : ''
       } ${
@@ -310,13 +320,15 @@ function ReconNodeCardInner({ id, data, selected, positionAbsoluteX, positionAbs
                 onClick={(e) => {
                   e.stopPropagation();
                   const rect = e.currentTarget.getBoundingClientRect();
+                  const internalNode = getInternalNode(id);
+                  const absPos = internalNode?.internals.positionAbsolute ?? { x: 0, y: 0 };
                   setQuickAddAnchor({
                     sourceNodeId: id,
                     sourceHandle: port.id,
                     clientX: rect.right + 10,
                     clientY: rect.top - 12,
-                    flowX: Math.round(((positionAbsoluteX ?? 0) + 380) / 20) * 20,
-                    flowY: Math.round((positionAbsoluteY ?? 0) / 20) * 20,
+                    flowX: Math.round((absPos.x + 380) / 20) * 20,
+                    flowY: Math.round(absPos.y / 20) * 20,
                   });
                 }}
                 style={{
@@ -657,4 +669,11 @@ function ReconNodeCardInner({ id, data, selected, positionAbsoluteX, positionAbs
   );
 }
 
-export const ReconNodeCard = memo(ReconNodeCardInner);
+export const ReconNodeCard = memo(
+  ReconNodeCardInner,
+  (prev, next) =>
+    prev.id === next.id &&
+    prev.data === next.data &&
+    prev.selected === next.selected &&
+    prev.dragging === next.dragging,
+);

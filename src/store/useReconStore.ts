@@ -339,6 +339,7 @@ interface ReconStoreState {
   edgeRoutes: Record<string, EdgeRoute>;
   hoveredNodeId: string | null;
   fitViewNonce: number;
+  layoutRecenterNonce: number;
   lastChosenServerIdByWorkflow: Record<string, string>;
   assignServerModalOpen: boolean;
   issuesPanelOpen: boolean;
@@ -1350,6 +1351,7 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
     edgeRoutes: {},
     hoveredNodeId: null,
     fitViewNonce: 0,
+    layoutRecenterNonce: 0,
     lastChosenServerIdByWorkflow: {},
     assignServerModalOpen: false,
     issuesPanelOpen: false,
@@ -3416,7 +3418,7 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
         future: [],
         layoutChainLabels: result.chains,
         layoutAnimating: true,
-        fitViewNonce: state.fitViewNonce + 1,
+        layoutRecenterNonce: state.layoutRecenterNonce + 1,
       }));
       setTimeout(() => {
         set({ layoutAnimating: false });

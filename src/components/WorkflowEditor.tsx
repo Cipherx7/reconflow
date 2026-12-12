@@ -1,12 +1,14 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ReactFlow,
   ReactFlowProvider,
   Background,
   Controls,
+  ControlButton,
   MiniMap,
   Panel,
   useReactFlow,
+  useViewportStore as useFlowStore,
   useViewport,
   type Connection,
   type OnEdgesChange,
@@ -26,6 +28,9 @@ import {
   Command,
   Pause,
   Play,
+  Plus,
+  Minus,
+  Maximize2,
   Search,
   ChevronDown,
   ChevronLeft,
@@ -47,6 +52,16 @@ import {
   Info,
 } from 'lucide-react';
 import { effectiveRisk } from '../../packages/nodes/risk';
+import {
+  CANVAS_MAX_ZOOM,
+  CANVAS_MIN_ZOOM,
+  DEFAULT_CANVAS_ZOOM,
+  clampZoom,
+  computeCenteredViewportAtZoom,
+  computeZoomAroundPoint,
+  normalizeWheelZoomFactor,
+  stepExponentialZoom,
+} from '../utils/canvasZoom';
 import { HIDE_REACT_FLOW_ATTRIBUTION } from '../shared/canvasConfig';
 import { buildPerNodeIssuesMap, validateAndPlanDag, type GroupedValidationIssue } from '../shared/dag';
 import type { NodeDimensions } from '../shared/layout';
@@ -80,12 +95,12 @@ const COMING_SOON_TRIGGER_TILES = [
 
 const DRAG_DATA_MIME = 'application/reconflow-node-type';
 
-function StageGroupBackdrop({
+const StageGroupBackdrop = memo(function StageGroupBackdrop({
   data,
 }: {
   data: { label: string; stageNumber: number; color: string; width: number; height: number };
 }) {
-  const { zoom } = useViewport();
+  const zoom = useFlowStore((s) => s.transform[2]);
   const titleFontPx = zoom < 0.65 ? Math.min(16, Math.max(11, Math.round(7.4 / Math.max(zoom, 0.35)))) : 11;
 
   return (
@@ -111,15 +126,15 @@ function StageGroupBackdrop({
       </div>
     </div>
   );
-}
+});
 
-function ChainLabelBackdrop({ data }: { data: { label: string } }) {
+const ChainLabelBackdrop = memo(function ChainLabelBackdrop({ data }: { data: { label: string } }) {
   return (
     <div className="pointer-events-none select-none font-mono text-[10px] uppercase tracking-wider text-[var(--rf-mut)] bg-[var(--rf-bg)]/85 px-1.5 py-0.5 rounded border border-[var(--rf-line)]">
       {data.label}
     </div>
   );
-}
+});
 
 const nodeTypes = {
   reconNode: ReconNodeCard,
@@ -149,40 +164,125 @@ function snapToGrid(v: number, grid = 20): number {
 }
 
 /**
- * Fits the canvas ONLY when explicitly requested via fitViewNonce (after Auto layout,
- * template instantiation, or workflow import) or once on initial mount of a workflow.
- * Never triggers on panel open/close/resize or node selection.
+ * Centers the canvas at the default 80% zoom on initial workflow load, import, or template
+ * instantiation (`fitViewNonce`), and gently recenters WITHOUT changing zoom percentage when
+ * Auto layout runs (`layoutRecenterNonce`). Never triggers on panel resize or node selection.
  */
 function CanvasAutoFit({
   workflowId,
   hasNodes,
   fitViewNonce,
+  layoutRecenterNonce,
+  canonicalNodes,
+  measuredMapRef,
+  containerRef,
+  leftOverlayOffset,
+  rightOverlayOffset,
+  onCancelSmoothZoom,
 }: {
   workflowId: string;
   hasNodes: boolean;
   fitViewNonce: number;
+  layoutRecenterNonce: number;
+  canonicalNodes: Node[];
+  measuredMapRef: React.MutableRefObject<Record<string, { width?: number; height?: number }>>;
+  containerRef: React.RefObject<HTMLDivElement | null>;
+  leftOverlayOffset: number;
+  rightOverlayOffset: number;
+  onCancelSmoothZoom: () => void;
 }) {
-  const { fitView } = useReactFlow();
+  const { getViewport, setViewport } = useReactFlow();
   const lastFitRef = useRef<{ wfId: string; nonce: number } | null>(null);
+  const lastLayoutNonceRef = useRef<number>(layoutRecenterNonce);
+  const latestNodesRef = useRef<Node[]>(canonicalNodes);
+  latestNodesRef.current = canonicalNodes;
+  const offsetsRef = useRef({ left: leftOverlayOffset, right: rightOverlayOffset });
+  offsetsRef.current = { left: leftOverlayOffset, right: rightOverlayOffset };
+
+  const buildNodeBoxes = useCallback(() => {
+    return latestNodesRef.current
+      .filter((n) => n.type === 'reconNode')
+      .map((n) => ({
+        position: n.position,
+        measured: measuredMapRef.current[n.id] ?? n.measured,
+      }));
+  }, [measuredMapRef]);
 
   useEffect(() => {
     if (!workflowId || !hasNodes) return;
     const prev = lastFitRef.current;
     if (prev && prev.wfId === workflowId && prev.nonce === fitViewNonce) return;
+    const isInitialMount = prev === null || prev.wfId !== workflowId;
     lastFitRef.current = { wfId: workflowId, nonce: fitViewNonce };
+
     const raf = requestAnimationFrame(() => {
-      void fitView({ padding: 0.08, minZoom: 0.15, maxZoom: 1, duration: 220 });
+      onCancelSmoothZoom();
+      const rect = containerRef.current?.getBoundingClientRect();
+      const width = rect?.width ?? 1200;
+      const height = rect?.height ?? 720;
+      const vp = computeCenteredViewportAtZoom(
+        buildNodeBoxes(),
+        width,
+        height,
+        DEFAULT_CANVAS_ZOOM,
+        {
+          leftOffset: offsetsRef.current.left,
+          rightOffset: offsetsRef.current.right,
+        },
+      );
+      void setViewport(vp, { duration: isInitialMount ? 0 : 220 });
     });
     return () => cancelAnimationFrame(raf);
-  }, [workflowId, hasNodes, fitViewNonce, fitView]);
+  }, [workflowId, hasNodes, fitViewNonce, containerRef, buildNodeBoxes, setViewport, onCancelSmoothZoom]);
+
+  useEffect(() => {
+    if (lastLayoutNonceRef.current === layoutRecenterNonce) return;
+    lastLayoutNonceRef.current = layoutRecenterNonce;
+    if (!workflowId || !hasNodes) return;
+
+    const raf = requestAnimationFrame(() => {
+      onCancelSmoothZoom();
+      const currentZoom = getViewport().zoom;
+      const rect = containerRef.current?.getBoundingClientRect();
+      const width = rect?.width ?? 1200;
+      const height = rect?.height ?? 720;
+      const vp = computeCenteredViewportAtZoom(
+        buildNodeBoxes(),
+        width,
+        height,
+        currentZoom,
+        {
+          leftOffset: offsetsRef.current.left,
+          rightOffset: offsetsRef.current.right,
+        },
+      );
+      void setViewport(vp, { duration: 240 });
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [
+    layoutRecenterNonce,
+    workflowId,
+    hasNodes,
+    containerRef,
+    buildNodeBoxes,
+    getViewport,
+    setViewport,
+    onCancelSmoothZoom,
+  ]);
 
   return null;
 }
 
-function CanvasZoomBadge({ leftOffset }: { leftOffset: number }) {
+function CanvasZoomBadge({
+  leftOffset,
+  onResetZoom,
+}: {
+  leftOffset: number;
+  onResetZoom: () => void;
+}) {
   const { zoom } = useViewport();
-  const { zoomTo } = useReactFlow();
   const pct = Math.round(zoom * 100);
+  const defaultPct = Math.round(DEFAULT_CANVAS_ZOOM * 100);
   return (
     <Panel
       position="bottom-left"
@@ -194,9 +294,9 @@ function CanvasZoomBadge({ leftOffset }: { leftOffset: number }) {
     >
       <button
         type="button"
-        onClick={() => void zoomTo(1, { duration: 150 })}
-        title="Reset canvas zoom to 100%"
-        aria-label={`Canvas zoom ${pct}%. Click to reset to 100%`}
+        onClick={onResetZoom}
+        title={`Reset canvas zoom to ${defaultPct}%`}
+        aria-label={`Canvas zoom ${pct}%. Click to reset to ${defaultPct}%`}
         data-testid="canvas-zoom-badge"
         className="px-2 py-1 rounded border border-[var(--rf-line)] bg-[var(--rf-panel)]/95 font-mono text-[11px] text-[var(--rf-mut)] hover:text-[var(--rf-fg)] hover:border-[var(--rf-accent)] shadow-sm tabular-nums transition-colors"
       >
@@ -330,18 +430,18 @@ function QuickAddPopover({ anchor, sourceNode, onSelect, onClose }: QuickAddPopo
 
 interface FlowCanvasInnerProps {
   workflowId: string;
-  localNodes: Node[];
+  canonicalNodes: Node[];
+  workflowNodeCount: number;
   rfEdges: Edge[];
   dotStyle: { color: string; size: number } | null;
   fitViewNonce: number;
+  layoutRecenterNonce: number;
   hasNodes: boolean;
   hasTrigger: boolean;
   leftOverlayOffset: number;
   rightOverlayOffset: number;
   measuredMapRef: React.MutableRefObject<Record<string, { width?: number; height?: number }>>;
-  onNodesChange: OnNodesChange<Node>;
-  onNodeDragStart: () => void;
-  onNodeDragStop: () => void;
+  onCommitNodes: (reconNodes: Node[], isRemoval: boolean) => void;
   onEdgesChange: OnEdgesChange<Edge>;
   onConnect: (conn: Connection) => void;
   onSelectNode: (nodeId: string) => void;
@@ -350,20 +450,20 @@ interface FlowCanvasInnerProps {
   onPaneClear: () => void;
 }
 
-function FlowCanvasInner({
+const FlowCanvasInner = memo(function FlowCanvasInner({
   workflowId,
-  localNodes,
+  canonicalNodes,
+  workflowNodeCount,
   rfEdges,
   dotStyle,
   fitViewNonce,
+  layoutRecenterNonce,
   hasNodes,
   hasTrigger,
   leftOverlayOffset,
   rightOverlayOffset,
   measuredMapRef,
-  onNodesChange,
-  onNodeDragStart,
-  onNodeDragStop,
+  onCommitNodes,
   onEdgesChange,
   onConnect,
   onSelectNode,
@@ -371,19 +471,198 @@ function FlowCanvasInner({
   onDoubleClickNode,
   onPaneClear,
 }: FlowCanvasInnerProps) {
-  const { screenToFlowPosition } = useReactFlow();
+  const { screenToFlowPosition, getViewport, setViewport, zoomIn, zoomOut, zoomTo, fitView } =
+    useReactFlow();
   const workflow = useReconStore((s) => s.workflow);
   const theme = useReconStore((s) => s.theme);
   const edgeStyle = useReconStore((s) => s.edgeStyle);
   const addNode = useReconStore((s) => s.addNode);
   const addNodeAndConnect = useReconStore((s) => s.addNodeAndConnect);
   const insertNodeOnEdge = useReconStore((s) => s.insertNodeOnEdge);
+  const clearEdgeRoutes = useReconStore((s) => s.clearEdgeRoutes);
   const setQuickAddAnchor = useReconStore((s) => s.setQuickAddAnchor);
   const setToast = useReconStore((s) => s.setToast);
   const layoutAnimating = useReconStore((s) => s.layoutAnimating);
 
+  const canvasWrapperRef = useRef<HTMLDivElement | null>(null);
+  const smoothZoomRafRef = useRef<number | null>(null);
+  const smoothZoomTargetRef = useRef<number | null>(null);
+  const smoothZoomCursorRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const smoothZoomLastTsRef = useRef<number>(0);
+  const applyingSmoothZoomRef = useRef(false);
+
+  const cancelSmoothZoom = useCallback(() => {
+    if (smoothZoomRafRef.current !== null) {
+      cancelAnimationFrame(smoothZoomRafRef.current);
+      smoothZoomRafRef.current = null;
+    }
+    smoothZoomTargetRef.current = null;
+    smoothZoomLastTsRef.current = 0;
+  }, []);
+
+  useEffect(() => {
+    const el = canvasWrapperRef.current;
+    if (!el) return;
+
+    const stepLoop = (ts: number) => {
+      const targetZoom = smoothZoomTargetRef.current;
+      if (targetZoom === null) {
+        smoothZoomRafRef.current = null;
+        return;
+      }
+
+      const currentVp = getViewport();
+      const dtMs = smoothZoomLastTsRef.current > 0 ? ts - smoothZoomLastTsRef.current : 16;
+      smoothZoomLastTsRef.current = ts;
+
+      const { zoom: nextZoom, done } = stepExponentialZoom(currentVp.zoom, targetZoom, dtMs);
+      const { x: cursorX, y: cursorY } = smoothZoomCursorRef.current;
+      const nextVp = computeZoomAroundPoint(currentVp, nextZoom, cursorX, cursorY);
+
+      applyingSmoothZoomRef.current = true;
+      void setViewport(nextVp);
+      applyingSmoothZoomRef.current = false;
+
+      if (done) {
+        smoothZoomRafRef.current = null;
+        smoothZoomTargetRef.current = null;
+        smoothZoomLastTsRef.current = 0;
+      } else {
+        smoothZoomRafRef.current = requestAnimationFrame(stepLoop);
+      }
+    };
+
+    const handleWheel = (e: WheelEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target?.closest(
+          '.nowheel, .react-flow__minimap, .react-flow__controls, .react-flow__panel',
+        )
+      ) {
+        return;
+      }
+      if (e.deltaY === 0) return;
+
+      e.preventDefault();
+      const rect = el.getBoundingClientRect();
+      const cursorX = e.clientX - rect.left;
+      const cursorY = e.clientY - rect.top;
+      const factor = normalizeWheelZoomFactor(e.deltaY, e.deltaMode, e.ctrlKey);
+      const currentVp = getViewport();
+      const baseZoom = smoothZoomTargetRef.current ?? currentVp.zoom;
+      const nextTarget = clampZoom(baseZoom * factor, CANVAS_MIN_ZOOM, CANVAS_MAX_ZOOM);
+
+      const prefersReducedMotion =
+        typeof window !== 'undefined' &&
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+      if (prefersReducedMotion) {
+        cancelSmoothZoom();
+        applyingSmoothZoomRef.current = true;
+        void setViewport(computeZoomAroundPoint(currentVp, nextTarget, cursorX, cursorY));
+        applyingSmoothZoomRef.current = false;
+        return;
+      }
+
+      smoothZoomTargetRef.current = nextTarget;
+      smoothZoomCursorRef.current = { x: cursorX, y: cursorY };
+
+      if (smoothZoomRafRef.current === null) {
+        smoothZoomLastTsRef.current = performance.now();
+        smoothZoomRafRef.current = requestAnimationFrame(stepLoop);
+      }
+    };
+
+    el.addEventListener('wheel', handleWheel, { passive: false });
+    return () => {
+      el.removeEventListener('wheel', handleWheel);
+      cancelSmoothZoom();
+    };
+  }, [getViewport, setViewport, cancelSmoothZoom]);
+
+  const handleSmoothZoomIn = useCallback(() => {
+    cancelSmoothZoom();
+    void zoomIn({ duration: 220 });
+  }, [cancelSmoothZoom, zoomIn]);
+
+  const handleSmoothZoomOut = useCallback(() => {
+    cancelSmoothZoom();
+    void zoomOut({ duration: 220 });
+  }, [cancelSmoothZoom, zoomOut]);
+
+  const handleSmoothResetZoom = useCallback(() => {
+    cancelSmoothZoom();
+    void zoomTo(DEFAULT_CANVAS_ZOOM, { duration: 220 });
+  }, [cancelSmoothZoom, zoomTo]);
+
+  const handleSmoothFitView = useCallback(() => {
+    cancelSmoothZoom();
+    void fitView({
+      padding: 0.08,
+      minZoom: CANVAS_MIN_ZOOM,
+      maxZoom: DEFAULT_CANVAS_ZOOM,
+      duration: 240,
+    });
+  }, [cancelSmoothZoom, fitView]);
+
   const connectStartRef = useRef<OnConnectStartParams | null>(null);
   const [dropHintEdgeId, setDropHintEdgeId] = useState<string | null>(null);
+
+  // High-frequency node drag state stays strictly local to FlowCanvasInner so dragging
+  // never re-renders the surrounding WorkflowEditor shell, inspector, palette, or console.
+  const [localNodes, setLocalNodes] = useState<Node[]>(canonicalNodes);
+  const localNodesRef = useRef<Node[]>(canonicalNodes);
+  const isDraggingRef = useRef(false);
+
+  useEffect(() => {
+    if (isDraggingRef.current) return;
+    localNodesRef.current = canonicalNodes;
+    setLocalNodes(canonicalNodes);
+  }, [canonicalNodes]);
+
+  const onNodesChange: OnNodesChange<Node> = useCallback(
+    (changes) => {
+      const prevNodes = localNodesRef.current;
+      const nextRfNodes = changes.applyTo(prevNodes);
+      localNodesRef.current = nextRfNodes;
+      setLocalNodes(nextRfNodes);
+
+      let measuredChanged = false;
+      for (const n of nextRfNodes) {
+        if (
+          n.measured &&
+          (n.measured.width !== measuredMapRef.current[n.id]?.width ||
+            n.measured.height !== measuredMapRef.current[n.id]?.height)
+        ) {
+          if (!measuredChanged) {
+            measuredMapRef.current = { ...measuredMapRef.current };
+            measuredChanged = true;
+          }
+          measuredMapRef.current[n.id] = n.measured;
+        }
+      }
+
+      if (nextRfNodes.length !== prevNodes.length) {
+        const reconOnly = nextRfNodes.filter((n) => n.type === 'reconNode');
+        if (reconOnly.length !== workflowNodeCount) {
+          onCommitNodes(reconOnly, true);
+        }
+      }
+    },
+    [measuredMapRef, workflowNodeCount, onCommitNodes],
+  );
+
+  const onNodeDragStart = useCallback(() => {
+    isDraggingRef.current = true;
+    clearEdgeRoutes();
+  }, [clearEdgeRoutes]);
+
+  const onNodeDragStop = useCallback(() => {
+    isDraggingRef.current = false;
+    const reconOnly = localNodesRef.current.filter((n) => n.type === 'reconNode');
+    onCommitNodes(reconOnly, false);
+  }, [onCommitNodes]);
 
   const findClosestEdge = useCallback(
     (flowPos: { x: number; y: number }): WorkflowEdgeInstance | null => {
@@ -546,6 +825,7 @@ function FlowCanvasInner({
 
   return (
     <div
+      ref={canvasWrapperRef}
       className={`absolute inset-0 w-full h-full ${layoutAnimating ? 'rf-layout-animating' : ''}`}
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
@@ -562,6 +842,11 @@ function FlowCanvasInner({
         onNodeDragStart={onNodeDragStart}
         onNodeDragStop={onNodeDragStop}
         onEdgesChange={onEdgesChange}
+        onMoveStart={(event) => {
+          if (event && !applyingSmoothZoomRef.current) {
+            cancelSmoothZoom();
+          }
+        }}
         onConnect={(conn) => {
           connectStartRef.current = null;
           onConnect(conn);
@@ -603,15 +888,13 @@ function FlowCanvasInner({
           onDoubleClickNode(node.id);
         }}
         onPaneClick={onPaneClear}
-        snapToGrid
-        snapGrid={[20, 20]}
         deleteKeyCode={['Backspace', 'Delete']}
         edgesFocusable
-        minZoom={0.15}
-        maxZoom={2}
-        defaultViewport={{ x: 60, y: 60, zoom: 1 }}
-        fitView={hasNodes}
-        fitViewOptions={{ padding: 0.08, minZoom: 0.15, maxZoom: 1 }}
+        zoomOnScroll={false}
+        minZoom={CANVAS_MIN_ZOOM}
+        maxZoom={CANVAS_MAX_ZOOM}
+        defaultViewport={{ x: 60, y: 60, zoom: DEFAULT_CANVAS_ZOOM }}
+        fitViewOptions={{ padding: 0.08, minZoom: CANVAS_MIN_ZOOM, maxZoom: DEFAULT_CANVAS_ZOOM }}
       >
         {dotStyle && (
           <Background
@@ -622,18 +905,52 @@ function FlowCanvasInner({
           />
         )}
         <Controls
+          showZoom={false}
+          showFitView={false}
           showInteractive={false}
           style={{
             marginLeft: `${leftOverlayOffset + 12}px`,
             marginBottom: '12px',
             transition: 'margin-left 150ms ease',
           }}
-        />
-        <CanvasZoomBadge leftOffset={leftOverlayOffset} />
+        >
+          <ControlButton
+            onClick={handleSmoothZoomIn}
+            title="Zoom in"
+            aria-label="Zoom in"
+            data-testid="canvas-zoom-in"
+          >
+            <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+          </ControlButton>
+          <ControlButton
+            onClick={handleSmoothZoomOut}
+            title="Zoom out"
+            aria-label="Zoom out"
+            data-testid="canvas-zoom-out"
+          >
+            <Minus className="w-3.5 h-3.5" aria-hidden="true" />
+          </ControlButton>
+          <ControlButton
+            onClick={handleSmoothFitView}
+            title="Fit view"
+            aria-label="Fit view"
+            data-testid="canvas-fit-view"
+          >
+            <Maximize2 className="w-3.5 h-3.5" aria-hidden="true" />
+          </ControlButton>
+        </Controls>
+        <CanvasZoomBadge leftOffset={leftOverlayOffset} onResetZoom={handleSmoothResetZoom} />
         <CanvasAutoFit
           workflowId={workflowId}
           hasNodes={hasNodes}
           fitViewNonce={fitViewNonce}
+          layoutRecenterNonce={layoutRecenterNonce}
+          canonicalNodes={canonicalNodes}
+          measuredMapRef={measuredMapRef}
+          containerRef={canvasWrapperRef}
+          leftOverlayOffset={leftOverlayOffset}
+          rightOverlayOffset={rightOverlayOffset}
+          onCancelSmoothZoom={cancelSmoothZoom}
         />
 
         {/* Always-On Canvas Minimap (hidden < 640px, never clipped by console or right floating inspector) */}
@@ -674,7 +991,7 @@ function FlowCanvasInner({
       </ReactFlow>
     </div>
   );
-}
+});
 
 export function WorkflowEditor() {
   const workflow = useReconStore((s) => s.workflow);
@@ -699,6 +1016,7 @@ export function WorkflowEditor() {
   const redo = useReconStore((s) => s.redo);
   const autoLayout = useReconStore((s) => s.autoLayout);
   const fitViewNonce = useReconStore((s) => s.fitViewNonce);
+  const layoutRecenterNonce = useReconStore((s) => s.layoutRecenterNonce);
   const quickAddAnchor = useReconStore((s) => s.quickAddAnchor);
   const setQuickAddAnchor = useReconStore((s) => s.setQuickAddAnchor);
   const triggerMigrationNotice = useReconStore((s) => s.triggerMigrationNotice);
@@ -1001,19 +1319,11 @@ export function WorkflowEditor() {
     [dagValidation],
   );
 
-  const [localNodes, setLocalNodes] = useState<Node[]>([]);
-  const localNodesRef = useRef<Node[]>([]);
-  const isDraggingRef = useRef(false);
   const measuredMapRef = useRef<Record<string, { width?: number; height?: number }>>({});
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
 
-  useEffect(() => {
-    if (isDraggingRef.current) return;
-    if (!workflow) {
-      localNodesRef.current = [];
-      setLocalNodes([]);
-      return;
-    }
+  const canonicalNodes = useMemo<Node[]>(() => {
+    if (!workflow) return [];
     const stageNodes: Node[] = (workflow.stageGroups ?? []).map((sg) => ({
       id: `stage-${sg.id}`,
       type: 'stageGroup',
@@ -1059,9 +1369,7 @@ export function WorkflowEditor() {
         ...(measuredMapRef.current[n.id] ? { measured: measuredMapRef.current[n.id] } : {}),
       };
     });
-    const next: Node[] = [...stageNodes, ...chainLabelNodes, ...reconNodes];
-    localNodesRef.current = next;
-    setLocalNodes(next);
+    return [...stageNodes, ...chainLabelNodes, ...reconNodes];
   }, [workflow, selectedNodeId, issueNodeMap, layoutChainLabels]);
 
   useEffect(() => {
@@ -1110,30 +1418,10 @@ export function WorkflowEditor() {
     return clean as unknown as WorkflowNodeInstance['data'];
   };
 
-  const onNodesChange: OnNodesChange<Node> = useCallback(
-    (changes) => {
+  const handleCommitNodes = useCallback(
+    (reconOnly: Node[], isRemoval: boolean) => {
       if (!workflow) return;
-      const nextRfNodes = changes.applyTo(localNodesRef.current);
-      localNodesRef.current = nextRfNodes;
-      setLocalNodes(nextRfNodes);
-
-      const nextMeasured = { ...measuredMapRef.current };
-      let measuredChanged = false;
-      for (const n of nextRfNodes) {
-        if (
-          n.measured &&
-          (n.measured.width !== nextMeasured[n.id]?.width || n.measured.height !== nextMeasured[n.id]?.height)
-        ) {
-          nextMeasured[n.id] = n.measured;
-          measuredChanged = true;
-        }
-      }
-      if (measuredChanged) {
-        measuredMapRef.current = nextMeasured;
-      }
-
-      const reconOnly = nextRfNodes.filter((n) => n.type === 'reconNode');
-      if (reconOnly.length !== workflow.nodes.length) {
+      if (isRemoval) {
         const nextNodes: WorkflowNodeInstance[] = reconOnly.map((n: Node) => ({
           id: n.id,
           type: 'reconNode',
@@ -1142,40 +1430,70 @@ export function WorkflowEditor() {
         }));
         clearEdgeRoutes();
         setNodesAndEdges(nextNodes, workflow.edges, true);
+        return;
       }
+
+      const moved = reconOnly.some((n) => {
+        const orig = workflow.nodes.find((wn) => wn.id === n.id);
+        return (
+          !orig ||
+          Math.abs(orig.position.x - n.position.x) > 0.01 ||
+          Math.abs(orig.position.y - n.position.y) > 0.01
+        );
+      });
+      if (!moved) return;
+
+      const nextNodes: WorkflowNodeInstance[] = reconOnly.map((n: Node) => ({
+        id: n.id,
+        type: 'reconNode',
+        position: {
+          x: Math.round(n.position.x * 10) / 10,
+          y: Math.round(n.position.y * 10) / 10,
+        },
+        data: stripTransientNodeData(n.data as Record<string, unknown>),
+      }));
+      setNodesAndEdges(nextNodes, workflow.edges, true);
     },
     [workflow, setNodesAndEdges, clearEdgeRoutes],
   );
 
-  const onNodeDragStart = useCallback(() => {
-    isDraggingRef.current = true;
-    clearEdgeRoutes();
-  }, [clearEdgeRoutes]);
+  const handleSelectNode = useCallback(
+    (nodeId: string) => {
+      setSelectedEdgeId(null);
+      setSelectedNodeId(nodeId);
+      setQuickAddAnchor(null);
+      if (inspectorCollapsed) openInspectorPeek();
+    },
+    [setSelectedNodeId, setQuickAddAnchor, inspectorCollapsed, openInspectorPeek],
+  );
 
-  const onNodeDragStop = useCallback(() => {
-    isDraggingRef.current = false;
-    if (!workflow) return;
-    const currentNodes = localNodesRef.current.filter((n) => n.type === 'reconNode');
-    const moved = currentNodes.some((n) => {
-      const orig = workflow.nodes.find((wn) => wn.id === n.id);
-      return (
-        !orig ||
-        Math.abs(orig.position.x - n.position.x) > 0.01 ||
-        Math.abs(orig.position.y - n.position.y) > 0.01
-      );
-    });
-    if (!moved) return;
-    const nextNodes: WorkflowNodeInstance[] = currentNodes.map((n: Node) => ({
-      id: n.id,
-      type: 'reconNode',
-      position: {
-        x: Math.round(n.position.x * 10) / 10,
-        y: Math.round(n.position.y * 10) / 10,
-      },
-      data: stripTransientNodeData(n.data as Record<string, unknown>),
-    }));
-    setNodesAndEdges(nextNodes, workflow.edges, true);
-  }, [workflow, setNodesAndEdges]);
+  const handleSelectEdge = useCallback(
+    (edgeId: string) => {
+      setSelectedNodeId(null);
+      setSelectedEdgeId(edgeId);
+      setQuickAddAnchor(null);
+    },
+    [setSelectedNodeId, setQuickAddAnchor],
+  );
+
+  const handleDoubleClickNode = useCallback(
+    (nodeId: string) => {
+      const wfNode = workflow?.nodes.find((n) => n.id === nodeId);
+      if (wfNode?.data.type === 'javascript') {
+        setSelectedNodeId(wfNode.id);
+        setJsEditorNodeId(wfNode.id);
+      }
+    },
+    [workflow, setSelectedNodeId],
+  );
+
+  const handlePaneClear = useCallback(() => {
+    setSelectedNodeId(null);
+    setSelectedEdgeId(null);
+    setLogicMenuOpen(false);
+    setQuickAddAnchor(null);
+    if (inspectorCollapsed) setInspectorPeekOpen(false);
+  }, [setSelectedNodeId, setLogicMenuOpen, setQuickAddAnchor, inspectorCollapsed]);
 
   const onEdgesChange: OnEdgesChange<Edge> = useCallback(
     (changes) => {
@@ -1913,45 +2231,24 @@ export function WorkflowEditor() {
                 <ReactFlowProvider>
                   <FlowCanvasInner
                     workflowId={workflow.id}
-                    localNodes={localNodes}
+                    canonicalNodes={canonicalNodes}
+                    workflowNodeCount={workflow.nodes.length}
                     rfEdges={rfEdges}
                     dotStyle={dotStyle}
                     fitViewNonce={fitViewNonce}
+                    layoutRecenterNonce={layoutRecenterNonce}
                     hasNodes={workflow.nodes.length > 0}
                     hasTrigger={hasTrigger}
                     leftOverlayOffset={leftOverlayOffset}
                     rightOverlayOffset={rightOverlayOffset}
                     measuredMapRef={measuredMapRef}
-                    onNodesChange={onNodesChange}
-                    onNodeDragStart={onNodeDragStart}
-                    onNodeDragStop={onNodeDragStop}
+                    onCommitNodes={handleCommitNodes}
                     onEdgesChange={onEdgesChange}
                     onConnect={onConnect}
-                    onSelectNode={(nodeId) => {
-                      setSelectedEdgeId(null);
-                      setSelectedNodeId(nodeId);
-                      setQuickAddAnchor(null);
-                      if (inspectorCollapsed) openInspectorPeek();
-                    }}
-                    onSelectEdge={(edgeId) => {
-                      setSelectedNodeId(null);
-                      setSelectedEdgeId(edgeId);
-                      setQuickAddAnchor(null);
-                    }}
-                    onDoubleClickNode={(nodeId) => {
-                      const wfNode = workflow.nodes.find((n) => n.id === nodeId);
-                      if (wfNode?.data.type === 'javascript') {
-                        setSelectedNodeId(wfNode.id);
-                        setJsEditorNodeId(wfNode.id);
-                      }
-                    }}
-                    onPaneClear={() => {
-                      setSelectedNodeId(null);
-                      setSelectedEdgeId(null);
-                      setLogicMenuOpen(false);
-                      setQuickAddAnchor(null);
-                      if (inspectorCollapsed) setInspectorPeekOpen(false);
-                    }}
+                    onSelectNode={handleSelectNode}
+                    onSelectEdge={handleSelectEdge}
+                    onDoubleClickNode={handleDoubleClickNode}
+                    onPaneClear={handlePaneClear}
                   />
                 </ReactFlowProvider>
               )}
