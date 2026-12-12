@@ -19,7 +19,8 @@ export interface DagValidationError {
     | 'MISSING_SCOPE'
     | 'EMPTY_SCOPE_TRIGGER'
     | 'MISSING_API_KEY'
-    | 'RISKY_OPTION_CONFIRM';
+    | 'RISKY_OPTION_CONFIRM'
+    | 'SERVER_OFFLINE';
   nodeId?: string;
   edgeId?: string;
   message: string;
@@ -35,6 +36,7 @@ export interface DagValidationWarning {
 
 export type ValidationGroupCause =
   | 'no_server'
+  | 'server_offline'
   | 'tool_not_installed'
   | 'missing_api_key'
   | 'disconnected_node'
@@ -58,6 +60,7 @@ export interface GroupedValidationIssue {
   edgeIds: string[];
   fixAction?:
     | { type: 'assign_server_bulk' }
+    | { type: 'open_servers'; serverId?: string }
     | { type: 'install_tools'; tools: string[]; serverId?: string }
     | { type: 'open_api_keys'; keyIds: string[] }
     | { type: 'open_scope' }
@@ -202,6 +205,10 @@ export function validateAndPlanDag(
 
   // Tracking buckets for grouped issues
   const missingServerNodeIds: string[] = [];
+  const offlineServersById = new Map<
+    string,
+    { serverId: string; serverName: string; revoked: boolean; nodeIds: string[] }
+  >();
   const toolNotInstalledNodeIds: string[] = [];
   const missingToolBinaries = new Set<string>();
   const missingToolServerIds = new Set<string>();
@@ -277,19 +284,36 @@ export function validateAndPlanDag(
           message: `Node "${node.data.label}" references a server that no longer exists.`,
           fixHint: 'Re-bind this node to an active server or update Default server in Workflow Settings.',
         });
-      } else if (manifest?.binary && serverMap.has(resolvedServerId)) {
+      } else if (serverMap.has(resolvedServerId)) {
         const srv = serverMap.get(resolvedServerId)!;
-        const toolState = (srv.tools ?? srv.installedTools)?.[manifest.binary];
-        if (toolState && toolState.installed === false) {
-          toolNotInstalledNodeIds.push(node.id);
-          missingToolBinaries.add(manifest.binary);
-          missingToolServerIds.add(resolvedServerId);
-          warnings.push({
-            code: 'TOOL_NOT_INSTALLED',
-            nodeId: node.id,
-            message: `${manifest.binary} is not yet installed on "${srv.name}" (will auto-install on run or install now).`,
-            fixHint: `Install ${manifest.binary} on "${srv.name}" or let ReconFlow auto-install it before execution.`,
-          });
+        const isRevoked = Boolean(srv.agentRevokedAt);
+        const isOffline =
+          srv.connectionType === 'agent'
+            ? isRevoked ||
+              srv.agentOnline === false ||
+              (srv.agentOnline === undefined && (srv.status === 'offline' || srv.status === 'needs_attention'))
+            : srv.status === 'offline' || srv.status === 'needs_attention';
+        if (isOffline) {
+          let entry = offlineServersById.get(srv.id);
+          if (!entry) {
+            entry = { serverId: srv.id, serverName: srv.name, revoked: isRevoked, nodeIds: [] };
+            offlineServersById.set(srv.id, entry);
+          }
+          entry.nodeIds.push(node.id);
+        }
+        if (manifest?.binary) {
+          const toolState = (srv.tools ?? srv.installedTools)?.[manifest.binary];
+          if (toolState && toolState.installed === false) {
+            toolNotInstalledNodeIds.push(node.id);
+            missingToolBinaries.add(manifest.binary);
+            missingToolServerIds.add(resolvedServerId);
+            warnings.push({
+              code: 'TOOL_NOT_INSTALLED',
+              nodeId: node.id,
+              message: `${manifest.binary} is not yet installed on "${srv.name}" (will auto-install on run or install now).`,
+              fixHint: `Install ${manifest.binary} on "${srv.name}" or let ReconFlow auto-install it before execution.`,
+            });
+          }
         }
       }
     }
@@ -483,6 +507,32 @@ export function validateAndPlanDag(
       nodeIds: missingServerNodeIds,
       edgeIds: [],
       fixAction: { type: 'assign_server_bulk' },
+    });
+  }
+
+  // Emit workflow-scoped offline server issues (intentionally no nodeId on errors so individual nodes stay clean)
+  for (const offline of offlineServersById.values()) {
+    const title = offline.revoked
+      ? `Server "${offline.serverName}" has been revoked`
+      : `Server "${offline.serverName}" is offline`;
+    const fixHint = offline.revoked
+      ? `Re-enroll "${offline.serverName}" in Servers or switch affected nodes to an online server.`
+      : `Start the agent or bring "${offline.serverName}" online in Servers, or switch to an online server.`;
+    errors.push({
+      code: 'SERVER_OFFLINE',
+      message: `${title}.`,
+      fixHint,
+    });
+    issueGroups.push({
+      id: `group:server_offline:${offline.serverId}`,
+      cause: 'server_offline',
+      severity: 'blocking',
+      title,
+      description: `${offline.nodeIds.length} ${offline.nodeIds.length === 1 ? 'node uses' : 'nodes use'} "${offline.serverName}".`,
+      fixHint,
+      nodeIds: offline.nodeIds,
+      edgeIds: [],
+      fixAction: { type: 'open_servers', serverId: offline.serverId },
     });
   }
 
@@ -778,7 +828,7 @@ export function buildPerNodeIssuesMap(
   };
 
   for (const err of dagValidation.errors) {
-    if (!err.nodeId) continue;
+    if (!err.nodeId || err.code === 'SERVER_OFFLINE') continue;
     const entry = ensureEntry(err.nodeId, 'blocking');
     if (!entry.errors.includes(err.message)) {
       entry.errors.push(err.message);

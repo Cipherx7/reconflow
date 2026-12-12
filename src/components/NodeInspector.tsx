@@ -11,6 +11,7 @@ import {
   FileJson,
   HelpCircle,
   KeyRound,
+  Loader2,
   MessageSquarePlus,
   Play,
   RefreshCw,
@@ -53,6 +54,7 @@ export function NodeInspector({ headerAction }: { headerAction?: ReactNode }) {
   const setView = useReconStore((s) => s.setView);
   const setToast = useReconStore((s) => s.setToast);
   const runWorkflow = useReconStore((s) => s.runWorkflow);
+  const startingRun = useReconStore((s) => s.startingRun);
   const fetchToolHelp = useReconStore((s) => s.fetchToolHelp);
   const setJsEditorNodeId = useReconStore((s) => s.setJsEditorNodeId);
   const workspaceId = useReconStore((s) => s.workspaceId);
@@ -1117,19 +1119,31 @@ export function NodeInspector({ headerAction }: { headerAction?: ReactNode }) {
         <div className="pt-2 border-t border-[var(--rf-line)] flex flex-wrap gap-2">
           <button
             type="button"
+            disabled={startingRun}
+            aria-busy={startingRun}
             onClick={() => void runWorkflow({ mode: 'single_node', targetNodeId: node.id })}
-            className="flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] text-[12px] font-medium text-[var(--rf-fg)] hover:border-[var(--rf-accent)] transition-colors whitespace-nowrap"
+            className="flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] text-[12px] font-medium text-[var(--rf-fg)] hover:border-[var(--rf-accent)] active:scale-[0.96] disabled:opacity-65 disabled:cursor-wait cursor-pointer transition-all duration-150 whitespace-nowrap"
           >
-            <Play className="w-3 h-3" aria-hidden="true" />
-            Run node
+            {startingRun ? (
+              <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+            ) : (
+              <Play className="w-3 h-3" aria-hidden="true" />
+            )}
+            {startingRun ? 'Starting…' : 'Run node'}
           </button>
           <button
             type="button"
+            disabled={startingRun}
+            aria-busy={startingRun}
             onClick={() => void runWorkflow({ mode: 'from_node', targetNodeId: node.id })}
-            className="flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] text-[12px] font-medium text-[var(--rf-fg)] hover:border-[var(--rf-accent)] transition-colors whitespace-nowrap"
+            className="flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] text-[12px] font-medium text-[var(--rf-fg)] hover:border-[var(--rf-accent)] active:scale-[0.96] disabled:opacity-65 disabled:cursor-wait cursor-pointer transition-all duration-150 whitespace-nowrap"
           >
-            <FastForward className="w-3 h-3" aria-hidden="true" />
-            Run from here
+            {startingRun ? (
+              <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+            ) : (
+              <FastForward className="w-3 h-3" aria-hidden="true" />
+            )}
+            {startingRun ? 'Starting…' : 'Run from here'}
           </button>
         </div>
 

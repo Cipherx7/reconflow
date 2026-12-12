@@ -1029,15 +1029,6 @@ export async function startWorkflowRun(options: StartRunOptions): Promise<RunRec
               break;
             }
           }
-          if (plugin.tool && srv.agentMode === 'recon-only' && srv.tools[plugin.tool.binary]?.installed === false) {
-            preflightFailure = {
-              nodeId: node.id,
-              nodeLabel: node.data.label,
-              serverName: srv.name,
-              reason: `Required tool "${plugin.tool.binary}" is not installed on "${srv.name}" (recon-only mode). Install it on the server or enable allow-installs mode.`,
-            };
-            break;
-          }
         } else {
           if (srv.status === 'offline') {
             preflightFailure = {
@@ -1071,7 +1062,19 @@ export async function startWorkflowRun(options: StartRunOptions): Promise<RunRec
         if (nr.status === 'queued') {
           nr.status = 'skipped';
           nr.durationMs = null;
+          nr.skippedReason = preflightFailure.reason;
         }
+      }
+      const failedNodeResult = nodeResults[preflightFailure.nodeId];
+      if (failedNodeResult) {
+        failedNodeResult.error = preflightFailure.reason;
+        failedNodeResult.logs.push({
+          id: `log-preflight-${crypto.randomUUID().slice(0, 8)}`,
+          ts: finishedAt,
+          nodeId: preflightFailure.nodeId,
+          level: 'err',
+          message: `Preflight check failed: ${preflightFailure.reason}`,
+        });
       }
       run.status = 'failed';
       run.failureReason = preflightFailure.reason;

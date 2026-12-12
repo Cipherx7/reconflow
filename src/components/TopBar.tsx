@@ -53,6 +53,7 @@ export function TopBar() {
   const workflowTab = useReconStore((s) => s.workflowTab);
   const setWorkflowTab = useReconStore((s) => s.setWorkflowTab);
   const activeRun = useReconStore((s) => s.activeRun);
+  const startingRun = useReconStore((s) => s.startingRun);
   const runWorkflow = useReconStore((s) => s.runWorkflow);
   const stopActiveRun = useReconStore((s) => s.stopActiveRun);
   const setCommandPaletteOpen = useReconStore((s) => s.setCommandPaletteOpen);
@@ -68,8 +69,18 @@ export function TopBar() {
   const isSelfHosted = backendAvailable && deploymentMode === 'self-hosted';
 
   const [menuOpen, setMenuOpen] = useState(false);
+  const [runClickPulse, setRunClickPulse] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const menuRef = useRef<HTMLDivElement>(null);
+  const runPulseTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (runPulseTimerRef.current !== null) {
+        window.clearTimeout(runPulseTimerRef.current);
+      }
+    };
+  }, []);
 
   const inWorkflow = view === 'workflow' && Boolean(workflow);
   const isWorkflowRunActive =
@@ -304,8 +315,9 @@ export function TopBar() {
           isWorkflowRunActive ? (
             <button
               type="button"
+              data-testid="stop-workflow-btn"
               onClick={() => void stopActiveRun()}
-              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-[13px] font-medium rounded-md bg-[var(--rf-bad)] text-white hover:brightness-110 transition-all whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-[13px] font-medium rounded-md bg-[var(--rf-bad)] text-white hover:brightness-110 active:scale-[0.96] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--rf-bad)]/60 cursor-pointer transition-all duration-150 whitespace-nowrap shrink-0"
             >
               <Square className="w-3.5 h-3.5 fill-current" aria-hidden="true" />
               Stop run
@@ -313,11 +325,40 @@ export function TopBar() {
           ) : (
             <button
               type="button"
-              onClick={() => void runWorkflow({ mode: 'all' })}
-              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-[13px] font-medium rounded-md bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] hover:brightness-105 transition-all whitespace-nowrap shrink-0"
+              data-testid="run-workflow-btn"
+              data-state={startingRun ? 'starting' : runClickPulse ? 'clicked' : 'idle'}
+              aria-busy={startingRun}
+              disabled={startingRun}
+              onClick={() => {
+                setRunClickPulse(true);
+                if (runPulseTimerRef.current !== null) {
+                  window.clearTimeout(runPulseTimerRef.current);
+                }
+                runPulseTimerRef.current = window.setTimeout(() => {
+                  setRunClickPulse(false);
+                  runPulseTimerRef.current = null;
+                }, 260);
+                void runWorkflow({ mode: 'all' });
+              }}
+              className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 text-[13px] font-medium rounded-md bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--rf-accent)]/60 focus-visible:ring-offset-1 focus-visible:ring-offset-[var(--rf-panel)] transition-all duration-150 whitespace-nowrap shrink-0 ${
+                startingRun
+                  ? 'opacity-90 cursor-wait ring-2 ring-[var(--rf-accent)]/45'
+                  : runClickPulse
+                    ? 'scale-[0.96] brightness-110 ring-2 ring-[var(--rf-accent)]/50 cursor-pointer'
+                    : 'hover:brightness-105 active:scale-[0.96] cursor-pointer'
+              }`}
             >
-              <Play className="w-3.5 h-3.5 fill-current" aria-hidden="true" />
-              Run workflow
+              {startingRun ? (
+                <>
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                  Starting…
+                </>
+              ) : (
+                <>
+                  <Play className="w-3.5 h-3.5 fill-current" aria-hidden="true" />
+                  Run workflow
+                </>
+              )}
             </button>
           )
         ) : (

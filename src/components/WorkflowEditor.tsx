@@ -716,6 +716,11 @@ export function WorkflowEditor() {
   const updateServerTool = useReconStore((s) => s.updateServerTool);
   const assignServerModalOpen = useReconStore((s) => s.assignServerModalOpen);
   const setAssignServerModalOpen = useReconStore((s) => s.setAssignServerModalOpen);
+  const issuesPanelOpen = useReconStore((s) => s.issuesPanelOpen);
+  const setIssuesPanelOpen = useReconStore((s) => s.setIssuesPanelOpen);
+  const preRunIssues = useReconStore((s) => s.preRunIssues);
+  const clearPreRunIssues = useReconStore((s) => s.clearPreRunIssues);
+  const setSelectedServerId = useReconStore((s) => s.setSelectedServerId);
   const bulkAssignServerToUnassignedNodes = useReconStore((s) => s.bulkAssignServerToUnassignedNodes);
   const saveWorkflowSettings = useReconStore((s) => s.saveWorkflowSettings);
   const setToast = useReconStore((s) => s.setToast);
@@ -946,7 +951,19 @@ export function WorkflowEditor() {
     [paletteWidth, inspectorWidth],
   );
 
-  const [logicMenuOpen, setLogicMenuOpen] = useState(false);
+  const logicMenuOpen = issuesPanelOpen;
+  const setLogicMenuOpen = useCallback(
+    (next: boolean | ((prev: boolean) => boolean)) => {
+      const value = typeof next === 'function' ? next(issuesPanelOpen) : next;
+      setIssuesPanelOpen(value);
+    },
+    [issuesPanelOpen, setIssuesPanelOpen],
+  );
+
+  useEffect(() => {
+    clearPreRunIssues();
+    setIssuesPanelOpen(false);
+  }, [workflow?.id, clearPreRunIssues, setIssuesPanelOpen]);
 
   const configuredApiKeyIds = useMemo(
     () => new Set(workspaceApiKeyMeta.map((k) => k.id)),
@@ -1414,6 +1431,14 @@ export function WorkflowEditor() {
         setAssignServerModalOpen(true);
         return;
       }
+      if (action.type === 'open_servers') {
+        setLogicMenuOpen(false);
+        if (action.serverId) {
+          setSelectedServerId(action.serverId);
+        }
+        setView('servers');
+        return;
+      }
       if (action.type === 'install_tools') {
         const srvId = action.serverId ?? servers[0]?.id;
         if (srvId) {
@@ -1443,6 +1468,8 @@ export function WorkflowEditor() {
     [
       servers,
       setAssignServerModalOpen,
+      setLogicMenuOpen,
+      setSelectedServerId,
       setView,
       updateServerTool,
       setWorkflowTab,
@@ -1452,7 +1479,19 @@ export function WorkflowEditor() {
     ],
   );
 
-  const issueGroups = dagValidation?.issueGroups ?? [];
+  const issueGroups = useMemo(() => {
+    const base = dagValidation?.issueGroups ?? [];
+    if (preRunIssues.length === 0) return base;
+    const seenIds = new Set(base.map((g) => g.id));
+    const merged = [...base];
+    for (const extra of preRunIssues) {
+      if (!seenIds.has(extra.id)) {
+        seenIds.add(extra.id);
+        merged.unshift(extra);
+      }
+    }
+    return merged;
+  }, [dagValidation, preRunIssues]);
   const blockingGroupCount = issueGroups.filter((g) => g.severity === 'blocking').length;
   const totalGroupCount = issueGroups.length;
 
@@ -2070,7 +2109,7 @@ export function WorkflowEditor() {
                         )}
 
                         {group.fixAction && (
-                          <div className="pt-1">
+                          <div className="pt-1 flex flex-wrap items-center gap-1.5">
                             <button
                               type="button"
                               onClick={() => handleFixIssueGroup(group)}
@@ -2079,14 +2118,28 @@ export function WorkflowEditor() {
                             >
                               {group.fixAction.type === 'assign_server_bulk'
                                 ? 'Assign server to unassigned nodes'
-                                : group.fixAction.type === 'install_tools'
-                                  ? `Install ${group.fixAction.tools.length === 1 ? group.fixAction.tools[0] : `${group.fixAction.tools.length} tools`}`
-                                  : group.fixAction.type === 'open_api_keys'
-                                    ? 'Configure API keys'
-                                    : group.fixAction.type === 'open_scope'
-                                      ? 'Open Scope settings'
-                                      : 'Inspect node'}
+                                : group.fixAction.type === 'open_servers'
+                                  ? 'Open Servers'
+                                  : group.fixAction.type === 'install_tools'
+                                    ? `Install ${group.fixAction.tools.length === 1 ? group.fixAction.tools[0] : `${group.fixAction.tools.length} tools`}`
+                                    : group.fixAction.type === 'open_api_keys'
+                                      ? 'Configure API keys'
+                                      : group.fixAction.type === 'open_scope'
+                                        ? 'Open Scope settings'
+                                        : 'Inspect node'}
                             </button>
+                            {group.fixAction.type === 'open_servers' && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setLogicMenuOpen(false);
+                                  setWorkflowTab('settings');
+                                }}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-[var(--rf-line)] bg-[var(--rf-bg)] text-[var(--rf-fg)] text-[11px] font-medium hover:border-[var(--rf-accent)] transition-colors"
+                              >
+                                Switch server
+                              </button>
+                            )}
                           </div>
                         )}
                       </div>

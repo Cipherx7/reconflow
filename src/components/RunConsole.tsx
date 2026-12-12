@@ -296,19 +296,19 @@ export function RunConsole() {
         <div className="flex items-center gap-3 text-[11.5px] font-mono text-[var(--rf-mut)] shrink-0">
           {activeRun && (
             <>
-              <span
-                className={
-                  activeRun.status === 'done'
-                    ? 'text-[var(--rf-ok)]'
-                    : activeRun.status === 'failed'
-                      ? 'text-[var(--rf-bad)]'
+              {activeRun.status !== 'failed' && (
+                <span
+                  className={
+                    activeRun.status === 'done'
+                      ? 'text-[var(--rf-ok)]'
                       : activeRun.status === 'running'
                         ? 'text-[var(--rf-warn)]'
                         : 'text-[var(--rf-mut)]'
-                }
-              >
-                {activeRun.status}
-              </span>
+                  }
+                >
+                  {activeRun.status}
+                </span>
+              )}
               {activeRun.totalDroppedOutOfScope > 0 && (
                 <span className="text-[var(--rf-warn)] hidden sm:inline">
                   {activeRun.totalDroppedOutOfScope} out-of-scope dropped
@@ -365,39 +365,6 @@ export function RunConsole() {
                     );
                   })}
               </div>
-              {activeRun && selectedLogNodeId !== 'all' && activeRun.nodeResults[selectedLogNodeId] && (() => {
-                const nr = activeRun.nodeResults[selectedLogNodeId]!;
-                return (
-                  <div
-                    data-testid="console-node-summary-bar"
-                    className="px-3 py-1.5 border-b border-white/10 bg-black/25 flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[11px] text-[#9fb3c3]"
-                  >
-                    <span>
-                      in <strong className="text-white">{nr.inputCount ?? 0}</strong> → out{' '}
-                      <strong className="text-[#5fd08f]">{nr.itemCount ?? nr.items.length}</strong>
-                    </span>
-                    <span>
-                      dropped <strong className="text-[#e6b457]">{nr.droppedOutOfScope ?? 0}</strong>
-                    </span>
-                    <span>
-                      parse_errors <strong className={nr.malformedLines ? 'text-[#f08a7d]' : 'text-white'}>{nr.malformedLines ?? 0}</strong>
-                    </span>
-                    {nr.durationMs != null && (
-                      <span>
-                        duration <strong className="text-white">{(nr.durationMs / 1000).toFixed(1)}s</strong>
-                      </span>
-                    )}
-                    {nr.toolVersion && (
-                      <span>
-                        ver <strong className="text-white">{nr.toolVersion}</strong>
-                      </span>
-                    )}
-                    {nr.skippedReason && (
-                      <span className="text-[#e6b457]">skipped: {nr.skippedReason}</span>
-                    )}
-                  </div>
-                );
-              })()}
               <div className="flex-1 overflow-y-auto px-3 py-2 font-mono text-[12px] leading-[1.55]">
                 {allLogs.length === 0 ? (
                   <div className="text-[#7f95a6]">

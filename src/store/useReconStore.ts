@@ -55,6 +55,7 @@ import {
   getDownstreamSubgraph,
   isServerRequiringNode,
   validateAndPlanDag,
+  type GroupedValidationIssue,
 } from '../shared/dag';
 import {
   computeLayeredLayout,
@@ -312,6 +313,7 @@ interface ReconStoreState {
   selectedServerId: string | null;
   runs: RunRecord[];
   activeRun: RunRecord | null;
+  startingRun: boolean;
   templates: WorkflowTemplate[];
   customTemplates: WorkflowTemplate[];
   workspaceApiKeyMeta: StoredApiKeyMeta[];
@@ -339,6 +341,8 @@ interface ReconStoreState {
   fitViewNonce: number;
   lastChosenServerIdByWorkflow: Record<string, string>;
   assignServerModalOpen: boolean;
+  issuesPanelOpen: boolean;
+  preRunIssues: GroupedValidationIssue[];
 
   // Onboarding live session & guided wizard
   onboardingSessions: Record<string, OnboardingSession>;
@@ -369,6 +373,8 @@ interface ReconStoreState {
   setJsEditorNodeId: (nodeId: string | null) => void;
   setHoveredNodeId: (nodeId: string | null) => void;
   setAssignServerModalOpen: (open: boolean) => void;
+  setIssuesPanelOpen: (open: boolean) => void;
+  clearPreRunIssues: () => void;
   clearEdgeRoutes: () => void;
   setCloudHistoryOpen: (open: boolean) => void;
   dismissRecoveryBanner: () => void;
@@ -1308,6 +1314,7 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
     selectedServerId: null,
     runs: [],
     activeRun: null,
+    startingRun: false,
     templates: [],
     customTemplates: [],
     workspaceApiKeyMeta: [],
@@ -1345,6 +1352,8 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
     fitViewNonce: 0,
     lastChosenServerIdByWorkflow: {},
     assignServerModalOpen: false,
+    issuesPanelOpen: false,
+    preRunIssues: [],
 
     onboardingSessions: {},
     connectionReports: {},
@@ -1445,6 +1454,8 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
     setJsEditorNodeId: (jsEditorNodeId) => set({ jsEditorNodeId }),
     setHoveredNodeId: (hoveredNodeId) => set({ hoveredNodeId }),
     setAssignServerModalOpen: (assignServerModalOpen) => set({ assignServerModalOpen }),
+    setIssuesPanelOpen: (issuesPanelOpen) => set({ issuesPanelOpen }),
+    clearPreRunIssues: () => set({ preRunIssues: [] }),
     clearEdgeRoutes: () => set({ edgeRoutes: {} }),
     setCloudHistoryOpen: (cloudHistoryOpen) => {
       // Legacy trigger now navigates directly to the dedicated Versions tab
@@ -3604,7 +3615,7 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
 
     runWorkflow: async (opts) => {
       const wf = get().workflow;
-      if (!wf) return;
+      if (!wf || get().startingRun) return;
 
       // Enforce workflow logic rules immediately (blank canvas, missing Target node, disconnected nodes, etc.)
       let targetNodeIds: Set<string> | undefined;
@@ -3621,11 +3632,10 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
         const hasMissingServer = plan.issueGroups.some((g) => g.cause === 'no_server');
         if (hasMissingServer) {
           set({ assignServerModalOpen: true });
+          showToast('info', 'Assign an execution server to run this workflow.');
           return;
         }
-        const first = plan.errors[0]!;
-        if (first.nodeId) set({ selectedNodeId: first.nodeId });
-        showToast('err', `Workflow logic error: ${first.message} ${first.fixHint}`);
+        set({ issuesPanelOpen: true });
         return;
       }
 
@@ -3647,16 +3657,77 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
         return;
       }
 
+      set({ startingRun: true, preRunIssues: [] });
       try {
-        // Flush any pending local graph edits cleanly via the single-flight saver before launching the run
+        // Flush any pending local graph edits cleanly via the single-flight saver before checking/launching
         await workflowSaver.flushNow();
         const latestWf = get().workflow ?? wf;
-        const allServerIds = Array.from(
-          new Set(
-            latestWf.nodes.map((n) => n.data.serverId).filter((id): id is string => Boolean(id)),
-          ),
-        );
-        const sshServerIds = allServerIds.filter((id) => {
+        const nodesToExecute = targetNodeIds
+          ? latestWf.nodes.filter((n) => targetNodeIds!.has(n.id))
+          : latestWf.nodes;
+        const defaultSrvId = latestWf.settings?.defaultServerId ?? null;
+        const requiredServerNodeMap = new Map<string, string[]>();
+        for (const n of nodesToExecute) {
+          if (!isServerRequiringNode(n.data.type)) continue;
+          const sid = n.data.serverId || defaultSrvId || null;
+          if (!sid) continue;
+          const list = requiredServerNodeMap.get(sid) ?? [];
+          list.push(n.id);
+          requiredServerNodeMap.set(sid, list);
+        }
+        const requiredServerIds = Array.from(requiredServerNodeMap.keys());
+
+        // Fast live server-online check BEFORE starting any workflow run
+        if (requiredServerIds.length > 0) {
+          const checkRes = await apiFetch<{
+            allOnline: boolean;
+            offlineServers: Array<{
+              serverId: string;
+              serverName: string;
+              connectionType: 'agent' | 'ssh';
+              online: boolean;
+              reason: string | null;
+            }>;
+            servers?: ServerRecord[];
+          }>(
+            '/api/servers/quick-status',
+            {
+              method: 'POST',
+              body: JSON.stringify({ serverIds: requiredServerIds }),
+            },
+            getAuth(),
+          );
+          if (Array.isArray(checkRes.servers)) {
+            set({ servers: checkRes.servers });
+          }
+          if (!checkRes.allOnline && checkRes.offlineServers.length > 0) {
+            const offlineIssues: GroupedValidationIssue[] = checkRes.offlineServers.map((off) => {
+              const affectedNodeIds = requiredServerNodeMap.get(off.serverId) ?? [];
+              return {
+                id: `group:server_offline:${off.serverId}`,
+                cause: 'server_offline',
+                severity: 'blocking',
+                title: `Server "${off.serverName}" is offline`,
+                description: `${affectedNodeIds.length} ${affectedNodeIds.length === 1 ? 'node uses' : 'nodes use'} "${off.serverName}".`,
+                fixHint:
+                  off.reason ||
+                  `Bring "${off.serverName}" online in Servers or switch affected nodes to an online server.`,
+                nodeIds: affectedNodeIds,
+                edgeIds: [],
+                fixAction: { type: 'open_servers', serverId: off.serverId },
+              };
+            });
+            set({
+              preRunIssues: offlineIssues,
+              issuesPanelOpen: true,
+              view: 'workflow',
+              workflowTab: 'graph',
+            });
+            return;
+          }
+        }
+
+        const sshServerIds = requiredServerIds.filter((id) => {
           const srv = get().servers.find((s) => s.id === id);
           return !srv || srv.connectionType !== 'agent';
         });
@@ -3679,9 +3750,35 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
           getAuth(),
         );
 
+        if (res.run.status === 'failed' && (res.run.failureReason || res.run.failedReason)) {
+          const reason = res.run.failureReason || res.run.failedReason || 'Workflow could not start.';
+          set({
+            runs: [res.run, ...get().runs.filter((r) => r.id !== res.run.id)],
+            preRunIssues: [
+              {
+                id: `group:server_offline:run-${res.run.id}`,
+                cause: 'server_offline',
+                severity: 'blocking',
+                title: 'Execution server preflight failed',
+                description: reason,
+                fixHint: reason,
+                nodeIds: res.run.failedNodeId ? [res.run.failedNodeId] : [],
+                edgeIds: [],
+                fixAction: { type: 'open_servers' },
+              },
+            ],
+            issuesPanelOpen: true,
+            view: 'workflow',
+            workflowTab: 'graph',
+          });
+          return;
+        }
+
         set({
           activeRun: res.run,
           runs: [res.run, ...get().runs.filter((r) => r.id !== res.run.id)],
+          preRunIssues: [],
+          issuesPanelOpen: false,
           consoleOpen: true,
           consoleTab: 'logs',
           selectedLogNodeId: opts?.targetNodeId ?? 'all',
@@ -3689,10 +3786,29 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
           workflowTab: 'graph',
         });
 
+        showToast('ok', `Started "${latestWf.name}"`);
         attachRunStream(res.run.id);
         void get().loadWorkflowVersions(latestWf.id);
       } catch (err) {
-        showToast('err', err instanceof Error ? err.message : 'Unable to start workflow');
+        const msg = err instanceof Error ? err.message : 'Unable to start workflow';
+        set({
+          preRunIssues: [
+            {
+              id: 'group:server_offline:start-error',
+              cause: 'server_offline',
+              severity: 'blocking',
+              title: 'Unable to start workflow',
+              description: msg,
+              fixHint: msg,
+              nodeIds: [],
+              edgeIds: [],
+              fixAction: { type: 'open_servers' },
+            },
+          ],
+          issuesPanelOpen: true,
+        });
+      } finally {
+        set({ startingRun: false });
       }
     },
 

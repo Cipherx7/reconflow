@@ -663,6 +663,9 @@ export interface ServerRecord {
 export interface ServerSummary {
   id: string;
   name: string;
+  connectionType?: 'ssh' | 'agent';
+  agentOnline?: boolean;
+  agentRevokedAt?: string | null;
   status?: ServerStatus;
   tools?: Record<string, ToolVersionInfo>;
   installedTools?: Record<string, ToolVersionInfo>;

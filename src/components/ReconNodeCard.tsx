@@ -20,6 +20,7 @@ import { isJsNodeValidated, isServerRequiringNode } from '../shared/dag';
 import { getNodePlugin } from '../shared/nodes';
 import type { WorkflowNodeData } from '../shared/types';
 import { useReconStore } from '../store/useReconStore';
+import { computeCompactNodeTypography } from '../utils/compactNodeSizing';
 import { RiskBadge } from './RiskBadge';
 
 const COMPACT_ZOOM_THRESHOLD = 0.55;
@@ -144,9 +145,8 @@ function ReconNodeCardInner({ id, data, selected, positionAbsoluteX, positionAbs
   const outputs = plugin?.outputs ?? [];
   const showQuickAddControls = cardHovered || Boolean(selected);
 
-  // Restrained inverse-scale in compact mode so tool names fit cleanly without feeling oversized
-  const compactFontPx = Math.min(15, Math.max(11.5, Math.round(6.6 / Math.max(zoom, 0.35))));
-  const compactIconPx = Math.min(14, Math.max(11, Math.round(6 / Math.max(zoom, 0.35))));
+  // Balanced inverse-scale in compact mode so tool titles stay crisp & readable when zoomed out
+  const { fontSizePx: compactFontPx, iconSizePx: compactIconPx } = computeCompactNodeTypography(zoom);
   const tooltipScale = zoom < 0.85 ? Math.min(2.3, Number((1 / Math.max(zoom, 0.35)).toFixed(2))) : 1;
 
   const handlePlusPointerDown = (
@@ -498,10 +498,10 @@ function ReconNodeCardInner({ id, data, selected, positionAbsoluteX, positionAbs
         </div>
 
         {/* Passive-only skip notice */}
-        {(runNode?.skippedReason || willBeSkippedByPassive) && (
+        {willBeSkippedByPassive && (
           <div className="px-2.5 pb-2">
             <div className="inline-flex items-center gap-1 max-w-full font-mono text-[10px] px-1.5 py-0.5 rounded border border-[var(--rf-line)] text-[var(--rf-mut)] bg-[var(--rf-bg)] truncate">
-              {runNode?.skippedReason ?? 'Skipped in Passive-only mode'}
+              Skipped in Passive-only mode
             </div>
           </div>
         )}
@@ -550,9 +550,11 @@ function ReconNodeCardInner({ id, data, selected, positionAbsoluteX, positionAbs
                 <>
                   <span
                     className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                      server.status === 'online' || server.agentOnline
+                      (server.connectionType === 'agent'
+                        ? Boolean(server.agentOnline)
+                        : server.status === 'online')
                         ? 'bg-[var(--rf-ok)]'
-                        : server.status === 'needs_attention'
+                        : server.status === 'needs_attention' || Boolean(server.agentRevokedAt)
                           ? 'bg-[var(--rf-bad)]'
                           : 'bg-[var(--rf-warn)]'
                     }`}
@@ -571,10 +573,10 @@ function ReconNodeCardInner({ id, data, selected, positionAbsoluteX, positionAbs
         )}
       </div>
 
-      {/* Compact Zoom Overlay (< 55% zoom): Small crisp icon + node name, smoothly cross-faded */}
+      {/* Compact Zoom Overlay (< 55% zoom): Crisp readable icon + node title, smoothly cross-faded */}
       <div
         aria-hidden={!isCompactZoom}
-        className={`absolute inset-0 flex items-center justify-center gap-1.5 px-2.5 transition-[opacity,transform] duration-150 ease-out ${
+        className={`absolute inset-0 flex items-center justify-center gap-2 px-3 py-2 transition-[opacity,transform] duration-150 ease-out ${
           isCompactZoom
             ? 'opacity-100 scale-100 pointer-events-auto'
             : 'opacity-0 scale-[1.03] pointer-events-none'
@@ -586,8 +588,9 @@ function ReconNodeCardInner({ id, data, selected, positionAbsoluteX, positionAbs
           aria-hidden="true"
         />
         <span
+          data-testid={`compact-node-title-${id}`}
           style={{ fontSize: `${compactFontPx}px`, lineHeight: 1.15 }}
-          className="font-mono font-semibold text-[var(--rf-fg)] truncate"
+          className="font-sans font-semibold tracking-tight text-[var(--rf-fg)] line-clamp-2 text-center break-words"
         >
           {nodeData.label}
         </span>

@@ -61,6 +61,7 @@ import {
 } from './src/server/engine';
 import { sanitizeToolsRecord } from './src/shared/toolVersion';
 import { getNextCronDate } from './src/shared/cron';
+import { quickCheckServersOnline } from './src/server/serverStatusCheck';
 import { startScheduler, stopScheduler } from './src/server/scheduler';
 import {
   checkAllServerTools,
@@ -878,10 +879,27 @@ async function bootstrap() {
   // ---- Protected API middleware ----
   app.use('/api', apiLimiter, resolveWorkspaceAuth, csrfProtection);
 
+  const reconcileLiveServers = <T extends { id: string; connectionType?: string; status: string; agentOnline?: boolean; agentRevokedAt?: string | null }>(
+    list: T[],
+  ): T[] =>
+    list.map((srv) => {
+      if (srv.connectionType !== 'agent') return srv;
+      const connected = agentRelay.isAgentConnected(srv.id);
+      const nextStatus = srv.agentRevokedAt
+        ? 'needs_attention'
+        : connected
+          ? 'online'
+          : srv.status === 'online'
+            ? 'offline'
+            : srv.status;
+      if (srv.agentOnline === connected && srv.status === nextStatus) return srv;
+      return { ...srv, agentOnline: connected, status: nextStatus };
+    });
+
   // ---- Bootstrap payload ----
   app.get('/api/bootstrap', (req: AuthenticatedRequest, res) => {
     const ws = req.user!.workspaceId;
-    const servers = db.listServers(ws);
+    const servers = reconcileLiveServers(db.listServers(ws));
     const workflows = db.listWorkflows(ws);
     const runs = db.listRuns(ws, 50);
     const settings = db.getSettings(ws);
@@ -1469,7 +1487,46 @@ async function bootstrap() {
 
   // ---- Servers & Credentials (Agent Default + Private Self-Host SSH) ----
   app.get('/api/servers', (req: AuthenticatedRequest, res) => {
-    res.json({ servers: db.listServers(req.user!.workspaceId) });
+    res.json({ servers: reconcileLiveServers(db.listServers(req.user!.workspaceId)) });
+  });
+
+  // Fast pre-run server reachability check (instant WebSocket check for agents, fast 2s TCP probe for SSH)
+  app.post('/api/servers/quick-status', async (req: AuthenticatedRequest, res) => {
+    const parsed = z
+      .object({
+        serverIds: z.array(z.string().min(1).max(120)).max(50),
+      })
+      .safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid serverIds payload' });
+      return;
+    }
+    const workspaceId = req.user!.workspaceId;
+    const settings = db.getSettings(workspaceId);
+    const simulated = settings.transportMode === 'mock' && isMockTransportAllowed();
+    const summary = await quickCheckServersOnline({
+      serverIds: parsed.data.serverIds,
+      getServer: (id) => db.getServer(workspaceId, id),
+      isAgentConnected: (id) => agentRelay.isAgentConnected(id),
+      updateServerStatus: (id, status, latencyMs) => {
+        const srv = db.getServer(workspaceId, id);
+        if (!srv) return;
+        if (srv.connectionType === 'agent') {
+          db.setAgentConnectionState(id, status === 'online', latencyMs != null ? { latencyMs } : undefined);
+        } else {
+          db.updateServerRuntime(workspaceId, id, {
+            status,
+            ...(latencyMs != null ? { latencyMs } : {}),
+          });
+        }
+      },
+      simulated,
+      sshTimeoutMs: 2000,
+    });
+    res.json({
+      ...summary,
+      servers: reconcileLiveServers(db.listServers(workspaceId)),
+    });
   });
 
   // Create an Agent-based server (default in both public & self-hosted modes)
