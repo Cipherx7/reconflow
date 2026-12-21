@@ -1,6 +1,6 @@
 # Visual Triage
 
-> **ID:** `visual-triage` · **Version:** `undefined` · **Category:** Screenshots · **Difficulty:** beginner · **Risk:** Third-party probe (opt-in) · **Est. Runtime:** undefined
+> **ID:** `visual-triage` · **Version:** `1.0.0` · **Category:** Screenshots · **Difficulty:** beginner · **Risk:** Active · **Est. Runtime:** 3–8 min
 
 Discover subdomains, probe live web surfaces with HTTPX, capture lightweight screenshot metadata with Gowitness (thumbnails loaded on demand), and generate a visual triage report.
 
@@ -14,11 +14,11 @@ Discover subdomains, probe live web surfaces with HTTPX, capture lightweight scr
 
 | Node ID | Type | Label |
 | --- | --- | --- |
-| `vt1` | [`reconNode`](../tools/reconNode.md) |  |
-| `vt2` | [`reconNode`](../tools/reconNode.md) |  |
-| `vt3` | [`reconNode`](../tools/reconNode.md) |  |
-| `vt4` | [`reconNode`](../tools/reconNode.md) |  |
-| `vt5` | [`reconNode`](../tools/reconNode.md) |  |
+| `vt1` | [`target`](../tools/target.md) | Target |
+| `vt2` | [`subfinder`](../tools/subfinder.md) | Subfinder |
+| `vt3` | [`httpx`](../tools/httpx.md) | HTTPX Probe |
+| `vt4` | [`gowitness`](../tools/gowitness.md) | Gowitness Capture |
+| `vt5` | [`export`](../tools/export.md) | Export Visual Report |
 
 ## Connections
 

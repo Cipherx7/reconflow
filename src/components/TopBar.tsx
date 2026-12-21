@@ -5,7 +5,6 @@ import {
   Cloud,
   CloudOff,
   Command,
-  CreditCard,
   FileCode2,
   HardDrive,
   History,
@@ -26,7 +25,6 @@ const NAV_ITEMS: Array<{ id: AppView; label: string; icon: typeof LayoutGrid }> 
   { id: 'servers', label: 'Servers', icon: Server },
   { id: 'runs', label: 'Runs', icon: History },
   { id: 'templates', label: 'Templates', icon: FileCode2 },
-  { id: 'pricing', label: 'Pricing', icon: CreditCard },
   { id: 'settings', label: 'Settings', icon: Settings },
 ];
 
@@ -151,10 +149,10 @@ export function TopBar() {
         </button>
         <button
           type="button"
-          onClick={() => setView('pricing')}
-          title="View edition and plans"
+          onClick={() => (inWorkflow ? requestWorkflowExit('settings') : setView('settings'))}
+          title="Open edition, license, and billing settings"
           data-testid="topbar-edition-badge"
-          className="hidden sm:inline-flex items-center px-1.5 py-0.5 rounded border border-[var(--rf-line)] bg-[var(--rf-bg)] font-mono text-[9.5px] uppercase tracking-wider text-[var(--rf-mut)] hover:text-[var(--rf-fg)] hover:border-[var(--rf-accent)]/60 transition-colors"
+          className="hidden sm:inline-flex items-center font-mono text-[10px] uppercase tracking-wider text-[var(--rf-mut)] hover:text-[var(--rf-fg)] transition-colors"
         >
           Community
         </button>

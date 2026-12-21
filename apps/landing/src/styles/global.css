@@ -41,7 +41,8 @@ svg {
 
 button,
 input,
-select {
+select,
+textarea {
   font: inherit;
   color: inherit;
 }
@@ -1080,6 +1081,416 @@ a:hover {
     font-family: var(--font-mono);
     font-size: 0.68rem;
     color: var(--muted);
+  }
+}
+
+/* Trigger selector & horizontal Trigger -> Target opening flow */
+.trigger-tab-strip {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 18px;
+}
+
+.trigger-tab {
+  min-height: 34px;
+  padding: 5px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--muted);
+  font-size: 0.78rem;
+  cursor: pointer;
+  transition:
+    background-color 150ms var(--ease-settle),
+    border-color 150ms var(--ease-settle),
+    color 150ms var(--ease-settle);
+}
+
+.trigger-tab:hover {
+  border-color: var(--line-strong);
+  color: var(--text);
+}
+
+.trigger-tab--active {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, var(--panel));
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.cold-open-flow {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  max-width: 100%;
+}
+
+.cold-open-connector {
+  flex-shrink: 0;
+}
+
+/* Risk symbol legend */
+.risk-legend {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  font-size: 0.74rem;
+  color: var(--muted);
+}
+
+.risk-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.risk-legend-sep {
+  opacity: 0.45;
+}
+
+/* Execution mode cards (Agent / SSH / Kali toolbox) */
+.infra-modes-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.infra-mode-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  text-align: left;
+  padding: 20px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--line);
+  background: var(--panel);
+  cursor: pointer;
+  transition:
+    border-color 160ms var(--ease-settle),
+    background-color 160ms var(--ease-settle);
+}
+
+.infra-mode-card:hover {
+  border-color: var(--line-strong);
+  background: var(--panel2);
+}
+
+.infra-mode-card--active {
+  border-color: var(--accent);
+  background: var(--panel2);
+}
+
+.infra-mode-meta {
+  font-size: 0.7rem;
+  letter-spacing: 0.04em;
+  color: var(--accent);
+  margin-bottom: 8px;
+}
+
+/* Toolbelt category tab strip */
+.category-tab-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.category-tab {
+  min-height: 34px;
+  padding: 5px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--muted);
+  font-size: 0.76rem;
+  cursor: pointer;
+  transition:
+    background-color 140ms var(--ease-settle),
+    border-color 140ms var(--ease-settle),
+    color 140ms var(--ease-settle);
+}
+
+.category-tab:hover {
+  border-color: var(--line-strong);
+  color: var(--text);
+}
+
+.category-tab--active {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, var(--panel));
+  color: var(--accent);
+  font-weight: 600;
+}
+
+/* Built-in templates grid & 9-stage coloured bands */
+.templates-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 14px;
+}
+
+.template-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  text-align: left;
+  padding: 18px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--line);
+  background: var(--panel);
+  cursor: pointer;
+  min-width: 0;
+  transition:
+    border-color 160ms var(--ease-settle),
+    background-color 160ms var(--ease-settle),
+    transform 160ms var(--ease-settle);
+}
+
+.template-card:hover {
+  border-color: var(--accent);
+  background: var(--panel2);
+  transform: translateY(-1px);
+}
+
+.template-card-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.7rem;
+  color: var(--muted);
+  margin-bottom: 8px;
+}
+
+.stages-band-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.stage-band-item {
+  position: relative;
+  padding: 14px 16px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--line);
+  background: var(--panel);
+  overflow: hidden;
+  min-width: 0;
+}
+
+.stage-band-bar {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 3px;
+}
+
+/* Template preview modal */
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 150;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(8, 12, 18, 0.8);
+}
+
+.modal-sheet {
+  width: 100%;
+  max-width: 780px;
+  max-height: 90vh;
+  overflow-y: auto;
+  padding: 22px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--line-strong);
+  background: var(--panel);
+  box-shadow: var(--shadow-stage);
+}
+
+.modal-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 12px;
+}
+
+.modal-meta-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px;
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+
+/* Pricing controls, cards, limits & enterprise inquiry form */
+.segmented-control {
+  display: inline-flex;
+  padding: 3px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: var(--panel);
+  gap: 2px;
+}
+
+.segmented-btn {
+  min-height: 32px;
+  padding: 4px 11px;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 0.76rem;
+  cursor: pointer;
+  transition:
+    background-color 140ms var(--ease-settle),
+    color 140ms var(--ease-settle);
+}
+
+.segmented-btn:hover {
+  color: var(--text);
+}
+
+.segmented-btn--active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.pricing-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.pricing-card {
+  display: flex;
+  flex-direction: column;
+  padding: 22px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--line);
+  background: var(--panel);
+  min-width: 0;
+}
+
+.pricing-card--featured {
+  border-color: var(--accent);
+  background: var(--panel2);
+}
+
+.plan-limits-list {
+  list-style: none;
+  margin: 0;
+  padding: 12px 0 0 0;
+  border-top: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+
+.pricing-bottom-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(300px, 0.85fr);
+  gap: 28px;
+  align-items: start;
+}
+
+.contact-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.form-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+.form-field input,
+.form-field select,
+.form-field textarea {
+  width: 100%;
+  padding: 9px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--text);
+  font-size: 0.88rem;
+  transition: border-color 140ms var(--ease-settle);
+}
+
+.form-field input:focus,
+.form-field select:focus,
+.form-field textarea:focus {
+  border-color: var(--accent);
+  outline: none;
+}
+
+.form-field textarea {
+  resize: vertical;
+  min-height: 84px;
+}
+
+@media (max-width: 1080px) {
+  .pricing-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 960px) {
+  .infra-modes-grid,
+  .stages-band-grid {
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .pricing-bottom-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 640px) {
+  .infra-modes-grid,
+  .stages-band-grid,
+  .pricing-grid,
+  .modal-meta-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .templates-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .cold-open-flow {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
+  .cold-open-connector {
+    transform: rotate(90deg);
+    margin-left: 71px;
+  }
+
+  .modal-backdrop {
+    padding: 12px;
+  }
+
+  .modal-sheet {
+    padding: 16px;
   }
 }
 

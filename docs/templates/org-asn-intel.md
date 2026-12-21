@@ -1,6 +1,6 @@
 # Organisation & ASN Intel
 
-> **ID:** `org-asn-intel` · **Version:** `undefined` · **Category:** Infrastructure · **Difficulty:** advanced · **Risk:** Third-party probe (opt-in) · **Est. Runtime:** undefined
+> **ID:** `org-asn-intel` · **Version:** `1.0.0` · **Category:** Infrastructure · **Difficulty:** advanced · **Risk:** Active · **Est. Runtime:** 8–20 min
 
 Map infrastructure ownership via Amass Intel (ASN/WHOIS), DNSRecon, theHarvester, DNSX, Naabu (top-100 ports), and Nmap service identification (safe scripts only).
 
@@ -14,14 +14,14 @@ Map infrastructure ownership via Amass Intel (ASN/WHOIS), DNSRecon, theHarvester
 
 | Node ID | Type | Label |
 | --- | --- | --- |
-| `oa1` | [`reconNode`](../tools/reconNode.md) |  |
-| `oa2` | [`reconNode`](../tools/reconNode.md) |  |
-| `oa3` | [`reconNode`](../tools/reconNode.md) |  |
-| `oa4` | [`reconNode`](../tools/reconNode.md) |  |
-| `oa5` | [`reconNode`](../tools/reconNode.md) |  |
-| `oa6` | [`reconNode`](../tools/reconNode.md) |  |
-| `oa7` | [`reconNode`](../tools/reconNode.md) |  |
-| `oa8` | [`reconNode`](../tools/reconNode.md) |  |
+| `oa1` | [`target`](../tools/target.md) | Target |
+| `oa2` | [`amass`](../tools/amass.md) | Amass Intel |
+| `oa3` | [`dnsrecon`](../tools/dnsrecon.md) | DNSRecon |
+| `oa4` | [`theharvester`](../tools/theharvester.md) | theHarvester |
+| `oa5` | [`dnsx`](../tools/dnsx.md) | DNSX Resolve |
+| `oa6` | [`naabu`](../tools/naabu.md) | Naabu Ports |
+| `oa7` | [`nmap`](../tools/nmap.md) | Nmap Safe Service |
+| `oa8` | [`export`](../tools/export.md) | Export Infra Map |
 
 ## Connections
 

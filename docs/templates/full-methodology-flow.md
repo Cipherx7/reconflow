@@ -1,6 +1,6 @@
 # Full Methodology Flow (9 Stages)
 
-> **ID:** `full-methodology-flow` · **Version:** `undefined` · **Category:** Comprehensive · **Difficulty:** advanced · **Risk:** Third-party probe (opt-in) · **Est. Runtime:** undefined
+> **ID:** `full-methodology-flow` · **Version:** `1.0.0` · **Category:** Comprehensive · **Difficulty:** advanced · **Risk:** Active · **Est. Runtime:** 15–35 min
 
 Complete 9-stage recon pipeline modeled on Deep Recon Methodology: Asset Discovery, Probing, Tech Stack, Endpoint Harvesting, Params & Classification, JS Archeology, Infrastructure Intel, Safe Checks, and ranked Attack Surface Map.
 
@@ -8,35 +8,35 @@ Complete 9-stage recon pipeline modeled on Deep Recon Methodology: Asset Discove
 
 - **Required tools:** `subfinder`, `amass`, `assetfinder`, `dnsx`, `httpx`, `webanalyze`, `wafw00f`, `gau`, `katana`, `uro`, `gf`, `arjun`, `subjs`, `linkfinder`, `secretfinder`, `naabu`, `subzy`, `nuclei`
 - **Optional API keys:** _None required_
-- **Stages covered:** 1. Asset Discovery → 2. Probing & Fingerprinting → 3. Tech Stack Analysis → 4. Endpoint Harvesting → 5. Params & Classification → 6. JS Archeology → 7. Infrastructure Intel → 8. Automated Safe Checks → 9. Attack Surface Map
+- **Stages covered:** 1. Asset Discovery → 2. DNS, Ports & Live Probing → 3. Crawling, Stack & JS Discovery → 4. URL Dedupe & JS Archeology → 5. Params & Classification → 6. Attack Surface Map
 
 ## Pipeline Nodes
 
 | Node ID | Type | Label |
 | --- | --- | --- |
-| `fm-target` | [`reconNode`](../tools/reconNode.md) |  |
-| `fm-subfinder` | [`reconNode`](../tools/reconNode.md) |  |
-| `fm-amass` | [`reconNode`](../tools/reconNode.md) |  |
-| `fm-crtsh` | [`reconNode`](../tools/reconNode.md) |  |
-| `fm-assetfinder` | [`reconNode`](../tools/reconNode.md) |  |
-| `fm-merge` | [`reconNode`](../tools/reconNode.md) |  |
-| `fm-dnsx` | [`reconNode`](../tools/reconNode.md) |  |
-| `fm-httpx` | [`reconNode`](../tools/reconNode.md) |  |
-| `fm-webanalyze` | [`reconNode`](../tools/reconNode.md) |  |
-| `fm-wafw00f` | [`reconNode`](../tools/reconNode.md) |  |
-| `fm-gau` | [`reconNode`](../tools/reconNode.md) |  |
-| `fm-katana` | [`reconNode`](../tools/reconNode.md) |  |
-| `fm-uro` | [`reconNode`](../tools/reconNode.md) |  |
-| `fm-gf` | [`reconNode`](../tools/reconNode.md) |  |
-| `fm-arjun` | [`reconNode`](../tools/reconNode.md) |  |
-| `fm-jsfinder` | [`reconNode`](../tools/reconNode.md) |  |
-| `fm-linkfinder` | [`reconNode`](../tools/reconNode.md) |  |
-| `fm-secretfinder` | [`reconNode`](../tools/reconNode.md) |  |
-| `fm-naabu` | [`reconNode`](../tools/reconNode.md) |  |
-| `fm-subzy` | [`reconNode`](../tools/reconNode.md) |  |
-| `fm-nuclei` | [`reconNode`](../tools/reconNode.md) |  |
-| `fm-final-merge` | [`reconNode`](../tools/reconNode.md) |  |
-| `fm-export` | [`reconNode`](../tools/reconNode.md) |  |
+| `fm-target` | [`target`](../tools/target.md) | Target |
+| `fm-subfinder` | [`subfinder`](../tools/subfinder.md) | Subfinder |
+| `fm-amass` | [`amass`](../tools/amass.md) | Amass Passive |
+| `fm-crtsh` | [`crtsh`](../tools/crtsh.md) | crt.sh CT Logs |
+| `fm-assetfinder` | [`assetfinder`](../tools/assetfinder.md) | Assetfinder |
+| `fm-merge` | [`merge`](../tools/merge.md) | Merge Assets |
+| `fm-dnsx` | [`dnsx`](../tools/dnsx.md) | DNSX Resolve |
+| `fm-httpx` | [`httpx`](../tools/httpx.md) | HTTPX Probe |
+| `fm-webanalyze` | [`webanalyze`](../tools/webanalyze.md) | Webanalyze |
+| `fm-wafw00f` | [`wafw00f`](../tools/wafw00f.md) | WAFW00F |
+| `fm-gau` | [`gau`](../tools/gau.md) | GAU Archive |
+| `fm-katana` | [`katana`](../tools/katana.md) | Katana Crawl |
+| `fm-uro` | [`uro`](../tools/uro.md) | Uro Dedupe |
+| `fm-gf` | [`gf`](../tools/gf.md) | GF Classify |
+| `fm-arjun` | [`arjun`](../tools/arjun.md) | Arjun Params |
+| `fm-jsfinder` | [`js_finder`](../tools/js_finder.md) | JS Finder |
+| `fm-linkfinder` | [`linkfinder`](../tools/linkfinder.md) | LinkFinder |
+| `fm-secretfinder` | [`secretfinder`](../tools/secretfinder.md) | SecretFinder (Masked) |
+| `fm-naabu` | [`naabu`](../tools/naabu.md) | Naabu Ports |
+| `fm-subzy` | [`subzy`](../tools/subzy.md) | Subzy Takeover |
+| `fm-nuclei` | [`nuclei`](../tools/nuclei.md) | Nuclei (Safe) |
+| `fm-final-merge` | [`merge`](../tools/merge.md) | Merge All Intel |
+| `fm-export` | [`export`](../tools/export.md) | Attack Surface Map |
 
 ## Connections
 

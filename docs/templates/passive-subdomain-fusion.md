@@ -1,6 +1,6 @@
 # Passive Subdomain Fusion
 
-> **ID:** `passive-subdomain-fusion` · **Version:** `undefined` · **Category:** Discovery · **Difficulty:** beginner · **Risk:** Third-party probe (opt-in) · **Est. Runtime:** undefined
+> **ID:** `passive-subdomain-fusion` · **Version:** `1.0.0` · **Category:** Discovery · **Difficulty:** beginner · **Risk:** Passive · **Est. Runtime:** 2–5 min
 
 Zero-touch passive discovery combining Subfinder, Amass (passive), Assetfinder, crt.sh, Chaos, and Shodan DNS with source-provenance deduplication.
 
@@ -14,15 +14,15 @@ Zero-touch passive discovery combining Subfinder, Amass (passive), Assetfinder, 
 
 | Node ID | Type | Label |
 | --- | --- | --- |
-| `ps1` | [`reconNode`](../tools/reconNode.md) |  |
-| `ps2` | [`reconNode`](../tools/reconNode.md) |  |
-| `ps3` | [`reconNode`](../tools/reconNode.md) |  |
-| `ps4` | [`reconNode`](../tools/reconNode.md) |  |
-| `ps5` | [`reconNode`](../tools/reconNode.md) |  |
-| `ps6` | [`reconNode`](../tools/reconNode.md) |  |
-| `ps7` | [`reconNode`](../tools/reconNode.md) |  |
-| `ps8` | [`reconNode`](../tools/reconNode.md) |  |
-| `ps9` | [`reconNode`](../tools/reconNode.md) |  |
+| `ps1` | [`target`](../tools/target.md) | Target |
+| `ps2` | [`subfinder`](../tools/subfinder.md) | Subfinder |
+| `ps3` | [`amass`](../tools/amass.md) | Amass Passive |
+| `ps4` | [`assetfinder`](../tools/assetfinder.md) | Assetfinder |
+| `ps5` | [`crtsh`](../tools/crtsh.md) | crt.sh CT Logs |
+| `ps6` | [`chaos`](../tools/chaos.md) | Chaos (PDCP) |
+| `ps7` | [`shodan_subdomains`](../tools/shodan_subdomains.md) | Shodan DNS |
+| `ps8` | [`merge`](../tools/merge.md) | Merge & Dedupe |
+| `ps9` | [`export`](../tools/export.md) | Export Subdomains |
 
 ## Connections
 

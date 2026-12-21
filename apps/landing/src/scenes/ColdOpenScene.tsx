@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 import { useEffect, useState } from 'react';
 import { COLD_OPEN } from '../content';
 import { computeColdOpenState } from '../lib/timeline';
@@ -11,6 +12,7 @@ export interface ColdOpenSceneProps {
 export function ColdOpenScene({ progress, reducedMotion }: ColdOpenSceneProps) {
   // Start at 1 for SSR & initial hydration so HTML matches 100%, then play typing animation on mount
   const [introProgress, setIntroProgress] = useState<number>(1);
+  const [selectedTrigger, setSelectedTrigger] = useState<(typeof COLD_OPEN.triggers)[number]>('Manual');
 
   useEffect(() => {
     if (reducedMotion) {
@@ -53,75 +55,86 @@ export function ColdOpenScene({ progress, reducedMotion }: ColdOpenSceneProps) {
       <div
         className="chapter-container cold-open-grid"
         style={{
-          paddingTop: '56px',
+          paddingTop: '48px',
           paddingBottom: '56px',
         }}
       >
         <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: '0px' }}>
-          {/* Typing prompt on the night canvas */}
+          {/* Trigger selector — every workflow starts from a trigger */}
           <div
-            style={{
-              padding: '14px 20px',
-              borderRadius: 'var(--radius-md)',
-              border: '1px solid var(--line)',
-              background: 'var(--panel)',
-              boxShadow: 'var(--shadow-card)',
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: '12px',
-              minWidth: '286px',
-            }}
+            role="tablist"
+            aria-label="Workflow trigger type"
+            className="trigger-tab-strip"
           >
-            <span className="mono" style={{ fontSize: '0.78rem', color: 'var(--muted)' }}>
-              target
-            </span>
-            <span
-              className="mono"
-              style={{
-                fontSize: 'clamp(1.2rem, 2.4vw, 1.75rem)',
-                fontWeight: 500,
-                color: 'var(--text)',
-                letterSpacing: '-0.01em',
-              }}
-              aria-label={COLD_OPEN.domain}
-            >
-              {state.typedDomain || COLD_OPEN.domain}
-              <span className="rf-cursor" aria-hidden="true" />
-            </span>
+            {COLD_OPEN.triggers.map((trig) => (
+              <button
+                key={trig}
+                type="button"
+                role="tab"
+                aria-selected={selectedTrigger === trig}
+                onClick={() => setSelectedTrigger(trig)}
+                className={`trigger-tab mono ${selectedTrigger === trig ? 'trigger-tab--active' : ''}`}
+              >
+                {trig}
+              </button>
+            ))}
           </div>
 
-          {/* Subtle connector from prompt into Target node */}
-          <svg
-            aria-hidden="true"
-            width="24"
-            height="30"
-            viewBox="0 0 24 30"
-            style={{ marginLeft: '36px', opacity: state.nodeOpacity }}
-          >
-            <line x1="12" y1="0" x2="12" y2="30" stroke="var(--accent)" strokeWidth="1.5" strokeDasharray="3 3" />
-          </svg>
-
-          {/* Single Target node materialising on the dot grid */}
-          <div
-            style={{
-              opacity: state.nodeOpacity,
-              transform: `translateY(${(1 - state.nodeOpacity) * 10}px)`,
-              transition: 'opacity 220ms var(--ease-settle), transform 220ms var(--ease-settle)',
-            }}
-          >
+          {/* Horizontal Trigger -> Target flow on the dot grid */}
+          <div className="cold-open-flow">
             <NodeCard
-              category="INPUT"
-              title="Target"
-              summary={COLD_OPEN.domain}
+              compact
+              category="TRIGGER"
+              title={`${selectedTrigger} trigger`}
+              summary={
+                selectedTrigger === 'Schedule'
+                  ? '30-day signed grant'
+                  : selectedTrigger === 'Webhook'
+                    ? 'HMAC-SHA256 verified'
+                    : selectedTrigger === 'Telegram'
+                      ? 'BotFather + allowlist'
+                      : 'on-demand start'
+              }
               hasInput={false}
               hasOutput={true}
-              status={state.typingComplete ? 'done' : 'running'}
-              statusLabel={state.typingComplete ? 'ready' : 'typing'}
-              active={state.typingComplete}
+              status="done"
+              statusLabel="ready"
             />
+
+            <svg
+              aria-hidden="true"
+              className="cold-open-connector"
+              width="36"
+              height="24"
+              viewBox="0 0 36 24"
+              style={{ opacity: state.nodeOpacity }}
+            >
+              <line x1="0" y1="12" x2="30" y2="12" stroke="var(--accent)" strokeWidth="1.5" />
+              <polyline points="26,7 32,12 26,17" fill="none" stroke="var(--accent)" strokeWidth="1.5" />
+            </svg>
+
+            <div
+              style={{
+                opacity: state.nodeOpacity,
+                transform: `translateY(${(1 - state.nodeOpacity) * 8}px)`,
+                transition: 'opacity 220ms var(--ease-settle), transform 220ms var(--ease-settle)',
+              }}
+            >
+              <NodeCard
+                compact
+                category="INPUT"
+                title="Target"
+                summary={state.typedDomain || COLD_OPEN.domain}
+                hasInput={true}
+                hasOutput={true}
+                status={state.typingComplete ? 'done' : 'running'}
+                statusLabel={state.typingComplete ? 'scoped' : 'typing'}
+                active={state.typingComplete}
+              />
+            </div>
           </div>
 
-          {/* Quiet opening question — no product pitch yet */}
+          {/* Quiet opening question */}
           <div
             style={{
               marginTop: '32px',
@@ -130,27 +143,31 @@ export function ColdOpenScene({ progress, reducedMotion }: ColdOpenSceneProps) {
               transition: 'opacity 260ms var(--ease-settle), transform 260ms var(--ease-settle)',
               display: 'flex',
               flexDirection: 'column',
-              gap: '20px',
+              gap: '16px',
             }}
           >
             <h1 className="display-xl" style={{ maxWidth: '18ch' }}>
               {COLD_OPEN.question}
             </h1>
+            <p className="lead" style={{ maxWidth: '52ch', color: 'var(--muted)' }}>
+              {COLD_OPEN.subline}
+            </p>
 
             <div
               style={{
-                opacity: Math.max(0.35, state.cueOpacity),
+                opacity: Math.max(0.4, state.cueOpacity),
                 display: 'inline-flex',
                 alignItems: 'center',
-                gap: '10px',
+                gap: '16px',
+                flexWrap: 'wrap',
               }}
             >
               <a
-                href="#one-word"
+                href="#listening"
                 className="mono"
                 style={{
                   fontSize: '0.84rem',
-                  color: 'var(--muted)',
+                  color: 'var(--text)',
                   textDecoration: 'none',
                   display: 'inline-flex',
                   alignItems: 'center',
@@ -169,7 +186,7 @@ export function ColdOpenScene({ progress, reducedMotion }: ColdOpenSceneProps) {
 
         {/* Quiet unlabelled night-map coordinate horizon on desktop */}
         <div className="cold-open-horizon" aria-hidden="true">
-          <svg viewBox="0 0 420 420" style={{ width: '100%', height: '100%', maxWidth: '400px' }}>
+          <svg viewBox="0 0 420 420" style={{ width: '100%', height: '100%', maxWidth: '390px' }}>
             <circle cx="210" cy="210" r="185" fill="none" stroke="var(--line)" strokeWidth="1" strokeDasharray="3 5" />
             <circle cx="210" cy="210" r="120" fill="none" stroke="var(--line)" strokeWidth="1" opacity="0.85" />
             <circle cx="210" cy="210" r="56" fill="none" stroke="var(--accent)" strokeWidth="1.2" opacity="0.45" />

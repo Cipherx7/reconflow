@@ -1,21 +1,21 @@
 # ReconFlow Tool & Template Reference
 
-_Auto-generated from `packages/nodes/*.ts` (48 nodes) and `templates/*.json` (10 workflow templates). Do not edit by hand; run `npx tsx scripts/generate-docs.mjs`._
+_Auto-generated from `packages/nodes/*.ts` (48 nodes) and `templates/*.json` (10 workflow templates). Do not edit by hand; run `npm run docs:generate`._
 
 ## Workflow Templates
 
 | Template | Category | Difficulty | Risk | Tools |
 | --- | --- | --- | --- | --- |
-| [Classic Methodology](./templates/classic-methodology.md) | Methodology | intermediate | Third-party probe (opt-in) | `subfinder`, `amass`, `dnsrecon`, `httpx`, `gau`, `nuclei` |
-| [Passive Subdomain Fusion](./templates/passive-subdomain-fusion.md) | Discovery | beginner | Third-party probe (opt-in) | `subfinder`, `amass`, `assetfinder`, `chaos` |
-| [Quick Recon](./templates/quick-recon.md) | Starter | beginner | Third-party probe (opt-in) | `subfinder`, `httpx` |
-| [Full Methodology Flow (9 Stages)](./templates/full-methodology-flow.md) | Comprehensive | advanced | Third-party probe (opt-in) | `subfinder`, `amass`, `assetfinder`, `dnsx`, `httpx`, `webanalyze`, `wafw00f`, `gau`, `katana`, `uro`, `gf`, `arjun`, `subjs`, `linkfinder`, `secretfinder`, `naabu`, `subzy`, `nuclei` |
-| [JS Archeology](./templates/js-archeology.md) | JavaScript | intermediate | Third-party probe (opt-in) | `subfinder`, `httpx`, `katana`, `subjs`, `linkfinder`, `secretfinder` |
-| [Endpoint & Parameter Mining](./templates/endpoint-parameter-mining.md) | Web Surface | intermediate | Third-party probe (opt-in) | `gau`, `waybackurls`, `waymore`, `paramspider`, `uro`, `unfurl`, `gf`, `arjun` |
-| [Takeover & Hijack Check](./templates/takeover-hijack-check.md) | Checks | beginner | Third-party probe (opt-in) | `subfinder`, `dnsx`, `subzy`, `httpx`, `socialhunter` |
+| [Classic Methodology](./templates/classic-methodology.md) | Methodology | intermediate | Active | `subfinder`, `amass`, `dnsrecon`, `httpx`, `gau`, `nuclei` |
+| [Passive Subdomain Fusion](./templates/passive-subdomain-fusion.md) | Discovery | beginner | Passive | `subfinder`, `amass`, `assetfinder`, `chaos` |
+| [Quick Recon](./templates/quick-recon.md) | Starter | beginner | Active | `subfinder`, `httpx` |
+| [Full Methodology Flow (9 Stages)](./templates/full-methodology-flow.md) | Comprehensive | advanced | Active | `subfinder`, `amass`, `assetfinder`, `dnsx`, `httpx`, `webanalyze`, `wafw00f`, `gau`, `katana`, `uro`, `gf`, `arjun`, `subjs`, `linkfinder`, `secretfinder`, `naabu`, `subzy`, `nuclei` |
+| [JS Archeology](./templates/js-archeology.md) | JavaScript | intermediate | Active | `subfinder`, `httpx`, `katana`, `subjs`, `linkfinder`, `secretfinder` |
+| [Endpoint & Parameter Mining](./templates/endpoint-parameter-mining.md) | Web Surface | intermediate | Active | `gau`, `waybackurls`, `waymore`, `paramspider`, `uro`, `unfurl`, `gf`, `arjun` |
+| [Takeover & Hijack Check](./templates/takeover-hijack-check.md) | Checks | beginner | Active | `subfinder`, `dnsx`, `subzy`, `httpx`, `socialhunter` |
 | [Cloud & Edge Recon](./templates/cloud-edge-recon.md) | Cloud | advanced | Third-party probe (opt-in) | `subfinder`, `httpx`, `wafw00f`, `cloud_enum`, `s3scanner` |
-| [Organisation & ASN Intel](./templates/org-asn-intel.md) | Infrastructure | advanced | Third-party probe (opt-in) | `amass`, `dnsrecon`, `theHarvester`, `dnsx`, `naabu`, `nmap` |
-| [Visual Triage](./templates/visual-triage.md) | Screenshots | beginner | Third-party probe (opt-in) | `subfinder`, `httpx`, `gowitness` |
+| [Organisation & ASN Intel](./templates/org-asn-intel.md) | Infrastructure | advanced | Active | `amass`, `dnsrecon`, `theHarvester`, `dnsx`, `naabu`, `nmap` |
+| [Visual Triage](./templates/visual-triage.md) | Screenshots | beginner | Active | `subfinder`, `httpx`, `gowitness` |
 
 ## Recon Node Library by Palette Category
 

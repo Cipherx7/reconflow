@@ -15,6 +15,7 @@ export interface ClientRuntimeConfig {
   allowBackendSsh: boolean;
   defaultConnectionType: 'agent' | 'ssh';
   relayUrl: string;
+  pricingUrl: string;
   agentReleaseRepo: string;
   agentReleaseBaseUrl: string;
   agentReleaseSource: 'self-hosted' | 'custom-mirror';
@@ -33,6 +34,10 @@ export interface ClientRuntimeConfig {
   };
 }
 
+const DEFAULT_PRICING_URL =
+  (typeof import.meta !== 'undefined' && (import.meta as { env?: Record<string, string | undefined> }).env?.VITE_PRICING_URL?.trim()) ||
+  'https://reconflow.io/pricing';
+
 const DEFAULT_CLIENT_CONFIG: ClientRuntimeConfig = {
   appName: 'ReconFlow',
   publicMode: false,
@@ -44,6 +49,7 @@ const DEFAULT_CLIENT_CONFIG: ClientRuntimeConfig = {
     typeof window !== 'undefined'
       ? `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}/agent/connect`
       : 'ws://localhost:3000/agent/connect',
+  pricingUrl: DEFAULT_PRICING_URL,
   agentReleaseRepo: 'reconflow/reconflow',
   agentReleaseBaseUrl:
     typeof window !== 'undefined'
@@ -73,6 +79,7 @@ export async function loadRuntimeConfig(): Promise<ClientRuntimeConfig> {
       cachedRuntimeConfig = {
         ...DEFAULT_CLIENT_CONFIG,
         ...data,
+        pricingUrl: data.pricingUrl?.trim() || DEFAULT_PRICING_URL,
         features: {
           ...DEFAULT_CLIENT_CONFIG.features,
           ...(data.features ?? {}),
@@ -89,6 +96,10 @@ export async function loadRuntimeConfig(): Promise<ClientRuntimeConfig> {
 
 export function getCachedRuntimeConfig(): ClientRuntimeConfig {
   return cachedRuntimeConfig ?? DEFAULT_CLIENT_CONFIG;
+}
+
+export function getPricingUrl(): string {
+  return cachedRuntimeConfig?.pricingUrl?.trim() || DEFAULT_PRICING_URL;
 }
 
 export type RuntimePublicConfig = ClientRuntimeConfig;

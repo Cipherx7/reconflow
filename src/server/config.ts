@@ -55,6 +55,7 @@ const RawConfigSchema = z.object({
   RECONFLOW_DB_PATH: z.string().optional().default(''),
   RECONFLOW_ALLOW_MOCK: BoolEnvSchema,
   ALLOWED_ORIGINS: z.string().optional().default(''),
+  PRICING_URL: z.string().optional().default(''),
   TOOLBOX_ENABLED: BoolEnvSchema,
   TOOLBOX_IMAGE: z.string().optional().default('ghcr.io/reconflow/kali-toolbox:latest'),
   TOOLBOX_CPUS: z.string().optional().default('2'),
@@ -74,6 +75,7 @@ export interface RuntimePublicConfig {
   allowBackendSsh: boolean;
   defaultConnectionType: 'agent' | 'ssh';
   relayUrl: string;
+  pricingUrl: string;
   agentReleaseRepo: string;
   agentReleaseBaseUrl: string;
   agentReleaseSource: 'self-hosted' | 'custom-mirror';
@@ -103,6 +105,7 @@ export interface ServerAppConfig {
   bindHost: string;
   port: number;
   appUrl: string;
+  pricingUrl: string;
   appName: string;
   relayPublicUrl: string;
   agentReleaseBaseUrl: string;
@@ -220,6 +223,7 @@ export function loadAndValidateConfig(env: NodeJS.ProcessEnv = process.env): Ser
     bindHost: raw.BIND_HOST,
     port: raw.PORT,
     appUrl: raw.APP_URL.trim().replace(/\/+$/, ''),
+    pricingUrl: raw.PRICING_URL.trim().replace(/\/+$/, '') || 'https://reconflow.io/pricing',
     appName: raw.APP_NAME,
     relayPublicUrl: deriveRelayUrl(raw.APP_URL, raw.RELAY_PUBLIC_URL),
     agentReleaseBaseUrl: raw.AGENT_RELEASE_BASE_URL.replace(/\/+$/, ''),
@@ -269,6 +273,7 @@ export function buildRuntimePublicConfig(
     allowBackendSsh: cfg.allowBackendSsh,
     defaultConnectionType: 'agent',
     relayUrl,
+    pricingUrl: cfg.pricingUrl,
     agentReleaseRepo: cfg.agentReleaseRepo,
     agentReleaseBaseUrl,
     agentReleaseSource: useSelfHostedReleases ? 'self-hosted' : 'custom-mirror',

@@ -1,8 +1,9 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 import { LINKS, TRUST } from '../content';
 
 export function TrustScene() {
   return (
-    <section id="trust" aria-label="Chapter 10: Trust" className="chapter-section">
+    <section id="trust" aria-label="Safety by design" className="chapter-section">
       <div className="chapter-container chapter-band">
         <div
           style={{
@@ -17,15 +18,15 @@ export function TrustScene() {
             <h2 className="display-lg">{TRUST.heading}</h2>
             <p className="lead">{TRUST.body}</p>
 
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '14px', marginTop: '8px' }}>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '12px', marginTop: '8px', alignItems: 'center' }}>
               <a
-                href={LINKS.responsibleUseUrl}
+                href={LINKS.acceptableUseUrl}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="mono"
                 style={{ fontSize: '0.82rem' }}
               >
-                RESPONSIBLE_USE.md
+                ACCEPTABLE_USE.md
               </a>
               <span aria-hidden="true" style={{ color: 'var(--muted)' }}>
                 ·
@@ -43,13 +44,13 @@ export function TrustScene() {
                 ·
               </span>
               <a
-                href={LINKS.repoUrl}
+                href={LINKS.privacyUrl}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="mono"
                 style={{ fontSize: '0.82rem' }}
               >
-                Source repository
+                PRIVACY.md
               </a>
             </div>
           </div>

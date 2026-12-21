@@ -1,6 +1,6 @@
 # Quick Recon
 
-> **ID:** `quick-recon` · **Version:** `undefined` · **Category:** Starter · **Difficulty:** beginner · **Risk:** Third-party probe (opt-in) · **Est. Runtime:** undefined
+> **ID:** `quick-recon` · **Version:** `1.0.0` · **Category:** Starter · **Difficulty:** beginner · **Risk:** Active · **Est. Runtime:** 1–3 min
 
 Fast first-pass asset discovery and live web probing: subfinder + crt.sh merged, probed with httpx, and exported as an Attack Surface Map.
 
@@ -14,12 +14,12 @@ Fast first-pass asset discovery and live web probing: subfinder + crt.sh merged,
 
 | Node ID | Type | Label |
 | --- | --- | --- |
-| `q1` | [`reconNode`](../tools/reconNode.md) |  |
-| `q2` | [`reconNode`](../tools/reconNode.md) |  |
-| `q3` | [`reconNode`](../tools/reconNode.md) |  |
-| `q4` | [`reconNode`](../tools/reconNode.md) |  |
-| `q5` | [`reconNode`](../tools/reconNode.md) |  |
-| `q6` | [`reconNode`](../tools/reconNode.md) |  |
+| `q1` | [`target`](../tools/target.md) | Target |
+| `q2` | [`subfinder`](../tools/subfinder.md) | Subfinder |
+| `q3` | [`crtsh`](../tools/crtsh.md) | crt.sh CT Logs |
+| `q4` | [`merge`](../tools/merge.md) | Merge & Dedupe |
+| `q5` | [`httpx`](../tools/httpx.md) | HTTPX Probe |
+| `q6` | [`export`](../tools/export.md) | Attack Surface Map |
 
 ## Connections
 

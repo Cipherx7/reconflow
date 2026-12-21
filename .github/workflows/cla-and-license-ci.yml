@@ -19,6 +19,8 @@ jobs:
         run: npm run check:spdx
       - name: Check THIRD_PARTY_NOTICES.md is up to date
         run: node scripts/generate-third-party-notices.mjs --check
+      - name: Check docs and landing generatedCatalog.ts are up to date
+        run: npm run docs:check
       - name: Check secrets
         run: npm run check:secrets
       - name: Verify Core builds and passes Community tests without ee/

@@ -1,6 +1,6 @@
 # Cloud & Edge Recon
 
-> **ID:** `cloud-edge-recon` · **Version:** `undefined` · **Category:** Cloud · **Difficulty:** advanced · **Risk:** Third-party probe (opt-in) · **Est. Runtime:** undefined
+> **ID:** `cloud-edge-recon` · **Version:** `1.0.0` · **Category:** Cloud · **Difficulty:** advanced · **Risk:** Third-party probe (opt-in) · **Est. Runtime:** 4–10 min
 
 Identify CDN/WAF edges via HTTPX + WAFW00F alongside opt-in read-only cloud storage checks (cloud_enum and S3Scanner, both OFF until confirmed in the inspector).
 
@@ -14,13 +14,13 @@ Identify CDN/WAF edges via HTTPX + WAFW00F alongside opt-in read-only cloud stor
 
 | Node ID | Type | Label |
 | --- | --- | --- |
-| `ce1` | [`reconNode`](../tools/reconNode.md) |  |
-| `ce2` | [`reconNode`](../tools/reconNode.md) |  |
-| `ce3` | [`reconNode`](../tools/reconNode.md) |  |
-| `ce4` | [`reconNode`](../tools/reconNode.md) |  |
-| `ce5` | [`reconNode`](../tools/reconNode.md) |  |
-| `ce6` | [`reconNode`](../tools/reconNode.md) |  |
-| `ce7` | [`reconNode`](../tools/reconNode.md) |  |
+| `ce1` | [`target`](../tools/target.md) | Target |
+| `ce2` | [`subfinder`](../tools/subfinder.md) | Subfinder |
+| `ce3` | [`httpx`](../tools/httpx.md) | HTTPX CDN/ASN |
+| `ce4` | [`wafw00f`](../tools/wafw00f.md) | WAFW00F |
+| `ce5` | [`cloud_enum`](../tools/cloud_enum.md) | cloud_enum (Confirm) |
+| `ce6` | [`s3scanner`](../tools/s3scanner.md) | S3Scanner (Confirm) |
+| `ce7` | [`export`](../tools/export.md) | Export Cloud Map |
 
 ## Connections
 

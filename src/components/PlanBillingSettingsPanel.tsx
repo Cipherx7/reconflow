@@ -3,16 +3,17 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   CreditCard,
   Download,
+  ExternalLink,
   Gauge,
   KeyRound,
   Lock,
   Shield,
-  Sparkles,
   Users,
 } from 'lucide-react';
 import { apiUrl } from '../client/apiBase';
+import { getPricingUrl } from '../client/runtimeConfig';
 import { useReconStore } from '../store/useReconStore';
-import { LockedFeatureTrigger, MomentPromptBanner } from './LockedFeaturePanel';
+import { LockedFeatureTrigger } from './LockedFeaturePanel';
 
 interface UsageMeter {
   used: number;
@@ -28,7 +29,6 @@ interface EntitlementsResponse {
     expiresAt?: string | null;
     graceEndsAt?: string | null;
     source: string;
-    trialActive?: boolean;
     bannerMessage?: string | null;
   };
   plan: { id: string; name: string; editionLabel: string };
@@ -50,6 +50,31 @@ interface EntitlementsResponse {
   billingMode: string;
 }
 
+interface LicenseStatusResponse {
+  status: string;
+  reason?: string | null;
+  seatsUsed: number;
+  seatsAllowed: number;
+  configuredViaEnv: boolean;
+  claims?: {
+    licenseId?: string;
+    plan?: string;
+    seats?: number;
+    features?: string[];
+    expiresAt?: string;
+  } | null;
+}
+
+interface SubscriptionSummary {
+  subscriptionId: string;
+  planId: string;
+  status: string;
+  seats: number;
+  currentPeriodEnd?: string | null;
+  cancelAtPeriodEnd?: boolean;
+  billingPortalUrl?: string | null;
+}
+
 interface InvoiceItem {
   id: string;
   invoiceNumber: string;
@@ -61,14 +86,33 @@ interface InvoiceItem {
   paymentId: string;
 }
 
-function MeterBar({ label, used, limit, unit = '' }: { label: string; used: number; limit: number; unit?: string }) {
+function formatDate(iso?: string | null): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '—';
+  return d.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
+}
+
+function MeterBar({
+  label,
+  used,
+  limit,
+  unit = '',
+  pricingUrl,
+}: {
+  label: string;
+  used: number;
+  limit: number;
+  unit?: string;
+  pricingUrl: string;
+}) {
   const pct = limit > 0 ? Math.min(100, Math.round((used / limit) * 100)) : 0;
   const warn = pct >= 80;
   return (
     <div className="rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] p-3 space-y-1.5">
-      <div className="flex items-center justify-between text-[12px]">
+      <div className="flex items-center justify-between text-[12px] gap-2">
         <span className="text-[var(--rf-fg)] font-medium">{label}</span>
-        <span className={`font-mono text-[11px] ${warn ? 'text-[var(--rf-warn)]' : 'text-[var(--rf-mut)]'}`}>
+        <span className={`font-mono text-[11px] tabular-nums ${warn ? 'text-[var(--rf-warn)]' : 'text-[var(--rf-mut)]'}`}>
           {used}{unit} / {limit}{unit} ({pct}%)
         </span>
       </div>
@@ -78,6 +122,20 @@ function MeterBar({ label, used, limit, unit = '' }: { label: string; used: numb
           style={{ width: `${pct}%` }}
         />
       </div>
+      {warn && (
+        <div className="flex items-center justify-between text-[11px] text-[var(--rf-warn)] pt-0.5">
+          <span>{pct >= 100 ? 'At plan limit' : 'Approaching plan limit'}</span>
+          <a
+            href={pricingUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1 underline hover:text-[var(--rf-fg)]"
+          >
+            View plans
+            <ExternalLink className="w-2.5 h-2.5" aria-hidden="true" />
+          </a>
+        </div>
+      )}
     </div>
   );
 }
@@ -86,16 +144,21 @@ export function PlanBillingSettingsPanel() {
   const workspaceId = useReconStore((s) => s.workspaceId);
   const authVerifier = useReconStore((s) => s.authVerifier);
   const setToast = useReconStore((s) => s.setToast);
-  const setView = useReconStore((s) => s.setView);
   const downloadWorkspaceBackup = useReconStore((s) => s.downloadWorkspaceBackup);
 
   const [data, setData] = useState<EntitlementsResponse | null>(null);
+  const [licenseStatus, setLicenseStatus] = useState<LicenseStatusResponse | null>(null);
+  const [subscription, setSubscription] = useState<SubscriptionSummary | null>(null);
   const [invoices, setInvoices] = useState<InvoiceItem[]>([]);
   const [licenseInput, setLicenseInput] = useState('');
+  const [seatDraft, setSeatDraft] = useState('');
+  const [confirmCancel, setConfirmCancel] = useState(false);
   const [busy, setBusy] = useState(false);
   const [inviteEmail, setInviteEmail] = useState('');
   const [inviteRole, setInviteRole] = useState<'admin' | 'member' | 'viewer'>('viewer');
   const [confirmManaged, setConfirmManaged] = useState(false);
+
+  const pricingUrl = getPricingUrl();
 
   const headers = useCallback(
     () => ({
@@ -110,15 +173,22 @@ export function PlanBillingSettingsPanel() {
   const load = useCallback(async () => {
     if (!workspaceId || !authVerifier) return;
     try {
-      const [entRes, billRes] = await Promise.all([
+      const [entRes, billRes, licRes] = await Promise.all([
         fetch(apiUrl('/api/entitlements'), { headers: headers() }),
         fetch(apiUrl('/api/billing/overview'), { headers: headers() }),
+        fetch(apiUrl('/api/license/status'), { headers: headers() }),
       ]);
       if (entRes.ok) setData((await entRes.json()) as EntitlementsResponse);
       if (billRes.ok) {
-        const b = (await billRes.json()) as { invoices?: InvoiceItem[] };
+        const b = (await billRes.json()) as {
+          invoices?: InvoiceItem[];
+          subscription?: SubscriptionSummary | null;
+        };
         setInvoices(b.invoices ?? []);
+        setSubscription(b.subscription ?? null);
+        if (b.subscription?.seats) setSeatDraft(String(b.subscription.seats));
       }
+      if (licRes.ok) setLicenseStatus((await licRes.json()) as LicenseStatusResponse);
     } catch {
       // ignore offline preview
     }
@@ -146,6 +216,47 @@ export function PlanBillingSettingsPanel() {
         message: out.reason || `License status: ${out.status}`,
       });
       setLicenseInput('');
+      await load();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleChangeSeats = async () => {
+    const seats = Math.max(1, Math.min(500, Math.floor(Number(seatDraft) || 1)));
+    setBusy(true);
+    try {
+      const res = await fetch(apiUrl('/api/billing/seats'), {
+        method: 'POST',
+        headers: headers(),
+        body: JSON.stringify({ seats }),
+      });
+      const out = (await res.json()) as { error?: string; appliesLabel?: string };
+      if (!res.ok) {
+        setToast({ kind: 'err', message: out.error || 'Could not update seats.' });
+        return;
+      }
+      setToast({ kind: 'ok', message: `Seats updated (${out.appliesLabel || 'scheduled'}).` });
+      await load();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCancelSubscription = async () => {
+    setBusy(true);
+    try {
+      const res = await fetch(apiUrl('/api/billing/cancel'), {
+        method: 'POST',
+        headers: headers(),
+      });
+      const out = (await res.json()) as { error?: string; appliesLabel?: string };
+      if (!res.ok) {
+        setToast({ kind: 'err', message: out.error || 'Could not cancel subscription.' });
+        return;
+      }
+      setConfirmCancel(false);
+      setToast({ kind: 'ok', message: `Subscription canceled (${out.appliesLabel || 'at period end'}).` });
       await load();
     } finally {
       setBusy(false);
@@ -214,6 +325,12 @@ export function PlanBillingSettingsPanel() {
 
   if (!data) return null;
 
+  const statusLabel = subscription?.cancelAtPeriodEnd
+    ? 'canceled (ends at renewal)'
+    : subscription?.status || data.entitlements.status;
+  const renewalDate = subscription?.currentPeriodEnd ?? data.entitlements.expiresAt ?? null;
+  const licenseFeaturesCount = licenseStatus?.claims?.features?.length ?? 0;
+
   return (
     <div className="space-y-6">
       {data.entitlements.bannerMessage && (
@@ -222,59 +339,201 @@ export function PlanBillingSettingsPanel() {
         </div>
       )}
 
-      {/* License & Billing */}
-      <section data-testid="settings-license-billing" className="rounded-lg border border-[var(--rf-line)] bg-[var(--rf-panel)] p-5 space-y-4">
+      {/* Billing & Subscription Management (no prices or comparison tables in app) */}
+      <section data-testid="settings-license-billing" className="rounded-lg border border-[var(--rf-line)] bg-[var(--rf-panel)] p-5 space-y-5">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
             <h2 className="text-[15px] font-semibold text-[var(--rf-fg)] flex items-center gap-2">
               <CreditCard className="w-4 h-4 text-[var(--rf-accent)]" aria-hidden="true" />
-              Edition, license &amp; billing
+              Billing &amp; license
             </h2>
             <p className="text-[12.5px] text-[var(--rf-mut)] mt-0.5">
-              Offline Ed25519 license keys work in air-gapped installs. Expired licenses get a 14-day grace period before falling back to Community — data is never deleted.
+              Manage your active subscription, invoices, and offline Ed25519 license key.
             </p>
           </div>
-          <div className="flex items-center gap-2">
-            <span className="font-mono text-[11px] px-2 py-1 rounded border border-[var(--rf-accent)]/40 bg-[var(--rf-accent)]/10 text-[var(--rf-accent)]">
-              {data.plan.editionLabel} · {data.entitlements.status}
-            </span>
-            <span className="font-mono text-[10.5px] px-2 py-1 rounded border border-[var(--rf-line)] bg-[var(--rf-bg)] text-[var(--rf-mut)]">
-              {data.billingProvider} ({data.billingMode})
-            </span>
+          <a
+            href={pricingUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            data-testid="settings-view-plans-link"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded border border-[var(--rf-line)] bg-[var(--rf-bg)] text-[12px] font-medium text-[var(--rf-fg)] hover:border-[var(--rf-accent)]"
+          >
+            View plans
+            <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+          </a>
+        </div>
+
+        {/* Current Subscription Summary */}
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-[12px]">
+          <div className="rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-3 py-2.5">
+            <div className="text-[11px] text-[var(--rf-mut)]">Current plan</div>
+            <div className="mt-0.5 font-medium text-[var(--rf-fg)]">{data.plan.name}</div>
+          </div>
+          <div className="rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-3 py-2.5">
+            <div className="text-[11px] text-[var(--rf-mut)]">Seats used / allowed</div>
+            <div className="mt-0.5 font-mono tabular-nums text-[var(--rf-fg)]">
+              {data.usage.seats.used} / {data.usage.seats.limit}
+            </div>
+          </div>
+          <div className="rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-3 py-2.5">
+            <div className="text-[11px] text-[var(--rf-mut)]">Renewal / end date</div>
+            <div className="mt-0.5 font-mono tabular-nums text-[var(--rf-fg)]">{formatDate(renewalDate)}</div>
+          </div>
+          <div className="rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-3 py-2.5">
+            <div className="text-[11px] text-[var(--rf-mut)]">Status</div>
+            <div className="mt-0.5 font-mono text-[var(--rf-fg)] capitalize">{statusLabel}</div>
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <input
-            type="text"
-            value={licenseInput}
-            onChange={(e) => setLicenseInput(e.target.value)}
-            placeholder="Paste offline Ed25519 license key (RFL1.<kid>.<payload>.<sig>)"
-            aria-label="License key"
-            className="flex-1 min-w-[240px] rounded border border-[var(--rf-line)] bg-[var(--rf-bg)] px-3 py-1.5 font-mono text-[12px] text-[var(--rf-fg)]"
-          />
-          <button
-            type="button"
-            disabled={busy || !licenseInput.trim()}
-            onClick={() => void handleSaveLicense()}
-            className="px-3 py-1.5 rounded bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] text-[12px] font-medium disabled:opacity-40"
-          >
-            Apply license
-          </button>
-          <button
-            type="button"
-            onClick={() => setView('pricing')}
-            className="px-3 py-1.5 rounded border border-[var(--rf-line)] bg-[var(--rf-bg)] text-[12px] text-[var(--rf-fg)] hover:border-[var(--rf-accent)] inline-flex items-center gap-1"
-          >
-            <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
-            Compare plans
-          </button>
+        {subscription && (
+          <div className="flex flex-wrap items-center gap-2 pt-1">
+            {subscription.billingPortalUrl ? (
+              <a
+                href={subscription.billingPortalUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="px-3 py-1.5 rounded border border-[var(--rf-line)] bg-[var(--rf-bg)] text-[12px] text-[var(--rf-fg)] hover:border-[var(--rf-accent)] inline-flex items-center gap-1.5"
+              >
+                Update payment method
+                <ExternalLink className="w-3 h-3" aria-hidden="true" />
+              </a>
+            ) : (
+              <button
+                type="button"
+                onClick={() =>
+                  setToast({
+                    kind: 'info',
+                    message: 'Payment method updates are handled through your billing provider portal.',
+                  })
+                }
+                className="px-3 py-1.5 rounded border border-[var(--rf-line)] bg-[var(--rf-bg)] text-[12px] text-[var(--rf-fg)] hover:border-[var(--rf-accent)]"
+              >
+                Update payment method
+              </button>
+            )}
+
+            <div className="inline-flex items-center gap-1.5">
+              <input
+                type="number"
+                min={1}
+                max={500}
+                value={seatDraft}
+                onChange={(e) => setSeatDraft(e.target.value)}
+                aria-label="Seat count"
+                className="w-20 rounded border border-[var(--rf-line)] bg-[var(--rf-bg)] px-2 py-1.5 font-mono text-[12px] text-[var(--rf-fg)]"
+              />
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleChangeSeats()}
+                className="px-3 py-1.5 rounded border border-[var(--rf-line)] bg-[var(--rf-bg)] text-[12px] text-[var(--rf-fg)] hover:border-[var(--rf-accent)] disabled:opacity-40"
+              >
+                Change seats
+              </button>
+            </div>
+
+            {!subscription.cancelAtPeriodEnd &&
+              (confirmCancel ? (
+                <div className="inline-flex items-center gap-2 ml-auto">
+                  <button
+                    type="button"
+                    onClick={() => setConfirmCancel(false)}
+                    className="px-2.5 py-1 rounded border border-[var(--rf-line)] text-[12px] text-[var(--rf-mut)]"
+                  >
+                    Keep active
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handleCancelSubscription()}
+                    className="px-3 py-1 rounded bg-[var(--rf-bad)] text-white text-[12px] font-medium disabled:opacity-40"
+                  >
+                    Confirm cancel
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmCancel(true)}
+                  className="px-3 py-1.5 rounded border border-[var(--rf-bad)]/40 bg-[var(--rf-bg)] text-[12px] text-[var(--rf-bad)] hover:border-[var(--rf-bad)] ml-auto"
+                >
+                  Cancel
+                </button>
+              ))}
+          </div>
+        )}
+
+        {/* Self-Host Offline License Key */}
+        <div className="pt-4 border-t border-[var(--rf-line)] space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-[13px] font-semibold text-[var(--rf-fg)]">Self-host license key</h3>
+              <p className="text-[12px] text-[var(--rf-mut)]">
+                Offline Ed25519 keys work in air-gapped installs. Expired keys get a 14-day grace window before falling back to Community — data is never deleted.
+              </p>
+            </div>
+            <a
+              href={pricingUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 text-[12px] text-[var(--rf-accent)] hover:underline"
+            >
+              Get a license
+              <ExternalLink className="w-3 h-3" aria-hidden="true" />
+            </a>
+          </div>
+
+          {licenseStatus && (
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-[11.5px]">
+              <div className="rounded border border-[var(--rf-line)] bg-[var(--rf-bg)] px-2.5 py-2">
+                <div className="text-[10.5px] text-[var(--rf-mut)]">License plan</div>
+                <div className="font-mono text-[var(--rf-fg)] capitalize">{licenseStatus.claims?.plan || 'community'}</div>
+              </div>
+              <div className="rounded border border-[var(--rf-line)] bg-[var(--rf-bg)] px-2.5 py-2">
+                <div className="text-[10.5px] text-[var(--rf-mut)]">Seats</div>
+                <div className="font-mono tabular-nums text-[var(--rf-fg)]">
+                  {licenseStatus.seatsUsed} / {licenseStatus.seatsAllowed}
+                </div>
+              </div>
+              <div className="rounded border border-[var(--rf-line)] bg-[var(--rf-bg)] px-2.5 py-2">
+                <div className="text-[10.5px] text-[var(--rf-mut)]">Extra features</div>
+                <div className="font-mono tabular-nums text-[var(--rf-fg)]">{licenseFeaturesCount}</div>
+              </div>
+              <div className="rounded border border-[var(--rf-line)] bg-[var(--rf-bg)] px-2.5 py-2">
+                <div className="text-[10.5px] text-[var(--rf-mut)]">Expiry</div>
+                <div className="font-mono tabular-nums text-[var(--rf-fg)]">{formatDate(licenseStatus.claims?.expiresAt)}</div>
+              </div>
+              <div className="rounded border border-[var(--rf-line)] bg-[var(--rf-bg)] px-2.5 py-2">
+                <div className="text-[10.5px] text-[var(--rf-mut)]">Status</div>
+                <div className="font-mono text-[var(--rf-fg)] capitalize">{licenseStatus.status}</div>
+              </div>
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              type="text"
+              value={licenseInput}
+              onChange={(e) => setLicenseInput(e.target.value)}
+              placeholder="Paste offline Ed25519 license key (RFL1.<kid>.<payload>.<sig>)"
+              aria-label="License key"
+              className="flex-1 min-w-[240px] rounded border border-[var(--rf-line)] bg-[var(--rf-bg)] px-3 py-1.5 font-mono text-[12px] text-[var(--rf-fg)]"
+            />
+            <button
+              type="button"
+              disabled={busy || !licenseInput.trim()}
+              onClick={() => void handleSaveLicense()}
+              className="px-3 py-1.5 rounded bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] text-[12px] font-medium disabled:opacity-40"
+            >
+              Apply license
+            </button>
+          </div>
         </div>
 
         {/* Invoices */}
-        <div className="pt-2 border-t border-[var(--rf-line)] space-y-2">
+        <div className="pt-4 border-t border-[var(--rf-line)] space-y-2">
           <div className="flex items-center justify-between gap-2">
-            <h3 className="text-[12.5px] font-semibold text-[var(--rf-fg)]">Invoices &amp; accountant export</h3>
+            <h3 className="text-[12.5px] font-semibold text-[var(--rf-fg)]">Invoices &amp; CSV export</h3>
             <button
               type="button"
               onClick={async () => {
@@ -303,8 +562,9 @@ export function PlanBillingSettingsPanel() {
                   <tr>
                     <th className="py-1.5 pr-3">Invoice</th>
                     <th className="py-1.5 pr-3">FY</th>
-                    <th className="py-1.5 pr-3">Total</th>
+                    <th className="py-1.5 pr-3">Amount</th>
                     <th className="py-1.5 pr-3">Status</th>
+                    <th className="py-1.5 text-right">Download</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -312,8 +572,18 @@ export function PlanBillingSettingsPanel() {
                     <tr key={inv.id} className="border-b border-[var(--rf-line)]/50">
                       <td className="py-1.5 pr-3 font-mono">{inv.invoiceNumber}</td>
                       <td className="py-1.5 pr-3 font-mono">{inv.financialYear}</td>
-                      <td className="py-1.5 pr-3 font-mono">{inv.currency} {(inv.totalMinor / 100).toFixed(2)}</td>
+                      <td className="py-1.5 pr-3 font-mono tabular-nums">{inv.currency} {(inv.totalMinor / 100).toFixed(2)}</td>
                       <td className="py-1.5 pr-3 capitalize">{inv.status}</td>
+                      <td className="py-1.5 text-right">
+                        <a
+                          href={apiUrl(`/api/billing/invoices/${encodeURIComponent(inv.id)}/html`)}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="text-[var(--rf-accent)] hover:underline font-mono text-[11px]"
+                        >
+                          PDF / HTML
+                        </a>
+                      </td>
                     </tr>
                   ))}
                 </tbody>
@@ -323,19 +593,22 @@ export function PlanBillingSettingsPanel() {
         </div>
       </section>
 
-      {/* Usage Meters */}
+      {/* Usage Meters (plain numbers; 80-100% warning links to View plans) */}
       <section data-testid="settings-usage-section" className="rounded-lg border border-[var(--rf-line)] bg-[var(--rf-panel)] p-5 space-y-3">
-        <h2 className="text-[15px] font-semibold text-[var(--rf-fg)] flex items-center gap-2">
-          <Gauge className="w-4 h-4 text-[var(--rf-accent)]" aria-hidden="true" />
-          Plan usage meters
-        </h2>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-[15px] font-semibold text-[var(--rf-fg)] flex items-center gap-2">
+            <Gauge className="w-4 h-4 text-[var(--rf-accent)]" aria-hidden="true" />
+            Usage
+          </h2>
+          <span className="font-mono text-[11px] text-[var(--rf-mut)]">Plan: {data.plan.name}</span>
+        </div>
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-          <MeterBar label="Workflows" used={data.usage.workflows.used} limit={data.usage.workflows.limit} />
-          <MeterBar label="Runs" used={data.usage.runs.used} limit={data.usage.runs.limit} />
-          <MeterBar label="Schedules" used={data.usage.schedules.used} limit={data.usage.schedules.limit} />
-          <MeterBar label="Seats" used={data.usage.seats.used} limit={data.usage.seats.limit} />
-          <MeterBar label="Explorer storage" used={data.usage.storageGb.used} limit={data.usage.storageGb.limit} unit=" GB" />
-          <MeterBar label="Retention window" used={data.usage.retentionDays.used} limit={data.usage.retentionDays.limit} unit="d" />
+          <MeterBar label="Workflows" used={data.usage.workflows.used} limit={data.usage.workflows.limit} pricingUrl={pricingUrl} />
+          <MeterBar label="Runs" used={data.usage.runs.used} limit={data.usage.runs.limit} pricingUrl={pricingUrl} />
+          <MeterBar label="Schedules" used={data.usage.schedules.used} limit={data.usage.schedules.limit} pricingUrl={pricingUrl} />
+          <MeterBar label="Seats" used={data.usage.seats.used} limit={data.usage.seats.limit} pricingUrl={pricingUrl} />
+          <MeterBar label="Explorer storage" used={data.usage.storageGb.used} limit={data.usage.storageGb.limit} unit=" GB" pricingUrl={pricingUrl} />
+          <MeterBar label="Retention window" used={data.usage.retentionDays.used} limit={data.usage.retentionDays.limit} unit="d" pricingUrl={pricingUrl} />
         </div>
       </section>
 
@@ -346,18 +619,11 @@ export function PlanBillingSettingsPanel() {
             <Users className="w-4 h-4 text-[var(--rf-accent)]" aria-hidden="true" />
             Team members &amp; encryption mode
           </h2>
-          <span className="font-mono text-[11px] px-2 py-0.5 rounded border border-[var(--rf-line)] bg-[var(--rf-bg)] text-[var(--rf-fg)] inline-flex items-center gap-1">
-            {data.encryptionMode === 'managed' ? <Shield className="w-3 h-3 text-[var(--rf-ok)]" /> : <KeyRound className="w-3 h-3 text-[var(--rf-accent)]" />}
+          <span className="font-mono text-[11px] text-[var(--rf-fg)] inline-flex items-center gap-1.5">
+            {data.encryptionMode === 'managed' ? <Shield className="w-3.5 h-3.5 text-[var(--rf-ok)]" /> : <KeyRound className="w-3.5 h-3.5 text-[var(--rf-accent)]" />}
             {data.encryptionMode === 'managed' ? 'Managed org encryption' : 'Zero-knowledge (recovery key)'}
           </span>
         </div>
-
-        {data.plan.id === 'community' && (
-          <MomentPromptBanner
-            promptKey="invite-second-member"
-            message="Team plans add roles (Owner, Admin, Member, Viewer), shared workspaces, and engagement scope records."
-          />
-        )}
 
         <form onSubmit={(e) => void handleInviteMember(e)} className="flex flex-wrap items-center gap-2">
           <input
@@ -392,7 +658,7 @@ export function PlanBillingSettingsPanel() {
         {data.encryptionMode === 'zero_knowledge' && (
           <div className="rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] p-3 flex flex-wrap items-center justify-between gap-3 text-[12px]">
             <div className="space-y-0.5 max-w-xl">
-              <div className="font-medium text-[var(--rf-fg)]">Upgrade to managed organization encryption</div>
+              <div className="font-medium text-[var(--rf-fg)]">Switch to managed organization encryption</div>
               <div className="text-[var(--rf-mut)]">
                 Required for team sharing, scheduled monitoring, and compliance reports. Downloads a full backup first and never runs automatically.
               </div>

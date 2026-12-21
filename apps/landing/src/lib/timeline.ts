@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 /* Pure deterministic scroll timeline helpers for ReconFlow landing page.
  * Every scene state is a pure function of progress (0..1) so it scrubs cleanly
  * in both directions and can be verified with unit tests.
@@ -12,10 +13,12 @@ export type ChapterId =
   | 'not-on-our-machine'
   | 'try-it'
   | 'toolbelt'
-  | 'use-cases'
+  | 'templates'
   | 'control'
+  | 'triggers'
   | 'trust'
-  | 'osint'
+  | 'open-source'
+  | 'pricing'
   | 'close';
 
 export interface ChapterMeta {
@@ -25,19 +28,21 @@ export interface ChapterMeta {
 }
 
 export const CHAPTERS: readonly ChapterMeta[] = [
-  { index: 0, id: 'cold-open', label: 'Cold open' },
-  { index: 1, id: 'one-word', label: 'One word' },
-  { index: 2, id: 'listening', label: 'Listening' },
-  { index: 3, id: 'noise', label: 'Noise' },
-  { index: 4, id: 'table', label: 'The table' },
-  { index: 5, id: 'not-on-our-machine', label: 'Your server' },
-  { index: 6, id: 'try-it', label: 'Try it' },
-  { index: 7, id: 'toolbelt', label: 'The toolbelt' },
-  { index: 8, id: 'use-cases', label: 'Use cases' },
-  { index: 9, id: 'control', label: 'Control' },
-  { index: 10, id: 'trust', label: 'Trust' },
-  { index: 11, id: 'osint', label: 'OSINT next' },
-  { index: 12, id: 'close', label: 'Start' },
+  { index: 0, id: 'cold-open', label: 'Trigger' },
+  { index: 1, id: 'one-word', label: 'Surface' },
+  { index: 2, id: 'listening', label: 'The run' },
+  { index: 3, id: 'noise', label: 'Signal' },
+  { index: 4, id: 'table', label: 'Inventory' },
+  { index: 5, id: 'not-on-our-machine', label: 'Your servers' },
+  { index: 6, id: 'try-it', label: 'Demo' },
+  { index: 7, id: 'toolbelt', label: 'Tools' },
+  { index: 8, id: 'templates', label: 'Templates' },
+  { index: 9, id: 'control', label: 'Runs & Explorer' },
+  { index: 10, id: 'triggers', label: 'Triggers' },
+  { index: 11, id: 'trust', label: 'Safety' },
+  { index: 12, id: 'open-source', label: 'Open source' },
+  { index: 13, id: 'pricing', label: 'Pricing' },
+  { index: 14, id: 'close', label: 'Start' },
 ];
 
 export function clamp(value: number, min = 0, max = 1): number {
@@ -55,10 +60,9 @@ export function easeOutCubic(t: number): number {
   return 1 - Math.pow(1 - c, 3);
 }
 
-/** Chapter 0: Cold open */
+/** Chapter 0: Cold open (Trigger -> Target) */
 export function computeColdOpenState(progress: number, domain = 'example.com') {
   const p = clamp(progress);
-  // Start with full typing complete by p=0.45; when p=0 on mount, intro timer can supply >=0.45
   const typeFraction = segment(p, 0, 0.45);
   const charCount = Math.round(typeFraction * domain.length);
   return {
@@ -132,7 +136,7 @@ export function computeTableState(progress: number) {
     'Stage 1 of 4 · Raw stream with duplicates',
     'Stage 2 of 4 · Deduplicated and merged by host',
     'Stage 3 of 4 · Out-of-scope assets dropped',
-    'Stage 4 of 4 · Clean inventory with 1 finding flagged',
+    'Stage 4 of 4 · Clean inventory with masked secrets & 1 finding',
   ];
 
   return {
@@ -158,7 +162,7 @@ export function computeRemoteState(progress: number, installCommandLength: numbe
   };
 }
 
-/** Chapter 7: Toolbelt */
+/** Toolbelt progress helper */
 export function computeToolbeltState(progress: number, toolCount: number) {
   const p = clamp(progress);
   const visibleCount = Math.max(2, Math.round(segment(p, 0, 0.85) * toolCount));
@@ -169,7 +173,7 @@ export function computeToolbeltState(progress: number, toolCount: number) {
   };
 }
 
-/** Chapter 11: OSINT roadmap */
+/** Open source / Roadmap helper */
 export function computeOsintState(progress: number, plannedCount: number) {
   const p = clamp(progress);
   const widen = easeOutCubic(segment(p, 0.05, 0.65));

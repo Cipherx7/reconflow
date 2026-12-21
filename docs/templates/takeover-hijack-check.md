@@ -1,6 +1,6 @@
 # Takeover & Hijack Check
 
-> **ID:** `takeover-hijack-check` · **Version:** `undefined` · **Category:** Checks · **Difficulty:** beginner · **Risk:** Third-party probe (opt-in) · **Est. Runtime:** undefined
+> **ID:** `takeover-hijack-check` · **Version:** `1.0.0` · **Category:** Checks · **Difficulty:** beginner · **Risk:** Active · **Est. Runtime:** 3–6 min
 
 Detect dangling CNAMEs, unclaimed SaaS subdomains, and broken social-media profile links using Subfinder, DNSX, Subzy (check-only), HTTPX, and SocialHunter (check-only).
 
@@ -14,13 +14,13 @@ Detect dangling CNAMEs, unclaimed SaaS subdomains, and broken social-media profi
 
 | Node ID | Type | Label |
 | --- | --- | --- |
-| `tk1` | [`reconNode`](../tools/reconNode.md) |  |
-| `tk2` | [`reconNode`](../tools/reconNode.md) |  |
-| `tk3` | [`reconNode`](../tools/reconNode.md) |  |
-| `tk4` | [`reconNode`](../tools/reconNode.md) |  |
-| `tk5` | [`reconNode`](../tools/reconNode.md) |  |
-| `tk6` | [`reconNode`](../tools/reconNode.md) |  |
-| `tk7` | [`reconNode`](../tools/reconNode.md) |  |
+| `tk1` | [`target`](../tools/target.md) | Target |
+| `tk2` | [`subfinder`](../tools/subfinder.md) | Subfinder |
+| `tk3` | [`dnsx`](../tools/dnsx.md) | DNSX CNAMEs |
+| `tk4` | [`subzy`](../tools/subzy.md) | Subzy Check |
+| `tk5` | [`httpx`](../tools/httpx.md) | HTTPX Probe |
+| `tk6` | [`socialhunter`](../tools/socialhunter.md) | SocialHunter |
+| `tk7` | [`export`](../tools/export.md) | Export Takeover Report |
 
 ## Connections
 

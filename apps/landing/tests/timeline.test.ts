@@ -22,13 +22,21 @@ import {
 } from '../src/lib/demoData';
 import * as CONTENT from '../src/content';
 
-test('chapters registry defines all 13 ordered chapters with unique hashes', () => {
-  assert.equal(CHAPTERS.length, 13);
+test('chapters registry defines all 15 ordered chapters with unique hashes', () => {
+  assert.equal(CHAPTERS.length, 15);
   const ids = new Set(CHAPTERS.map((c) => c.id));
-  assert.equal(ids.size, 13);
+  assert.equal(ids.size, 15);
   CHAPTERS.forEach((ch, idx) => {
     assert.equal(ch.index, idx);
   });
+});
+
+test('generated catalog reports real AGPL-3.0-only license and non-empty manifests/templates', () => {
+  assert.equal(CONTENT.CATALOG.license, 'AGPL-3.0-only');
+  assert.equal(CONTENT.CATALOG.toolCount, 48);
+  assert.equal(CONTENT.CATALOG.templateCount, 10);
+  assert.equal(CONTENT.CATALOG.categoryCount, 14);
+  assert.ok(CONTENT.CATALOG.plans.length >= 4);
 });
 
 test('timeline helpers clamp and segment deterministically', () => {
@@ -123,7 +131,8 @@ test('editorial copy contains zero forbidden marketing buzzwords', () => {
     'game-changing',
     'empower',
   ];
-  const serialized = JSON.stringify(CONTENT).toLowerCase();
+  const { CATALOG: _catalog, ...editorial } = CONTENT;
+  const serialized = JSON.stringify(editorial).toLowerCase();
   for (const word of forbidden) {
     assert.equal(
       serialized.includes(word),

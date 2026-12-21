@@ -132,7 +132,7 @@ export interface AgentJobRunResponse {
   server?: ServerRecord | null;
 }
 
-export type AppView = 'workspace' | 'workflow' | 'servers' | 'runs' | 'templates' | 'settings' | 'pricing' | 'admin';
+export type AppView = 'workspace' | 'workflow' | 'servers' | 'runs' | 'templates' | 'settings' | 'admin';
 export type WorkflowEditorTab = 'graph' | 'settings' | 'runs' | 'versions';
 export type EdgeLineStyle = 'straight' | 'curved';
 export type CloudSyncStatus = 'idle' | 'saving' | 'saved' | 'offline' | 'conflict';
@@ -1620,7 +1620,7 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
         set({ view: 'workspace' });
         return;
       }
-      if (hash === 'servers' || hash === 'runs' || hash === 'templates' || hash === 'settings' || hash === 'pricing' || hash === 'admin') {
+      if (hash === 'servers' || hash === 'runs' || hash === 'templates' || hash === 'settings' || hash === 'admin') {
         set({ view: hash });
         return;
       }

@@ -1,6 +1,6 @@
 # Classic Methodology
 
-> **ID:** `classic-methodology` · **Version:** `undefined` · **Category:** Methodology · **Difficulty:** intermediate · **Risk:** Third-party probe (opt-in) · **Est. Runtime:** undefined
+> **ID:** `classic-methodology` · **Version:** `1.0.0` · **Category:** Methodology · **Difficulty:** intermediate · **Risk:** Active · **Est. Runtime:** 5–12 min
 
 Balanced end-to-end methodology: multi-source subdomains (Subfinder + Amass + DNSRecon) -> Merge -> HTTPX -> GAU -> Noise Filter -> Safe-mode Nuclei -> Attack Surface Map.
 
@@ -14,16 +14,16 @@ Balanced end-to-end methodology: multi-source subdomains (Subfinder + Amass + DN
 
 | Node ID | Type | Label |
 | --- | --- | --- |
-| `n1` | [`reconNode`](../tools/reconNode.md) |  |
-| `n2` | [`reconNode`](../tools/reconNode.md) |  |
-| `n3` | [`reconNode`](../tools/reconNode.md) |  |
-| `n4` | [`reconNode`](../tools/reconNode.md) |  |
-| `n5` | [`reconNode`](../tools/reconNode.md) |  |
-| `n6` | [`reconNode`](../tools/reconNode.md) |  |
-| `n7` | [`reconNode`](../tools/reconNode.md) |  |
-| `n8` | [`reconNode`](../tools/reconNode.md) |  |
-| `n9` | [`reconNode`](../tools/reconNode.md) |  |
-| `n10` | [`reconNode`](../tools/reconNode.md) |  |
+| `n1` | [`target`](../tools/target.md) | Target |
+| `n2` | [`subfinder`](../tools/subfinder.md) | Subfinder |
+| `n3` | [`amass`](../tools/amass.md) | Amass Passive |
+| `n4` | [`dnsrecon`](../tools/dnsrecon.md) | DNSRecon |
+| `n5` | [`merge`](../tools/merge.md) | Merge & Dedupe |
+| `n6` | [`httpx`](../tools/httpx.md) | HTTPX Probe |
+| `n7` | [`gau`](../tools/gau.md) | GAU Archive |
+| `n8` | [`filter`](../tools/filter.md) | Filter Noise |
+| `n9` | [`nuclei`](../tools/nuclei.md) | Nuclei (Safe) |
+| `n10` | [`export`](../tools/export.md) | Attack Surface Map |
 
 ## Connections
 

@@ -1,6 +1,6 @@
 # Endpoint & Parameter Mining
 
-> **ID:** `endpoint-parameter-mining` · **Version:** `undefined` · **Category:** Web Surface · **Difficulty:** intermediate · **Risk:** Third-party probe (opt-in) · **Est. Runtime:** undefined
+> **ID:** `endpoint-parameter-mining` · **Version:** `1.0.0` · **Category:** Web Surface · **Difficulty:** intermediate · **Risk:** Active · **Est. Runtime:** 6–15 min
 
 Collect archived URLs via GAU, Waybackurls, Waymore, and ParamSpider, deduplicate with Uro, parse keys with Unfurl, classify with GF, and discover hidden parameters via Arjun.
 
@@ -14,16 +14,16 @@ Collect archived URLs via GAU, Waybackurls, Waymore, and ParamSpider, deduplicat
 
 | Node ID | Type | Label |
 | --- | --- | --- |
-| `ep1` | [`reconNode`](../tools/reconNode.md) |  |
-| `ep2` | [`reconNode`](../tools/reconNode.md) |  |
-| `ep3` | [`reconNode`](../tools/reconNode.md) |  |
-| `ep4` | [`reconNode`](../tools/reconNode.md) |  |
-| `ep5` | [`reconNode`](../tools/reconNode.md) |  |
-| `ep6` | [`reconNode`](../tools/reconNode.md) |  |
-| `ep7` | [`reconNode`](../tools/reconNode.md) |  |
-| `ep8` | [`reconNode`](../tools/reconNode.md) |  |
-| `ep9` | [`reconNode`](../tools/reconNode.md) |  |
-| `ep10` | [`reconNode`](../tools/reconNode.md) |  |
+| `ep1` | [`target`](../tools/target.md) | Target |
+| `ep2` | [`gau`](../tools/gau.md) | GAU |
+| `ep3` | [`waybackurls`](../tools/waybackurls.md) | Waybackurls |
+| `ep4` | [`waymore`](../tools/waymore.md) | Waymore (URLs) |
+| `ep5` | [`paramspider`](../tools/paramspider.md) | ParamSpider |
+| `ep6` | [`uro`](../tools/uro.md) | Uro Dedupe |
+| `ep7` | [`unfurl`](../tools/unfurl.md) | Unfurl Keys |
+| `ep8` | [`gf`](../tools/gf.md) | GF Classify |
+| `ep9` | [`arjun`](../tools/arjun.md) | Arjun Params |
+| `ep10` | [`export`](../tools/export.md) | Export Parameters |
 
 ## Connections
 
