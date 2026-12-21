@@ -28,7 +28,10 @@ import {
   type WizardStep,
 } from '../shared/addServerWizardLogic';
 import type { AllowlistedTool } from '../../packages/core/agentProtocol';
-import { CORE_TOOL_BINARIES } from '../shared/nodes';
+import { getGeneratedRecipe } from '../shared/generatedRecipes';
+import { getNodeManifest } from '../shared/nodes';
+import { ALL_CATALOG_TOOL_BINARIES } from '../shared/onboardingLogic';
+import { isVersionBelowMin } from '../shared/semver';
 import {
   evaluateToolDependencies,
   type AgentDependencySnapshot,
@@ -44,6 +47,7 @@ import { useReconStore } from '../store/useReconStore';
 import { AddServerWizard } from './AddServerWizard';
 import { LiveInstallTerminal, type LiveTerminalEntry } from './LiveInstallTerminal';
 import { ServerOnboardingWizard } from './ServerOnboardingWizard';
+import { ToolInstallDrawer } from './ToolInstallDrawer';
 
 function ServerCredsModal({
   editingServer,
@@ -372,6 +376,13 @@ export function ServersView() {
   } | null>(null);
   const [workflowsDropdownOpen, setWorkflowsDropdownOpen] = useState(false);
   const [toolsDropdownOpen, setToolsDropdownOpen] = useState(false);
+  const [toolFilterQuery, setToolFilterQuery] = useState('');
+  const [drawerBatchTools, setDrawerBatchTools] = useState<{
+    server: ServerRecord;
+    tools: string[];
+    action?: 'install' | 'update' | 'reinstall';
+  } | null>(null);
+  const activeWorkflow = useReconStore((s) => s.workflow);
 
   const sshAllowed = Boolean(runtimeConfig?.allowBackendSsh && !runtimeConfig?.publicMode);
   const latestAgentVer = runtimeConfig?.latestAgentVersion ?? '0.1.0';
@@ -535,16 +546,38 @@ export function ServersView() {
   };
 
   const isAgent = selectedServer?.connectionType === 'agent';
+  const isToolbox = Boolean(selectedServer?.isBuiltinToolbox);
   const selectedResumable = selectedServer ? resumableByServerId[selectedServer.id] ?? null : null;
   const selectedTerminalEntries = selectedServer
     ? toolTerminalByServer[selectedServer.id] ?? selectedServer.installLogs ?? []
     : [];
   const installedToolCount = selectedServer
-    ? CORE_TOOL_BINARIES.filter((bin) => Boolean(selectedServer.tools[bin]?.installed)).length
+    ? ALL_CATALOG_TOOL_BINARIES.filter((bin) => Boolean(selectedServer.tools[bin]?.installed)).length
     : 0;
-  const totalToolCount = CORE_TOOL_BINARIES.length;
+  const totalToolCount = ALL_CATALOG_TOOL_BINARIES.length;
+  const filteredCatalogTools = useMemo(() => {
+    const q = toolFilterQuery.trim().toLowerCase();
+    if (!q) return ALL_CATALOG_TOOL_BINARIES;
+    return ALL_CATALOG_TOOL_BINARIES.filter((bin) => {
+      const r = getGeneratedRecipe(bin);
+      return (
+        bin.toLowerCase().includes(q) ||
+        Boolean(r?.label.toLowerCase().includes(q)) ||
+        Boolean(r?.category.toLowerCase().includes(q))
+      );
+    });
+  }, [toolFilterQuery]);
+  const workflowNeededTools = useMemo(() => {
+    if (!activeWorkflow || !selectedServer) return [] as string[];
+    const bins = new Set<string>();
+    for (const n of activeWorkflow.nodes) {
+      const m = getNodeManifest(n.data.type);
+      if (m?.binary) bins.add(m.binary);
+    }
+    return Array.from(bins).filter((b) => ALL_CATALOG_TOOL_BINARIES.includes(b));
+  }, [activeWorkflow, selectedServer]);
   const agentUpdateAvailable = Boolean(
-    isAgent && selectedServer?.agentVersion && selectedServer.agentVersion !== latestAgentVer,
+    isAgent && !isToolbox && selectedServer?.agentVersion && selectedServer.agentVersion !== latestAgentVer,
   );
 
   const detailContent = selectedServer ? (
@@ -559,8 +592,20 @@ export function ServersView() {
             >
               {statusLabel(selectedServer).text}
             </span>
+            {isToolbox && (
+              <span
+                data-testid="server-container-badge"
+                className="px-2 py-0.5 rounded border border-[var(--rf-accent)]/50 bg-[var(--rf-accent)]/10 font-mono text-[10.5px] text-[var(--rf-accent)]"
+              >
+                Container
+              </span>
+            )}
             <span className="px-2 py-0.5 rounded border border-[var(--rf-line)] bg-[var(--rf-bg)] font-mono text-[10.5px] text-[var(--rf-mut)]">
-              {isAgent ? `agent · ${selectedServer.agentMode ?? 'recon-only'}` : 'ssh (self-host)'}
+              {isToolbox
+                ? `toolbox · immutable`
+                : isAgent
+                  ? `agent · ${selectedServer.agentMode ?? 'recon-only'}`
+                  : 'ssh (self-host)'}
             </span>
             {agentUpdateAvailable && (
               <span className="px-2 py-0.5 rounded border border-[var(--rf-warn)]/50 bg-[var(--rf-warn)]/10 font-mono text-[10.5px] text-[var(--rf-warn)]">
@@ -723,25 +768,27 @@ export function ServersView() {
               </button>
             </>
           )}
-          <button
-            type="button"
-            onClick={async () => {
-              const wasAgent = selectedServer.connectionType === 'agent';
-              const removedId = selectedServer.id;
-              await deleteServer(removedId);
-              removeServerSetupDraft(workspaceId, removedId);
-              setDraftRevision((r) => r + 1);
-              setMobileDetailOpen(false);
-              if (wasAgent) {
-                setUninstallModalCmd('sudo reconflow-agent uninstall || reconflow-agent uninstall');
-              }
-            }}
-            aria-label={`Remove ${selectedServer.name}`}
-            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-[var(--rf-line)] text-[12.5px] text-[var(--rf-mut)] hover:text-[var(--rf-bad)] hover:border-[var(--rf-bad)]/60"
-          >
-            <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
-            Remove
-          </button>
+          {!isToolbox && (
+            <button
+              type="button"
+              onClick={async () => {
+                const wasAgent = selectedServer.connectionType === 'agent';
+                const removedId = selectedServer.id;
+                await deleteServer(removedId);
+                removeServerSetupDraft(workspaceId, removedId);
+                setDraftRevision((r) => r + 1);
+                setMobileDetailOpen(false);
+                if (wasAgent) {
+                  setUninstallModalCmd('sudo reconflow-agent uninstall || reconflow-agent uninstall');
+                }
+              }}
+              aria-label={`Remove ${selectedServer.name}`}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-[var(--rf-line)] text-[12.5px] text-[var(--rf-mut)] hover:text-[var(--rf-bad)] hover:border-[var(--rf-bad)]/60"
+            >
+              <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+              Remove
+            </button>
+          )}
         </div>
       </div>
 
@@ -1035,11 +1082,65 @@ export function ServersView() {
               );
             })()}
 
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-1">
+              <input
+                type="search"
+                value={toolFilterQuery}
+                onChange={(e) => setToolFilterQuery(e.target.value)}
+                placeholder={`Filter ${totalToolCount} recon tools...`}
+                aria-label="Filter recon tools"
+                data-testid="server-tools-filter-input"
+                className="w-full sm:w-64 rounded-md border border-[var(--rf-line)] bg-[var(--rf-panel)] px-2.5 py-1.5 text-[12px] font-mono text-[var(--rf-fg)] focus:border-[var(--rf-accent)] focus:outline-none"
+              />
+              <div className="flex flex-wrap items-center gap-2">
+                {isToolbox ? (
+                  <span className="font-mono text-[11px] text-[var(--rf-mut)]">
+                    Managed by the toolbox image — upgrade in Settings &gt; Toolbox
+                  </span>
+                ) : (
+                  <>
+                    {workflowNeededTools.length > 0 && (
+                      <button
+                        type="button"
+                        data-testid="install-workflow-tools-btn"
+                        disabled={isAgent && selectedServer.agentMode !== 'allow-installs'}
+                        onClick={() => {
+                          const missing = workflowNeededTools.filter((b) => !selectedServer.tools[b]?.installed);
+                          const targets = missing.length > 0 ? missing : workflowNeededTools;
+                          setDrawerBatchTools({ server: selectedServer, tools: targets, action: 'install' });
+                        }}
+                        className="px-2.5 py-1 rounded border border-[var(--rf-accent)]/50 bg-[var(--rf-accent)]/10 text-[var(--rf-accent)] font-mono text-[11px] hover:bg-[var(--rf-accent)]/20 disabled:opacity-40"
+                      >
+                        Install only what this workflow needs ({workflowNeededTools.length})
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      data-testid="install-all-tools-btn"
+                      disabled={isAgent && selectedServer.agentMode !== 'allow-installs'}
+                      onClick={() => {
+                        const missing = ALL_CATALOG_TOOL_BINARIES.filter((b) => !selectedServer.tools[b]?.installed);
+                        const targets = missing.length > 0 ? missing : ALL_CATALOG_TOOL_BINARIES;
+                        setDrawerBatchTools({ server: selectedServer, tools: targets, action: 'install' });
+                      }}
+                      className="px-2.5 py-1 rounded bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] font-mono text-[11px] font-medium hover:brightness-105 disabled:opacity-40"
+                    >
+                      Install all recon tools
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+
             <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-              {CORE_TOOL_BINARIES.map((bin) => {
+              {filteredCatalogTools.map((bin) => {
+                const recipe = getGeneratedRecipe(bin);
                 const info = selectedServer.tools[bin];
                 const installed = Boolean(info?.installed);
-                const canAgentInstall = !isAgent || selectedServer.agentMode === 'allow-installs';
+                const outdated = Boolean(
+                  installed && recipe?.minVersion && isVersionBelowMin(info?.version, recipe.minVersion),
+                );
+                const canAgentInstall = !isToolbox && (!isAgent || selectedServer.agentMode === 'allow-installs');
                 const scope: ToolInstallScope | undefined = installed
                   ? info?.scope ?? (info?.path ? classifyToolInstallScope(info.path) : undefined)
                   : undefined;
@@ -1169,9 +1270,22 @@ export function ServersView() {
                           )}
                         </div>
                       </div>
-                      <div className={`font-mono text-[11px] ${installed ? 'text-[var(--rf-ok)]' : 'text-[var(--rf-mut)]'}`}>
-                        {installed ? cleanToolVersion(info?.version) ?? 'installed' : 'not installed'}
+                      <div className={`font-mono text-[11px] flex items-center gap-1.5 flex-wrap ${installed ? (outdated ? 'text-[var(--rf-warn)]' : 'text-[var(--rf-ok)]') : 'text-[var(--rf-mut)]'}`}>
+                        <span>{installed ? cleanToolVersion(info?.version) ?? 'installed' : 'not installed'}</span>
+                        {outdated && recipe?.minVersion && (
+                          <span className="text-[10px] text-[var(--rf-warn)]">(min {recipe.minVersion})</span>
+                        )}
+                        {recipe?.needsRoot && (
+                          <span className="px-1 py-0.5 rounded border border-[var(--rf-warn)]/45 bg-[var(--rf-warn)]/10 text-[9.5px] text-[var(--rf-warn)]">
+                            needs sudo
+                          </span>
+                        )}
                       </div>
+                      {recipe && (
+                        <div className="font-mono text-[10px] text-[var(--rf-mut)]">
+                          {recipe.category} · {recipe.sizeEstimate} · {recipe.timeEstimate}
+                        </div>
+                      )}
                       {installed && info?.path && (
                         <div
                           data-testid={`tool-path-${bin}`}
@@ -1184,7 +1298,11 @@ export function ServersView() {
                     </div>
 
                     <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-[var(--rf-line)]/50">
-                      {!installed ? (
+                      {isToolbox ? (
+                        <span className="font-mono text-[10.5px] text-[var(--rf-mut)]">
+                          Managed by the toolbox image
+                        </span>
+                      ) : !installed ? (
                         <button
                           type="button"
                           disabled={busyTool === bin || !canAgentInstall}
@@ -1475,6 +1593,14 @@ export function ServersView() {
             setWizardInitialDraft(null);
             setDraftRevision((r) => r + 1);
           }}
+          onSwitchToSsh={
+            sshAllowed
+              ? () => {
+                  setEditingServer(null);
+                  setCredsModalOpen(true);
+                }
+              : undefined
+          }
         />
       )}
 
@@ -1676,6 +1802,14 @@ export function ServersView() {
             </div>
           </div>
         </div>
+      )}
+      {drawerBatchTools && (
+        <ToolInstallDrawer
+          server={drawerBatchTools.server}
+          tools={drawerBatchTools.tools}
+          action={drawerBatchTools.action}
+          onClose={() => setDrawerBatchTools(null)}
+        />
       )}
     </div>
   );

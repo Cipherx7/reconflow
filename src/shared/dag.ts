@@ -1,7 +1,9 @@
 import { effectiveRisk } from '../../packages/nodes/risk';
 import { hashJsCode } from './envelope';
+import { getGeneratedRecipe, sortToolsByDependencyOrder } from './generatedRecipes';
 import { computeLayeredLayout } from './layout';
 import { checkEdgeCompatibility, getNodeManifest, getNodePlugin } from './nodes';
+import { isVersionBelowMin } from './semver';
 import type { ServerSummary, WorkflowEdgeInstance, WorkflowGraph, WorkflowNodeInstance } from './types';
 
 export interface DagValidationError {
@@ -209,9 +211,10 @@ export function validateAndPlanDag(
     string,
     { serverId: string; serverName: string; revoked: boolean; nodeIds: string[] }
   >();
-  const toolNotInstalledNodeIds: string[] = [];
-  const missingToolBinaries = new Set<string>();
-  const missingToolServerIds = new Set<string>();
+  const missingToolsByServer = new Map<
+    string,
+    { serverId: string; serverName: string; tools: Set<string>; outdated: Set<string>; nodeIds: string[]; isToolbox: boolean }
+  >();
   const missingApiKeyNodeIds: string[] = [];
   const missingApiKeyIds = new Set<string>();
   const riskyConfirmNodeIds: string[] = [];
@@ -303,15 +306,41 @@ export function validateAndPlanDag(
         }
         if (manifest?.binary) {
           const toolState = (srv.tools ?? srv.installedTools)?.[manifest.binary];
-          if (toolState && toolState.installed === false) {
-            toolNotInstalledNodeIds.push(node.id);
-            missingToolBinaries.add(manifest.binary);
-            missingToolServerIds.add(resolvedServerId);
+          const recipe = getGeneratedRecipe(manifest.binary);
+          const isMissing = Boolean(toolState && toolState.installed === false);
+          const isOutdated = Boolean(
+            toolState &&
+              toolState.installed === true &&
+              recipe?.minVersion &&
+              isVersionBelowMin(toolState.version, recipe.minVersion),
+          );
+          if (isMissing || isOutdated) {
+            let bucket = missingToolsByServer.get(srv.id);
+            if (!bucket) {
+              bucket = {
+                serverId: srv.id,
+                serverName: srv.name,
+                tools: new Set<string>(),
+                outdated: new Set<string>(),
+                nodeIds: [],
+                isToolbox: Boolean(srv.isBuiltinToolbox),
+              };
+              missingToolsByServer.set(srv.id, bucket);
+            }
+            bucket.nodeIds.push(node.id);
+            bucket.tools.add(manifest.binary);
+            if (isOutdated) bucket.outdated.add(manifest.binary);
             warnings.push({
               code: 'TOOL_NOT_INSTALLED',
               nodeId: node.id,
-              message: `${manifest.binary} is not yet installed on "${srv.name}" (will auto-install on run or install now).`,
-              fixHint: `Install ${manifest.binary} on "${srv.name}" or let ReconFlow auto-install it before execution.`,
+              message: isOutdated
+                ? `${manifest.binary} (${toolState?.version ?? 'old'}) is below recommended ${recipe?.minVersion} on "${srv.name}".`
+                : `${manifest.binary} is not installed on "${srv.name}".`,
+              fixHint: srv.isBuiltinToolbox
+                ? `Managed by the Kali toolbox image. Upgrade the toolbox image in Settings > Toolbox.`
+                : isOutdated
+                  ? `Update ${manifest.binary} on "${srv.name}" from the inspector or Issues panel.`
+                  : `Install ${manifest.binary} on "${srv.name}" from the inspector or Issues panel.`,
             });
           }
         }
@@ -536,22 +565,26 @@ export function validateAndPlanDag(
     });
   }
 
-  if (toolNotInstalledNodeIds.length > 0) {
-    const tools = Array.from(missingToolBinaries);
-    const singleServer = missingToolServerIds.size === 1 ? Array.from(missingToolServerIds)[0] : undefined;
+  for (const bucket of missingToolsByServer.values()) {
+    const orderedTools = sortToolsByDependencyOrder(Array.from(bucket.tools));
+    const nodeCount = bucket.nodeIds.length;
+    const onlyOutdated = orderedTools.every((t) => bucket.outdated.has(t));
     issueGroups.push({
-      id: 'group:tool_not_installed',
+      id: `group:tool_not_installed:${bucket.serverId}`,
       cause: 'tool_not_installed',
       severity: 'warning',
-      title:
-        tools.length === 1
-          ? `Tool "${tools[0]}" is not installed on the target server`
-          : `${tools.length} tools are not installed on the target server`,
-      description: `Missing binaries: ${tools.join(', ')}. ReconFlow can install them now or auto-install on run.`,
-      fixHint: 'Install missing tools on the target server.',
-      nodeIds: toolNotInstalledNodeIds,
+      title: onlyOutdated
+        ? `Tool update available on ${bucket.serverName}: ${nodeCount} ${nodeCount === 1 ? 'node' : 'nodes'}`
+        : `Tool not installed on ${bucket.serverName}: ${nodeCount} ${nodeCount === 1 ? 'node' : 'nodes'}`,
+      description: `Missing or outdated (in install order): ${orderedTools.join(', ')}.`,
+      fixHint: bucket.isToolbox
+        ? 'Managed by the Kali toolbox image. Upgrade the toolbox container in Settings > Toolbox.'
+        : `Click Fix to install ${orderedTools.join(', ')} sequentially in dependency order on "${bucket.serverName}".`,
+      nodeIds: bucket.nodeIds,
       edgeIds: [],
-      fixAction: { type: 'install_tools', tools, serverId: singleServer },
+      fixAction: bucket.isToolbox
+        ? undefined
+        : { type: 'install_tools', tools: orderedTools, serverId: bucket.serverId },
     });
   }
 

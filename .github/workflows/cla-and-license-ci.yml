@@ -1,0 +1,59 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+name: Open-Core Licensing, CLA & Boundary CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  spdx-and-ee-boundary:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci
+      - name: Check SPDX headers & ee/ import boundary
+        run: npm run check:spdx
+      - name: Check THIRD_PARTY_NOTICES.md is up to date
+        run: node scripts/generate-third-party-notices.mjs --check
+      - name: Check secrets
+        run: npm run check:secrets
+      - name: Verify Core builds and passes Community tests without ee/
+        run: |
+          rm -rf ee
+          npm run build
+          npm run lint
+          npm test
+
+  ee-maintainer-only-check:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Reject external PRs modifying ee/
+        run: |
+          CHANGED=$(git diff --name-only origin/${{ github.base_ref }}...HEAD -- ee/ || true)
+          if [ -n "$CHANGED" ] && [ "${{ github.event.pull_request.author_association }}" != "OWNER" ] && [ "${{ github.event.pull_request.author_association }}" != "MEMBER" ]; then
+            echo "Contributions to ee/ are accepted only from the ReconFlow maintainer team."
+            exit 1
+          fi
+
+  cla-check:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: CLA Assistant reminder
+        uses: contributor-assistant/github-action@v2.6.1
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          path-to-signatures: 'signatures/version1/cla.json'
+          path-to-document: 'https://github.com/${{ github.repository }}/blob/main/CLA.md'
+          branch: 'main'
+          allowlist: 'dependabot[bot],renovate[bot]'

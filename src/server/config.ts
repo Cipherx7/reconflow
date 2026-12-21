@@ -55,6 +55,15 @@ const RawConfigSchema = z.object({
   RECONFLOW_DB_PATH: z.string().optional().default(''),
   RECONFLOW_ALLOW_MOCK: BoolEnvSchema,
   ALLOWED_ORIGINS: z.string().optional().default(''),
+  TOOLBOX_ENABLED: BoolEnvSchema,
+  TOOLBOX_IMAGE: z.string().optional().default('ghcr.io/reconflow/kali-toolbox:latest'),
+  TOOLBOX_CPUS: z.string().optional().default('2'),
+  TOOLBOX_MEMORY: z.string().optional().default('2g'),
+  TOOLBOX_PIDS: z.coerce.number().int().min(32).max(4096).optional().default(256),
+  TOOLBOX_ALLOW_RAW_SOCKETS: BoolEnvSchema,
+  TOOLBOX_ALLOW_INTERNAL_TARGETS: BoolEnvSchema,
+  TOOLBOX_BOOTSTRAP_DIR: z.string().optional().default('/bootstrap'),
+  TOOLBOX_DATA_DIR: z.string().optional().default('/toolbox-data'),
 });
 
 export interface RuntimePublicConfig {
@@ -71,6 +80,12 @@ export interface RuntimePublicConfig {
   agentBinariesBundled: boolean;
   minAgentVersion: string;
   latestAgentVersion: string;
+  toolbox?: {
+    enabled: boolean;
+    image: string;
+    allowRawSockets: boolean;
+    allowInternalTargets: boolean;
+  };
   features: {
     directTransport: boolean;
     unauthenticatedExposureWarning: boolean;
@@ -101,6 +116,15 @@ export interface ServerAppConfig {
   allowMockTransport: boolean;
   allowedOrigins: string[];
   unauthenticatedExposureWarning: boolean;
+  toolboxEnabled: boolean;
+  toolboxImage: string;
+  toolboxCpus: string;
+  toolboxMemory: string;
+  toolboxPids: number;
+  toolboxAllowRawSockets: boolean;
+  toolboxAllowInternalTargets: boolean;
+  toolboxBootstrapDir: string;
+  toolboxDataDir: string;
 }
 
 export function isLoopbackBindHost(host: string): boolean {
@@ -124,6 +148,13 @@ export function loadAndValidateConfig(env: NodeJS.ProcessEnv = process.env): Ser
     throw new Error(`[ReconFlow] Invalid startup configuration:\n${details}`);
   }
   const raw = parsed.data;
+
+  // Hard refusal: Kali toolbox is strictly self-host only (never allowed in PUBLIC_MODE=true).
+  if (raw.PUBLIC_MODE && raw.TOOLBOX_ENABLED) {
+    throw new Error(
+      '[ReconFlow] Refusing to start: TOOLBOX_ENABLED=true is forbidden when PUBLIC_MODE=true. The optional Kali toolbox container is strictly self-host only.',
+    );
+  }
 
   // Validate PostgreSQL DATABASE_URL:
   // - Always validated when supplied
@@ -202,6 +233,15 @@ export function loadAndValidateConfig(env: NodeJS.ProcessEnv = process.env): Ser
     allowMockTransport: raw.RECONFLOW_ALLOW_MOCK || raw.NODE_ENV === 'test',
     allowedOrigins,
     unauthenticatedExposureWarning,
+    toolboxEnabled: raw.PUBLIC_MODE ? false : raw.TOOLBOX_ENABLED,
+    toolboxImage: raw.TOOLBOX_IMAGE.trim() || 'ghcr.io/reconflow/kali-toolbox:latest',
+    toolboxCpus: raw.TOOLBOX_CPUS.trim() || '2',
+    toolboxMemory: raw.TOOLBOX_MEMORY.trim() || '2g',
+    toolboxPids: raw.TOOLBOX_PIDS,
+    toolboxAllowRawSockets: raw.TOOLBOX_ALLOW_RAW_SOCKETS,
+    toolboxAllowInternalTargets: raw.TOOLBOX_ALLOW_INTERNAL_TARGETS,
+    toolboxBootstrapDir: raw.TOOLBOX_BOOTSTRAP_DIR.trim() || '/bootstrap',
+    toolboxDataDir: raw.TOOLBOX_DATA_DIR.trim() || '/toolbox-data',
   };
 }
 
@@ -235,6 +275,16 @@ export function buildRuntimePublicConfig(
     agentBinariesBundled: opts?.agentBinariesBundled ?? false,
     minAgentVersion: MIN_SUPPORTED_AGENT_VERSION,
     latestAgentVersion: LATEST_AGENT_VERSION,
+    ...(cfg.publicMode
+      ? {}
+      : {
+          toolbox: {
+            enabled: cfg.toolboxEnabled,
+            image: cfg.toolboxImage,
+            allowRawSockets: cfg.toolboxAllowRawSockets,
+            allowInternalTargets: cfg.toolboxAllowInternalTargets,
+          },
+        }),
     features: {
       directTransport: cfg.enableDirectTransport,
       unauthenticatedExposureWarning: cfg.unauthenticatedExposureWarning,

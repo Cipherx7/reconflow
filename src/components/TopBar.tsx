@@ -5,6 +5,7 @@ import {
   Cloud,
   CloudOff,
   Command,
+  CreditCard,
   FileCode2,
   HardDrive,
   History,
@@ -25,6 +26,7 @@ const NAV_ITEMS: Array<{ id: AppView; label: string; icon: typeof LayoutGrid }> 
   { id: 'servers', label: 'Servers', icon: Server },
   { id: 'runs', label: 'Runs', icon: History },
   { id: 'templates', label: 'Templates', icon: FileCode2 },
+  { id: 'pricing', label: 'Pricing', icon: CreditCard },
   { id: 'settings', label: 'Settings', icon: Settings },
 ];
 
@@ -118,29 +120,27 @@ export function TopBar() {
 
   return (
     <header
-      className="h-12 shrink-0 grid grid-cols-[1fr_auto_1fr] items-center gap-3 px-4 border-b border-[var(--rf-line)] bg-[var(--rf-panel)] relative z-40"
+      className="h-12 shrink-0 flex items-center justify-between gap-2 md:grid md:grid-cols-[1fr_auto_1fr] md:gap-3 px-3 sm:px-4 border-b border-[var(--rf-line)] bg-[var(--rf-panel)] relative z-40"
       role="banner"
     >
       {/* Zone 1: Hamburger (when workflow is open) + Brand Wordmark */}
       <div className="flex items-center gap-2 shrink-0 relative justify-self-start min-w-0" ref={menuRef}>
-        {inWorkflow && (
-          <button
-            type="button"
-            onClick={() => setMenuOpen((o) => !o)}
-            aria-label="Open navigation menu"
-            aria-expanded={menuOpen}
-            aria-haspopup="menu"
-            data-testid="topbar-hamburger"
-            title="Workspace & global navigation"
-            className={`p-1.5 -ml-1 rounded-md border transition-colors ${
-              menuOpen
-                ? 'border-[var(--rf-accent)]/60 bg-[var(--rf-panel2)] text-[var(--rf-fg)]'
-                : 'border-transparent text-[var(--rf-mut)] hover:text-[var(--rf-fg)] hover:bg-[var(--rf-panel2)]'
-            }`}
-          >
-            {menuOpen ? <X className="w-4 h-4" aria-hidden="true" /> : <Menu className="w-4 h-4" aria-hidden="true" />}
-          </button>
-        )}
+        <button
+          type="button"
+          onClick={() => setMenuOpen((o) => !o)}
+          aria-label="Open navigation menu"
+          aria-expanded={menuOpen}
+          aria-haspopup="menu"
+          data-testid="topbar-hamburger"
+          title="Workspace & global navigation"
+          className={`p-1.5 -ml-1 rounded-md border transition-colors ${inWorkflow ? '' : 'md:hidden'} ${
+            menuOpen
+              ? 'border-[var(--rf-accent)]/60 bg-[var(--rf-panel2)] text-[var(--rf-fg)]'
+              : 'border-transparent text-[var(--rf-mut)] hover:text-[var(--rf-fg)] hover:bg-[var(--rf-panel2)]'
+          }`}
+        >
+          {menuOpen ? <X className="w-4 h-4" aria-hidden="true" /> : <Menu className="w-4 h-4" aria-hidden="true" />}
+        </button>
 
         <button
           type="button"
@@ -149,8 +149,17 @@ export function TopBar() {
         >
           ReconFlow
         </button>
+        <button
+          type="button"
+          onClick={() => setView('pricing')}
+          title="View edition and plans"
+          data-testid="topbar-edition-badge"
+          className="hidden sm:inline-flex items-center px-1.5 py-0.5 rounded border border-[var(--rf-line)] bg-[var(--rf-bg)] font-mono text-[9.5px] uppercase tracking-wider text-[var(--rf-mut)] hover:text-[var(--rf-fg)] hover:border-[var(--rf-accent)]/60 transition-colors"
+        >
+          Community
+        </button>
 
-        {inWorkflow && menuOpen && (
+        {menuOpen && (
           <div
             role="menu"
             aria-label="Global navigation"
@@ -169,9 +178,14 @@ export function TopBar() {
                   role="menuitem"
                   onClick={() => {
                     setMenuOpen(false);
-                    requestWorkflowExit(item.id);
+                    if (inWorkflow) requestWorkflowExit(item.id);
+                    else setView(item.id);
                   }}
-                  className="w-full px-3 py-2 flex items-center gap-2.5 text-left text-[13px] text-[var(--rf-fg)] hover:bg-[var(--rf-panel2)] transition-colors"
+                  className={`w-full px-3 py-2 flex items-center gap-2.5 text-left text-[13px] transition-colors ${
+                    view === item.id && !inWorkflow
+                      ? 'bg-[var(--rf-panel2)] text-[var(--rf-fg)] font-medium'
+                      : 'text-[var(--rf-fg)] hover:bg-[var(--rf-panel2)]'
+                  }`}
                 >
                   <Icon className="w-3.5 h-3.5 text-[var(--rf-mut)] shrink-0" aria-hidden="true" />
                   <span>{item.label}</span>
@@ -213,7 +227,7 @@ export function TopBar() {
       ) : (
         <nav
           data-testid="primary-center-nav"
-          className="flex items-center gap-1 overflow-x-auto justify-self-center"
+          className="hidden md:flex items-center gap-1 overflow-x-auto justify-self-center"
           role="tablist"
           aria-label="Primary navigation"
         >
@@ -375,7 +389,7 @@ export function TopBar() {
               className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[12px] font-mono rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] text-[var(--rf-mut)] hover:text-[var(--rf-fg)] hover:border-[var(--rf-accent)]/60 transition-colors whitespace-nowrap shrink-0"
             >
               <Command className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>Ctrl+K</span>
+              <span className="hidden sm:inline">Ctrl+K</span>
             </button>
           </div>
         )}

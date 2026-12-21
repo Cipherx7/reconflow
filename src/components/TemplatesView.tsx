@@ -205,7 +205,11 @@ export function TemplatesView() {
     [templates, customTemplates],
   );
 
-  const defaultServer = servers[0] ?? null;
+  const toolboxServer = useMemo(
+    () => servers.find((s) => s.isBuiltinToolbox && s.toolboxWorkspaceEnabled !== false) ?? null,
+    [servers],
+  );
+  const defaultServer = toolboxServer ?? servers[0] ?? null;
   const configuredApiKeys = useMemo(
     () => new Set(workspaceApiKeyMeta.map((k) => k.id)),
     [workspaceApiKeyMeta],
@@ -249,7 +253,7 @@ export function TemplatesView() {
     const defaultTarget = tpl.parameters?.[0]?.defaultValue || 'example.com';
     setUseTargets(defaultTarget);
     setUseOutOfScope(tpl.scope.outOfScope.join('\n'));
-    setUseServerId(servers[0]?.id ?? '');
+    setUseServerId(toolboxServer?.id ?? servers[0]?.id ?? '');
     setUsePassiveOnly(false);
   };
 
@@ -260,6 +264,7 @@ export function TemplatesView() {
 
   const missingToolsForUse = useMemo(() => {
     if (!useTpl || !selectedServerForUse) return [];
+    if (selectedServerForUse.isBuiltinToolbox) return [];
     return (useTpl.requiredTools ?? []).filter((bin) => !selectedServerForUse.tools[bin]?.installed);
   }, [useTpl, selectedServerForUse]);
 
@@ -541,9 +546,10 @@ export function TemplatesView() {
             {filteredTemplates.map((tpl) => {
               const reqTools = tpl.requiredTools ?? [];
               const reqKeys = tpl.requiredApiKeys ?? [];
-              const missingOnDefault = defaultServer
-                ? reqTools.filter((bin) => !defaultServer.tools[bin]?.installed)
-                : [];
+              const missingOnDefault =
+                defaultServer && !defaultServer.isBuiltinToolbox
+                  ? reqTools.filter((bin) => !defaultServer.tools[bin]?.installed)
+                  : [];
               const hasUpdateForExisting = workflows.some(
                 (w) =>
                   w.sourceTemplateId === tpl.id &&

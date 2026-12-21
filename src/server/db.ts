@@ -607,6 +607,11 @@ export class ReconDatabase {
     this.ensureColumn('servers', 'enroll_token_used_at', 'TEXT');
     this.ensureColumn('servers', 'preflight_report_json', 'TEXT');
     this.ensureColumn('servers', 'install_logs_json', "TEXT NOT NULL DEFAULT '[]'");
+    this.ensureColumn('servers', 'is_builtin_toolbox', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn('servers', 'toolbox_image', 'TEXT');
+    this.ensureColumn('servers', 'toolbox_allow_raw_sockets', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn('servers', 'toolbox_allow_internal_targets', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn('servers', 'toolbox_workspace_enabled', 'INTEGER NOT NULL DEFAULT 1');
 
     this.ensureColumn('workflows', 'target_label', "TEXT NOT NULL DEFAULT ''");
     this.ensureColumn('workflows', 'settings_json', 'TEXT');
@@ -1199,6 +1204,11 @@ export class ReconDatabase {
       enrollTokenUsedAt: row.enroll_token_used_at ? String(row.enroll_token_used_at) : null,
       preflightReport,
       installLogs,
+      isBuiltinToolbox: Boolean(row.is_builtin_toolbox),
+      toolboxImage: row.toolbox_image ? String(row.toolbox_image) : undefined,
+      toolboxAllowRawSockets: Boolean(row.toolbox_allow_raw_sockets),
+      toolboxAllowInternalTargets: Boolean(row.toolbox_allow_internal_targets),
+      toolboxWorkspaceEnabled: row.toolbox_workspace_enabled === undefined ? true : Boolean(row.toolbox_workspace_enabled),
     };
   }
 
@@ -1269,6 +1279,118 @@ export class ReconDatabase {
       enrollToken: rawToken,
       enrollTokenExpiresAt: expiresAt,
     };
+  }
+
+  listAllWorkspaces(): Array<{ id: string; name: string; createdAt: string; signingKeyFingerprint: string | null }> {
+    const rows = this.db
+      .prepare('SELECT id, name, created_at, signing_key_fingerprint FROM workspaces ORDER BY created_at ASC')
+      .all() as Array<{
+      id: string;
+      name: string;
+      created_at: string;
+      signing_key_fingerprint: string | null;
+    }>;
+    return rows.map((r) => ({
+      id: r.id,
+      name: r.name,
+      createdAt: r.created_at,
+      signingKeyFingerprint: r.signing_key_fingerprint,
+    }));
+  }
+
+  getBuiltinToolboxServer(workspaceId: string): ServerRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM servers WHERE workspace_id = ? AND is_builtin_toolbox = 1 ORDER BY created_at ASC LIMIT 1')
+      .get(workspaceId) as Record<string, unknown> | undefined;
+    return row ? this.mapServerRow(row) : null;
+  }
+
+  ensureBuiltinToolboxServer(
+    workspaceId: string,
+    input: {
+      name?: string;
+      image: string;
+      allowRawSockets: boolean;
+      allowInternalTargets: boolean;
+      workspaceEnabled?: boolean;
+    },
+  ): { server: ServerRecord; enrollToken: string | null; created: boolean } {
+    const existing = this.getBuiltinToolboxServer(workspaceId);
+    if (existing) {
+      if (existing.toolboxImage !== input.image) {
+        this.db
+          .prepare('UPDATE servers SET toolbox_image = ? WHERE workspace_id = ? AND id = ?')
+          .run(input.image, workspaceId, existing.id);
+      }
+      return { server: this.getServer(workspaceId, existing.id)!, enrollToken: null, created: false };
+    }
+    const id = `srv-toolbox-${crypto.createHash('sha256').update(workspaceId).digest('hex').slice(0, 8)}`;
+    const now = new Date();
+    const expiresAt = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000).toISOString();
+    const rawToken = `rfe_tb_${crypto.randomBytes(32).toString('base64url')}`;
+    const tokenHash = crypto.createHash('sha256').update(rawToken, 'utf8').digest('hex');
+
+    this.db
+      .prepare(
+        `INSERT INTO servers (
+          id, workspace_id, name, connection_type, system_family, host, port, username, auth_type,
+          encrypted_secrets, client_encrypted_secrets, credential_fingerprint, host_key_fingerprint,
+          host_key_trusted, jump_host, tags_json, status, onboarded, max_concurrency, tools_json,
+          has_provider_config, created_at, agent_mode, agent_online, enroll_token_hash, enroll_token_expires_at,
+          is_builtin_toolbox, toolbox_image, toolbox_allow_raw_sockets, toolbox_allow_internal_targets, toolbox_workspace_enabled
+        ) VALUES (?, ?, ?, 'agent', 'linux', 'toolbox', 443, 'recon', 'private_key', '', NULL, 'container-builtin', NULL, 1, NULL, ?, 'onboarding', 1, 3, '{}', 0, ?, 'allow-installs', 0, ?, ?, 1, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        workspaceId,
+        input.name ?? 'Kali toolbox (container)',
+        JSON.stringify(['container', 'kali', 'toolbox']),
+        now.toISOString(),
+        tokenHash,
+        expiresAt,
+        input.image,
+        input.allowRawSockets ? 1 : 0,
+        input.allowInternalTargets ? 1 : 0,
+        input.workspaceEnabled === false ? 0 : 1,
+      );
+
+    return {
+      server: this.getServer(workspaceId, id)!,
+      enrollToken: rawToken,
+      created: true,
+    };
+  }
+
+  updateToolboxServerSettings(
+    workspaceId: string,
+    serverId: string,
+    patch: Partial<{
+      workspaceEnabled: boolean;
+      allowRawSockets: boolean;
+      allowInternalTargets: boolean;
+      image: string;
+    }>,
+  ): ServerRecord | null {
+    const current = this.getServer(workspaceId, serverId);
+    if (!current || !current.isBuiltinToolbox) return null;
+    this.db
+      .prepare(
+        `UPDATE servers SET
+          toolbox_workspace_enabled = ?,
+          toolbox_allow_raw_sockets = ?,
+          toolbox_allow_internal_targets = ?,
+          toolbox_image = ?
+         WHERE workspace_id = ? AND id = ?`,
+      )
+      .run(
+        patch.workspaceEnabled !== undefined ? (patch.workspaceEnabled ? 1 : 0) : current.toolboxWorkspaceEnabled === false ? 0 : 1,
+        patch.allowRawSockets !== undefined ? (patch.allowRawSockets ? 1 : 0) : current.toolboxAllowRawSockets ? 1 : 0,
+        patch.allowInternalTargets !== undefined ? (patch.allowInternalTargets ? 1 : 0) : current.toolboxAllowInternalTargets ? 1 : 0,
+        patch.image !== undefined ? patch.image : current.toolboxImage ?? null,
+        workspaceId,
+        serverId,
+      );
+    return this.getServer(workspaceId, serverId);
   }
 
   regenerateAgentEnrollToken(

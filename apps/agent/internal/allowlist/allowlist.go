@@ -30,41 +30,8 @@ var AllowedJobTypes = map[string]bool{
 	"agent_update":            true,
 }
 
-var AllowedTools = map[string]bool{
-	"subfinder":    true,
-	"amass":        true,
-	"gau":          true,
-	"nuclei":       true,
-	"dnsrecon":     true,
-	"httpx":        true,
-	"theHarvester": true,
-	"dnsx":         true,
-	"assetfinder":  true,
-	"chaos":        true,
-	"bbot":         true,
-	"waybackurls":  true,
-	"waymore":      true,
-	"paramspider":  true,
-	"katana":       true,
-	"uro":          true,
-	"gf":           true,
-	"unfurl":       true,
-	"arjun":        true,
-	"subjs":        true,
-	"getJS":        true,
-	"linkfinder":   true,
-	"secretfinder": true,
-	"webanalyze":   true,
-	"wafw00f":      true,
-	"naabu":        true,
-	"nmap":         true,
-	"gowitness":    true,
-	"subzy":        true,
-	"socialhunter": true,
-	"nikto":        true,
-	"cloud_enum":   true,
-	"s3scanner":    true,
-}
+// AllowedTools is generated from packages/recipes/catalog.ts (zero drift).
+var AllowedTools = GeneratedAllowedTools
 
 var IntrusiveNucleiTags = map[string]bool{
 	"dos":        true,
@@ -125,7 +92,10 @@ func ValidateJob(p *protocol.JobPayload, agentMode string) error {
 		return fmt.Errorf("job type %q is not allowlisted", p.Type)
 	}
 
-	if (p.Type == "tool_install" || p.Type == "tool_update" || p.Type == "tool_uninstall" || p.Type == "tool_repair" || p.Type == "nuclei_templates_update") && agentMode == "recon-only" {
+	if (p.Type == "tool_install" || p.Type == "tool_update" || p.Type == "tool_uninstall" || p.Type == "tool_repair" || p.Type == "nuclei_templates_update") && (agentMode == "recon-only" || agentMode == "toolbox") {
+		if agentMode == "toolbox" {
+			return fmt.Errorf("toolbox container is immutable; %s jobs are managed by the toolbox image", p.Type)
+		}
 		return fmt.Errorf("agent is in recon-only mode; %s jobs are disabled", p.Type)
 	}
 

@@ -449,6 +449,7 @@ export interface ToolVersionInfo {
   path?: string;
   scope?: ToolInstallScope;
   managedByReconFlow?: boolean;
+  commitOrChecksum?: string;
   installedAt?: string;
   supportedFlags?: string[];
 }
@@ -658,6 +659,12 @@ export interface ServerRecord {
   enrollTokenUsedAt?: string | null;
   preflightReport?: AgentPreflightReport | null;
   installLogs?: ServerInstallLogEntry[];
+  // Optional built-in Kali toolbox container fields (self-host only)
+  isBuiltinToolbox?: boolean;
+  toolboxImage?: string | null;
+  toolboxAllowRawSockets?: boolean;
+  toolboxAllowInternalTargets?: boolean;
+  toolboxWorkspaceEnabled?: boolean;
 }
 
 export interface ServerSummary {
@@ -669,6 +676,8 @@ export interface ServerSummary {
   status?: ServerStatus;
   tools?: Record<string, ToolVersionInfo>;
   installedTools?: Record<string, ToolVersionInfo>;
+  isBuiltinToolbox?: boolean;
+  toolboxWorkspaceEnabled?: boolean;
 }
 
 export interface ServerHealthSummary {

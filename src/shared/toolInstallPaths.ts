@@ -18,8 +18,8 @@ export interface StandardToolPaths {
   goBinDir: string;
   goToolBinDir: string;
   uvBinPath: string;
-  pythonRepoDir: (tool: 'dnsrecon' | 'theHarvester') => string;
-  pythonLauncherPath: (tool: 'dnsrecon' | 'theHarvester') => string;
+  pythonRepoDir: (tool: string) => string;
+  pythonLauncherPath: (tool: string) => string;
   toolBinaryPath: (tool: string) => string;
   nucleiTemplatesDir: string;
 }

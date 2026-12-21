@@ -1,0 +1,33 @@
+# ReconFlow Enterprise License (DRAFT — needs legal review)
+
+> **DRAFT: Needs legal review by qualified counsel before commercial launch.**
+
+SPDX-License-Identifier: `LicenseRef-ReconFlow-Enterprise`
+
+Copyright (c) 2026 ReconFlow Maintainers. All rights reserved.
+
+## 1. Scope of This License
+This license applies **solely** to source code, binaries, templates, and documentation located inside the `ee/` directory of the ReconFlow repository (the "Enterprise Software"). All code outside `ee/` is licensed separately under the GNU Affero General Public License v3.0 only (`AGPL-3.0-only`).
+
+## 2. Source-Available Review & Development Evaluation
+You may view, copy, and compile the Enterprise Software solely for:
+- Reviewing security, architecture, and compliance properties.
+- Non-production local development and automated testing on a single developer machine.
+
+## 3. Production & Commercial Use
+Production use, internal team deployment, client engagement use, or commercial hosting of the Enterprise Software requires a **valid, unexpired ReconFlow paid subscription or signed Enterprise license key** covering the applicable plan, features, and seat count.
+
+## 4. Restrictions
+Without a valid paid license or separate written agreement with ReconFlow Maintainers, you may not:
+- Deploy, run, or enable Enterprise Software features in production.
+- Bypass, remove, alter, or tamper with license verification, signature checks, or entitlement gates.
+- Redistribute, sublicense, or offer the Enterprise Software as a hosted or managed service to third parties.
+
+## 5. Contributions
+Contributions to `ee/` are accepted **only from the ReconFlow maintainer team** under signed contributor agreements. External pull requests modifying `ee/` will not be accepted.
+
+## 6. No Warranty & Limitation of Liability
+THE ENTERPRISE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, EXCEPT AS EXPRESSLY SET FORTH IN A SEPARATE SIGNED COMMERCIAL AGREEMENT.
+
+## 7. Contact
+For commercial licensing, OEM terms, or legal inquiries, contact the ReconFlow maintainers via the Contact Sales form on the Pricing page.

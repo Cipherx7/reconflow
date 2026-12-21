@@ -40,6 +40,8 @@ func main() {
 	switch sub {
 	case "run":
 		err = cmdRun(args)
+	case "toolbox":
+		err = cmdToolbox(args)
 	case "enroll":
 		err = cmdEnroll(args)
 	case "status":
@@ -73,6 +75,7 @@ func printUsage() {
 
 Usage:
   reconflow-agent enroll --server <url> --token <token> --trust-key <sha256:...> [--mode recon-only|allow-installs] [--config <path>]
+  reconflow-agent toolbox [--bootstrap <path>] [--state-dir <path>] [--server-url <url>]
   reconflow-agent run [--config <path>]
   reconflow-agent status [--config <path>]
   reconflow-agent doctor [--config <path>]
@@ -256,6 +259,85 @@ func cmdRun(args []string) error {
 		return nil
 	}
 	return err
+}
+
+type toolboxBootstrapFile struct {
+	Ready                bool   `json:"ready"`
+	ServerURL            string `json:"serverUrl"`
+	RelayURL             string `json:"relayUrl"`
+	EnrollmentToken      string `json:"enrollmentToken"`
+	TrustKeyFingerprint  string `json:"trustKeyFingerprint"`
+	AllowRawSockets      bool   `json:"allowRawSockets"`
+	AllowInternalTargets bool   `json:"allowInternalTargets"`
+	ToolboxImage         string `json:"toolboxImage"`
+}
+
+func cmdToolbox(args []string) error {
+	fs := flag.NewFlagSet("toolbox", flag.ExitOnError)
+	bootstrapPath := fs.String("bootstrap", "/bootstrap/toolbox-bootstrap.json", "Path to read-only toolbox bootstrap file")
+	stateDirFlag := fs.String("state-dir", "/data/agent", "Writable state directory inside toolbox container")
+	serverURLOverride := fs.String("server-url", "", "Internal ReconFlow base URL override")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	cfgPath := filepath.Join(*stateDirFlag, "config.json")
+	if _, err := os.Stat(cfgPath); err != nil {
+		// Wait until ReconFlow writes a ready bootstrap file (holds registration until first workspace exists)
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+		defer stop()
+		log.Printf("[toolbox] waiting for bootstrap file %s (first workspace must exist)...", *bootstrapPath)
+		var bs toolboxBootstrapFile
+		for {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			raw, readErr := os.ReadFile(*bootstrapPath)
+			if readErr == nil && json.Unmarshal(raw, &bs) == nil && bs.Ready && bs.EnrollmentToken != "" {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(3 * time.Second):
+			}
+		}
+		serverURL := strings.TrimSpace(*serverURLOverride)
+		if serverURL == "" {
+			serverURL = strings.TrimSpace(bs.ServerURL)
+		}
+		if serverURL == "" {
+			serverURL = "http://reconflow:3000"
+		}
+		enrollArgs := []string{
+			"--server", serverURL,
+			"--token", bs.EnrollmentToken,
+			"--trust-key", bs.TrustKeyFingerprint,
+			"--mode", "allow-installs",
+			"--config", cfgPath,
+			"--state-dir", *stateDirFlag,
+		}
+		if err := cmdEnroll(enrollArgs); err != nil {
+			return fmt.Errorf("toolbox auto-enroll: %w", err)
+		}
+		cfg, err := config.Load(cfgPath)
+		if err != nil {
+			return err
+		}
+		cfg.Mode = "toolbox"
+		cfg.AllowSelfUpdate = false
+		cfg.ToolboxImage = bs.ToolboxImage
+		cfg.ToolboxAllowRawSockets = bs.AllowRawSockets
+		cfg.ToolboxAllowInternalTargets = bs.AllowInternalTargets
+		if bs.RelayURL != "" {
+			cfg.RelayURL = bs.RelayURL
+		}
+		if err := config.Save(cfgPath, cfg); err != nil {
+			return err
+		}
+	}
+
+	return cmdRun([]string{"--config", cfgPath})
 }
 
 func cmdStatus(args []string) error {

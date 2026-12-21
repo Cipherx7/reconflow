@@ -2,6 +2,7 @@ package installer
 
 import (
 	"archive/tar"
+	"archive/zip"
 	"bufio"
 	"compress/gzip"
 	"context"
@@ -29,15 +30,18 @@ type ToolStatus struct {
 	Path               string   `json:"path,omitempty"`
 	Scope              string   `json:"scope,omitempty"`
 	ManagedByReconFlow bool     `json:"managedByReconFlow,omitempty"`
+	CommitOrChecksum   string   `json:"commitOrChecksum,omitempty"`
 	InstalledAt        string   `json:"installedAt,omitempty"`
 	CheckedAt          string   `json:"checkedAt"`
 	SupportedFlags     []string `json:"supportedFlags,omitempty"`
 }
 
 type manifestEntry struct {
+	Version            string `json:"version,omitempty"`
 	Path               string `json:"path,omitempty"`
 	Scope              string `json:"scope,omitempty"`
 	ManagedByReconFlow bool   `json:"managedByReconFlow"`
+	CommitOrChecksum   string `json:"commitOrChecksum,omitempty"`
 	InstalledAt        string `json:"installedAt,omitempty"`
 }
 
@@ -47,71 +51,9 @@ type agentManifest struct {
 	Tools         map[string]manifestEntry `json:"tools"`
 }
 
-// Official verified install recipes (no shell injection; fixed allowlisted Go/uv/apt commands only).
-// Verified against official upstream READMEs on 2026-12-09.
-var GoToolPackages = map[string]string{
-	"subfinder":    "github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest",
-	"nuclei":       "github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest",
-	"httpx":        "github.com/projectdiscovery/httpx/cmd/httpx@latest",
-	"gau":          "github.com/lc/gau/v2/cmd/gau@latest",
-	"amass":        "github.com/owasp-amass/amass/v5/cmd/amass@main",
-	"dnsx":         "github.com/projectdiscovery/dnsx/cmd/dnsx@latest",
-	"assetfinder":  "github.com/tomnomnom/assetfinder@latest",
-	"chaos":        "github.com/projectdiscovery/chaos-client/cmd/chaos@latest",
-	"waybackurls":  "github.com/tomnomnom/waybackurls@latest",
-	"katana":       "github.com/projectdiscovery/katana/cmd/katana@latest",
-	"gf":           "github.com/tomnomnom/gf@latest",
-	"unfurl":       "github.com/tomnomnom/unfurl@latest",
-	"subjs":        "github.com/lc/subjs@latest",
-	"getJS":        "github.com/003random/getJS/v2@latest",
-	"webanalyze":   "github.com/rverton/webanalyze/cmd/webanalyze@latest",
-	"naabu":        "github.com/projectdiscovery/naabu/v2/cmd/naabu@latest",
-	"gowitness":    "github.com/sensepost/gowitness@latest",
-	"subzy":        "github.com/PentestPad/subzy@latest",
-	"socialhunter": "github.com/utkusen/socialhunter@latest",
-	"s3scanner":    "github.com/sa7mon/s3scanner@latest",
-}
-
-// Python PyPI tools installed cleanly in isolated per-tool uv virtualenvs.
-var UvPipTools = map[string]struct {
-	Package string
-	Entry   string
-}{
-	"bbot":        {Package: "bbot", Entry: "bbot"},
-	"waymore":     {Package: "waymore", Entry: "waymore"},
-	"uro":         {Package: "uro", Entry: "uro"},
-	"arjun":       {Package: "arjun", Entry: "arjun"},
-	"wafw00f":     {Package: "wafw00f", Entry: "wafw00f"},
-	"paramspider": {Package: "git+https://github.com/devanshbatham/ParamSpider.git", Entry: "paramspider"},
-}
-
-var UvRepoTools = map[string]struct {
-	Repo  string
-	Entry string
-}{
-	"dnsrecon":     {Repo: "https://github.com/darkoperator/dnsrecon.git", Entry: "dnsrecon"},
-	"theHarvester": {Repo: "https://github.com/laramies/theHarvester.git", Entry: "theHarvester"},
-}
-
-// Script-based git repositories wrapped in isolated venv/perl launchers.
-var ScriptRepoTools = map[string]struct {
-	Repo       string
-	ScriptPath string
-	Runtime    string // "python" or "perl"
-}{
-	"linkfinder":   {Repo: "https://github.com/GerbenJavado/LinkFinder.git", ScriptPath: "linkfinder.py", Runtime: "python"},
-	"secretfinder": {Repo: "https://github.com/m4ll0k/SecretFinder.git", ScriptPath: "SecretFinder.py", Runtime: "python"},
-	"cloud_enum":   {Repo: "https://github.com/initstring/cloud_enum.git", ScriptPath: "cloud_enum.py", Runtime: "python"},
-	"nikto":        {Repo: "https://github.com/sullo/nikto.git", ScriptPath: "program/nikto.pl", Runtime: "perl"},
-}
-
-var AllDetectableTools = []string{
-	"subfinder", "amass", "gau", "nuclei", "dnsrecon", "httpx", "theHarvester",
-	"dnsx", "assetfinder", "chaos", "bbot", "waybackurls", "waymore", "paramspider",
-	"katana", "uro", "gf", "unfurl", "arjun", "subjs", "getJS", "linkfinder",
-	"secretfinder", "webanalyze", "wafw00f", "naabu", "nmap", "gowitness",
-	"subzy", "socialhunter", "nikto", "cloud_enum", "s3scanner",
-}
+// Tool recipe maps (GoToolPackages, GoToolCGO, UvPipTools, UvRepoTools, ScriptRepoTools, AptTools,
+// ReleaseFallbacks, AllDetectableTools, RecipeMetadata) are generated into generated_recipes.go
+// from packages/recipes/catalog.ts. Do not hand-duplicate them here.
 
 // ClassifyToolScope classifies a tool binary path into "system", "user", or "legacy".
 func ClassifyToolScope(binPath string) string {
@@ -224,12 +166,26 @@ func DetectTools(execMgr *executor.Executor, stateDir string) map[string]ToolSta
 			Path:               binPath,
 			Scope:              scope,
 			ManagedByReconFlow: meta.ManagedByReconFlow,
+			CommitOrChecksum:   meta.CommitOrChecksum,
 			InstalledAt:        meta.InstalledAt,
 			CheckedAt:          now,
 			SupportedFlags:     probeSupportedFlags(binPath),
 		}
 	}
 	return out
+}
+
+// LoadEmbeddedToolboxManifest reads /etc/reconflow/tool-manifest.json if present inside the Kali toolbox image.
+func LoadEmbeddedToolboxManifest() map[string]any {
+	raw, err := os.ReadFile("/etc/reconflow/tool-manifest.json")
+	if err != nil {
+		return nil
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil
+	}
+	return parsed
 }
 
 // detectToolVersion tries `-v`, then `-version`, then `--version`.
@@ -331,12 +287,16 @@ func userHomeDir() string {
 //     with launcher in ~/.local/bin/<tool>, and PATH added idempotently to ~/.profile and ~/.bashrc.
 // Never installs tool binaries, Go toolchains, or git repos inside /var/lib/reconflow-agent or ~/reconflow.
 func InstallTool(ctx context.Context, cfg *config.Config, tool string, forceReinstall bool, onLog func(stream, line string)) error {
+	if cfg.Mode == "toolbox" {
+		return fmt.Errorf("toolbox container is immutable; %s is managed by the toolbox image", tool)
+	}
 	if cfg.Mode != "allow-installs" {
 		return fmt.Errorf("agent is in recon-only mode; cannot install %s", tool)
 	}
 
 	stateDir := resolveStateDir(cfg)
 	execMgr := executor.New(stateDir)
+	meta := RecipeMetadata[tool]
 
 	// Detect existing working binary first and reuse unless forceReinstall/update is requested
 	if !forceReinstall {
@@ -368,11 +328,15 @@ func InstallTool(ctx context.Context, cfg *config.Config, tool string, forceRein
 			return fmt.Errorf("system install of %s failed: %w", tool, err)
 		}
 		installedPath := filepath.Join("/usr/local/bin", tool)
-		verifyPostInstallEnvironment(ctx, tool, installedPath, "system", "", onLog)
-		recordManagedTool(stateDir, tool, installedPath, "system")
-		if tool == "nuclei" {
-			updateNucleiTemplatesBestEffort(ctx, cfg, onLog)
+		if _, statErr := os.Stat(installedPath); statErr != nil {
+			if p, lookErr := exec.LookPath(tool); lookErr == nil {
+				installedPath = p
+			}
 		}
+		ver, _ := detectToolVersion(installedPath)
+		verifyPostInstallEnvironment(ctx, tool, installedPath, "system", "", onLog)
+		recordManagedTool(stateDir, tool, installedPath, "system", ver, meta.PinnedRef)
+		runToolPostInstallSteps(ctx, cfg, tool, installedPath, onLog)
 		return nil
 	}
 
@@ -404,7 +368,7 @@ func InstallTool(ctx context.Context, cfg *config.Config, tool string, forceRein
 			goBin = installedGo
 		}
 		cgoVal := "1"
-		if tool == "amass" {
+		if enabled, hasFlag := GoToolCGO[tool]; hasFlag && !enabled {
 			cgoVal = "0"
 		}
 		if onLog != nil {
@@ -419,14 +383,27 @@ func InstallTool(ctx context.Context, cfg *config.Config, tool string, forceRein
 			"PATH="+strings.Join([]string{filepath.Dir(goBin), goBinDir, localBinDir, "/usr/local/go/bin", "/usr/local/bin", "/usr/bin", "/bin"}, ":"),
 		)
 		if err := runStreamingCommand(ctx, cmd, onLog); err != nil {
+			if fb, hasFb := ReleaseFallbacks[tool]; hasFb {
+				if onLog != nil {
+					onLog("stderr", fmt.Sprintf("go install %s failed (%v); attempting official GitHub release binary fallback (%s)...", tool, err, fb.Repo))
+				}
+				fbPath, fbTag, fbErr := installFromGithubRelease(ctx, fb.Repo, fb.Binary, goBinDir, onLog)
+				if fbErr != nil {
+					return fmt.Errorf("go install %s failed (%v) and release fallback failed (%v)", tool, err, fbErr)
+				}
+				ver, _ := detectToolVersion(fbPath)
+				verifyPostInstallEnvironment(ctx, tool, fbPath, "user", home, onLog)
+				recordManagedTool(stateDir, tool, fbPath, "user", ver, fbTag)
+				runToolPostInstallSteps(ctx, cfg, tool, fbPath, onLog)
+				return nil
+			}
 			return fmt.Errorf("go install %s failed: %w", tool, err)
 		}
 		installedPath := filepath.Join(goBinDir, tool)
+		ver, _ := detectToolVersion(installedPath)
 		verifyPostInstallEnvironment(ctx, tool, installedPath, "user", home, onLog)
-		recordManagedTool(stateDir, tool, installedPath, "user")
-		if tool == "nuclei" {
-			updateNucleiTemplatesBestEffort(ctx, cfg, onLog)
-		}
+		recordManagedTool(stateDir, tool, installedPath, "user", ver, meta.PinnedRef)
+		runToolPostInstallSteps(ctx, cfg, tool, installedPath, onLog)
 		return nil
 	}
 
@@ -465,8 +442,9 @@ func InstallTool(ctx context.Context, cfg *config.Config, tool string, forceRein
 		if err := os.WriteFile(launcherPath, []byte(launcherScript), 0o755); err != nil {
 			return fmt.Errorf("write launcher %s: %w", launcherPath, err)
 		}
+		ver, _ := detectToolVersion(launcherPath)
 		verifyPostInstallEnvironment(ctx, tool, launcherPath, "user", home, onLog)
-		recordManagedTool(stateDir, tool, launcherPath, "user")
+		recordManagedTool(stateDir, tool, launcherPath, "user", ver, meta.PinnedRef)
 		return nil
 	}
 
@@ -498,8 +476,9 @@ func InstallTool(ctx context.Context, cfg *config.Config, tool string, forceRein
 		if err := os.WriteFile(launcherPath, []byte(launcherScript), 0o755); err != nil {
 			return fmt.Errorf("write launcher %s: %w", launcherPath, err)
 		}
+		ver, _ := detectToolVersion(launcherPath)
 		verifyPostInstallEnvironment(ctx, tool, launcherPath, "user", home, onLog)
-		recordManagedTool(stateDir, tool, launcherPath, "user")
+		recordManagedTool(stateDir, tool, launcherPath, "user", ver, meta.PinnedRef)
 		return nil
 	}
 
@@ -545,27 +524,258 @@ func InstallTool(ctx context.Context, cfg *config.Config, tool string, forceRein
 		if err := os.WriteFile(launcherPath, []byte(launcherScript), 0o755); err != nil {
 			return fmt.Errorf("write launcher %s: %w", launcherPath, err)
 		}
+		ver, _ := detectToolVersion(launcherPath)
 		verifyPostInstallEnvironment(ctx, tool, launcherPath, "user", home, onLog)
-		recordManagedTool(stateDir, tool, launcherPath, "user")
+		recordManagedTool(stateDir, tool, launcherPath, "user", ver, meta.PinnedRef)
 		return nil
 	}
 
-	if tool == "nmap" {
-		return fmt.Errorf("nmap requires a system package install (e.g. sudo apt-get install -y nmap) or running the agent in allow-installs mode with install-helper")
+	if aptPkg, ok := AptTools[tool]; ok {
+		return fmt.Errorf("%s requires sudo/root package install: sudo apt-get update && sudo apt-get install -y %s", tool, aptPkg)
 	}
 
 	return fmt.Errorf("no install recipe for tool %q", tool)
 }
 
-func recordManagedTool(stateDir, tool, binPath, scope string) {
+func recordManagedTool(stateDir, tool, binPath, scope, version, commitOrChecksum string) {
 	m := loadManifest(stateDir)
 	m.Tools[tool] = manifestEntry{
+		Version:            version,
 		Path:               binPath,
 		Scope:              scope,
 		ManagedByReconFlow: true,
+		CommitOrChecksum:   commitOrChecksum,
 		InstalledAt:        time.Now().UTC().Format(time.RFC3339),
 	}
 	saveManifest(stateDir, m)
+}
+
+func runToolPostInstallSteps(ctx context.Context, cfg *config.Config, tool, binPath string, onLog func(stream, line string)) {
+	switch tool {
+	case "nuclei":
+		updateNucleiTemplatesBestEffort(ctx, cfg, onLog)
+	case "webanalyze":
+		if onLog != nil {
+			onLog("stdout", "Updating webanalyze Wappalyzer technologies.json...")
+		}
+		uCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(uCtx, binPath, "-update")
+		cmd.Env = append(os.Environ(), "NO_COLOR=1")
+		if err := runStreamingCommand(uCtx, cmd, onLog); err != nil && onLog != nil {
+			onLog("stderr", fmt.Sprintf("Note: webanalyze -update skipped (%v); retry manually when online.", err))
+		}
+	case "gf":
+		installPinnedGfPatternsBestEffort(ctx, onLog)
+	}
+}
+
+func installPinnedGfPatternsBestEffort(ctx context.Context, onLog func(stream, line string)) {
+	home := userHomeDir()
+	if home == "" {
+		return
+	}
+	gfDir := filepath.Join(home, ".gf")
+	tmpDir, err := os.MkdirTemp("", "rf-gf-patterns-*")
+	if err != nil {
+		return
+	}
+	defer os.RemoveAll(tmpDir)
+	if onLog != nil {
+		onLog("stdout", fmt.Sprintf("Installing pinned 1ndianl33t/Gf-Patterns (%s) into %s...", PinnedGfPatternsCommit[:10], gfDir))
+	}
+	uCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	if err := runStreamingCommand(uCtx, exec.CommandContext(uCtx, "git", "clone", "--no-checkout", "https://github.com/1ndianl33t/Gf-Patterns.git", tmpDir), onLog); err != nil {
+		if onLog != nil {
+			onLog("stderr", fmt.Sprintf("Note: gf patterns clone skipped (%v)", err))
+		}
+		return
+	}
+	if err := runStreamingCommand(uCtx, exec.CommandContext(uCtx, "git", "-C", tmpDir, "checkout", PinnedGfPatternsCommit), onLog); err != nil {
+		if onLog != nil {
+			onLog("stderr", fmt.Sprintf("Note: gf patterns checkout skipped (%v)", err))
+		}
+		return
+	}
+	if err := os.MkdirAll(gfDir, 0o755); err != nil {
+		return
+	}
+	matches, _ := filepath.Glob(filepath.Join(tmpDir, "*.json"))
+	for _, src := range matches {
+		data, err := os.ReadFile(src)
+		if err != nil {
+			continue
+		}
+		_ = os.WriteFile(filepath.Join(gfDir, filepath.Base(src)), data, 0o644)
+	}
+}
+
+func installFromGithubRelease(ctx context.Context, repo, binaryName, destDir string, onLog func(stream, line string)) (string, string, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	defer cancel()
+	metaURL := fmt.Sprintf("https://api.github.com/repos/%s/releases/latest", repo)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, metaURL, nil)
+	if err != nil {
+		return "", "", err
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", "reconflow-agent/"+config.AgentVersion)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return "", "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", "", fmt.Errorf("HTTP %d querying %s", resp.StatusCode, metaURL)
+	}
+	var release struct {
+		TagName string `json:"tag_name"`
+		Assets  []struct {
+			Name               string `json:"name"`
+			BrowserDownloadURL string `json:"browser_download_url"`
+		} `json:"assets"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4*1024*1024)).Decode(&release); err != nil {
+		return "", "", err
+	}
+	archTokens := []string{runtime.GOARCH}
+	if runtime.GOARCH == "amd64" {
+		archTokens = append(archTokens, "x86_64", "x64")
+	} else if runtime.GOARCH == "arm64" {
+		archTokens = append(archTokens, "aarch64")
+	}
+	var assetURL, assetName string
+	for _, a := range release.Assets {
+		lower := strings.ToLower(a.Name)
+		if !strings.Contains(lower, "linux") {
+			continue
+		}
+		if !strings.HasSuffix(lower, ".zip") && !strings.HasSuffix(lower, ".tar.gz") && !strings.HasSuffix(lower, ".tgz") {
+			continue
+		}
+		for _, tok := range archTokens {
+			if strings.Contains(lower, tok) {
+				assetURL = a.BrowserDownloadURL
+				assetName = a.Name
+				break
+			}
+		}
+		if assetURL != "" {
+			break
+		}
+	}
+	if assetURL == "" {
+		return "", "", fmt.Errorf("no matching linux/%s release asset found for %s", runtime.GOARCH, repo)
+	}
+	if onLog != nil {
+		onLog("stdout", fmt.Sprintf("Downloading release fallback %s (%s)...", assetName, release.TagName))
+	}
+	dlReq, err := http.NewRequestWithContext(reqCtx, http.MethodGet, assetURL, nil)
+	if err != nil {
+		return "", "", err
+	}
+	dlReq.Header.Set("User-Agent", "reconflow-agent/"+config.AgentVersion)
+	dlResp, err := http.DefaultClient.Do(dlReq)
+	if err != nil {
+		return "", "", err
+	}
+	defer dlResp.Body.Close()
+	if dlResp.StatusCode != http.StatusOK {
+		return "", "", fmt.Errorf("HTTP %d downloading %s", dlResp.StatusCode, assetName)
+	}
+	tmpFile, err := os.CreateTemp("", "rf-rel-*")
+	if err != nil {
+		return "", "", err
+	}
+	tmpPath := tmpFile.Name()
+	defer os.Remove(tmpPath)
+	if _, err := io.Copy(tmpFile, io.LimitReader(dlResp.Body, 200*1024*1024)); err != nil {
+		_ = tmpFile.Close()
+		return "", "", err
+	}
+	_ = tmpFile.Close()
+
+	if err := os.MkdirAll(destDir, 0o755); err != nil {
+		return "", "", err
+	}
+	destPath := filepath.Join(destDir, binaryName)
+	lowerAsset := strings.ToLower(assetName)
+	var extracted bool
+	if strings.HasSuffix(lowerAsset, ".zip") {
+		zr, err := zip.OpenReader(tmpPath)
+		if err != nil {
+			return "", "", err
+		}
+		defer zr.Close()
+		for _, f := range zr.File {
+			if filepath.Base(f.Name) == binaryName && !f.FileInfo().IsDir() {
+				rc, err := f.Open()
+				if err != nil {
+					return "", "", err
+				}
+				out, err := os.OpenFile(destPath+".tmp", os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+				if err != nil {
+					_ = rc.Close()
+					return "", "", err
+				}
+				_, copyErr := io.Copy(out, io.LimitReader(rc, 200*1024*1024))
+				_ = rc.Close()
+				_ = out.Close()
+				if copyErr != nil {
+					_ = os.Remove(destPath + ".tmp")
+					return "", "", copyErr
+				}
+				if err := os.Rename(destPath+".tmp", destPath); err != nil {
+					return "", "", err
+				}
+				extracted = true
+				break
+			}
+		}
+	} else {
+		f, err := os.Open(tmpPath)
+		if err != nil {
+			return "", "", err
+		}
+		defer f.Close()
+		gzr, err := gzip.NewReader(f)
+		if err != nil {
+			return "", "", err
+		}
+		defer gzr.Close()
+		tr := tar.NewReader(gzr)
+		for {
+			hdr, err := tr.Next()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				return "", "", err
+			}
+			if hdr.Typeflag == tar.TypeReg && filepath.Base(hdr.Name) == binaryName {
+				out, err := os.OpenFile(destPath+".tmp", os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+				if err != nil {
+					return "", "", err
+				}
+				_, copyErr := io.Copy(out, io.LimitReader(tr, 200*1024*1024))
+				_ = out.Close()
+				if copyErr != nil {
+					_ = os.Remove(destPath + ".tmp")
+					return "", "", copyErr
+				}
+				if err := os.Rename(destPath+".tmp", destPath); err != nil {
+					return "", "", err
+				}
+				extracted = true
+				break
+			}
+		}
+	}
+	if !extracted {
+		return "", "", fmt.Errorf("binary %q not found inside %s", binaryName, assetName)
+	}
+	return destPath, release.TagName, nil
 }
 
 func updateNucleiTemplatesBestEffort(ctx context.Context, cfg *config.Config, onLog func(stream, line string)) {
@@ -581,6 +791,9 @@ func updateNucleiTemplatesBestEffort(ctx context.Context, cfg *config.Config, on
 
 // UninstallTool removes a tool when managed by ReconFlow (or when confirmUnmanaged == true).
 func UninstallTool(ctx context.Context, cfg *config.Config, tool string, confirmUnmanaged bool, onLog func(stream, line string)) error {
+	if cfg.Mode == "toolbox" {
+		return fmt.Errorf("toolbox container is immutable; %s is managed by the toolbox image", tool)
+	}
 	if cfg.Mode != "allow-installs" {
 		return fmt.Errorf("agent is in recon-only mode; cannot uninstall %s", tool)
 	}

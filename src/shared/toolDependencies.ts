@@ -33,78 +33,19 @@ export interface ToolDependencyReport {
   summaryLines: string[];
 }
 
-const GO_TOOLS: ReadonlySet<AllowlistedTool> = new Set([
-  'subfinder',
-  'amass',
-  'gau',
-  'nuclei',
-  'httpx',
-  'dnsx',
-  'assetfinder',
-  'chaos',
-  'waybackurls',
-  'katana',
-  'gf',
-  'unfurl',
-  'subjs',
-  'getJS',
-  'webanalyze',
-  'naabu',
-  'gowitness',
-  'subzy',
-  'socialhunter',
-  's3scanner',
-]);
+import { GENERATED_TOOL_MIN_DISK_MB, GENERATED_TOOL_RECIPES } from './generatedRecipes';
 
-const UV_TOOLS: ReadonlySet<AllowlistedTool> = new Set([
-  'dnsrecon',
-  'theHarvester',
-  'bbot',
-  'waymore',
-  'paramspider',
-  'uro',
-  'arjun',
-  'wafw00f',
-  'linkfinder',
-  'secretfinder',
-  'cloud_enum',
-]);
+const GO_TOOLS: ReadonlySet<string> = new Set(
+  GENERATED_TOOL_RECIPES.filter((r) => r.method === 'go-install').map((r) => r.binary),
+);
 
-const TOOL_MIN_DISK_MB: Record<AllowlistedTool, number> = {
-  subfinder: 250,
-  amass: 500,
-  gau: 200,
-  nuclei: 600,
-  httpx: 300,
-  dnsrecon: 250,
-  theHarvester: 300,
-  dnsx: 250,
-  assetfinder: 150,
-  chaos: 200,
-  bbot: 500,
-  waybackurls: 150,
-  waymore: 300,
-  paramspider: 250,
-  katana: 350,
-  uro: 200,
-  gf: 150,
-  unfurl: 150,
-  arjun: 250,
-  subjs: 200,
-  getJS: 200,
-  linkfinder: 250,
-  secretfinder: 250,
-  webanalyze: 250,
-  wafw00f: 250,
-  naabu: 300,
-  nmap: 200,
-  gowitness: 600,
-  subzy: 200,
-  socialhunter: 200,
-  nikto: 200,
-  cloud_enum: 250,
-  s3scanner: 250,
-};
+const UV_TOOLS: ReadonlySet<string> = new Set(
+  GENERATED_TOOL_RECIPES.filter(
+    (r) => r.method === 'uv-tool' || (r.method === 'git-clone-venv' && r.scriptRuntime === 'python'),
+  ).map((r) => r.binary),
+);
+
+const TOOL_MIN_DISK_MB: Record<string, number> = GENERATED_TOOL_MIN_DISK_MB;
 
 /**
  * Evaluates host dependencies returned by an agent's `system_info` probe before

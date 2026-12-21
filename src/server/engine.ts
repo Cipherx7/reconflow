@@ -12,6 +12,9 @@ import { extractValidDomains } from '../../packages/nodes/commandBuilder';
 import { effectiveRisk as computeNodeEffectiveRisk } from '../../packages/nodes/risk';
 import { ScopeEngine } from '../shared/scope';
 import { getEffectiveNextCronDate } from '../shared/cron';
+import { getGeneratedRecipe, sortToolsByDependencyOrder } from '../shared/generatedRecipes';
+import { isVersionBelowMin } from '../shared/semver';
+import { validateToolboxTargets } from '../shared/toolboxGuard';
 import {
   computeDiffCounts,
   computeItemCounts,
@@ -1053,6 +1056,100 @@ export async function startWorkflowRun(options: StartRunOptions): Promise<RunRec
           }
         }
         checkedServerIds.add(srv.id);
+      }
+    }
+
+    // Consolidated tool/version & Kali toolbox target-guard preflight across all servers
+    if (!preflightFailure) {
+      const missingOrOldByServer = new Map<
+        string,
+        { serverName: string; missing: Set<string>; outdated: Set<string>; firstNodeId: string; firstNodeLabel: string }
+      >();
+      let usesToolbox = false;
+      let toolboxAllowsInternal = false;
+
+      for (const layer of plan.layers) {
+        for (const nid of layer) {
+          const node = graph.nodes.find((n) => n.id === nid);
+          if (!node) continue;
+          const plugin = getNodePlugin(node.data.type);
+          const manifest = getNodeManifest(node.data.type);
+          if (!plugin?.requiresServer) continue;
+          const effSrvId = resolveNodeServerId(node);
+          const srv = effSrvId ? serverMap.get(effSrvId) : null;
+          if (!srv) continue;
+          if (srv.isBuiltinToolbox) {
+            usesToolbox = true;
+            if (srv.toolboxAllowInternalTargets) toolboxAllowsInternal = true;
+          }
+          if (!manifest?.binary) continue;
+          const toolState = srv.tools?.[manifest.binary];
+          const recipe = getGeneratedRecipe(manifest.binary);
+          const isReconOnlyAgent = srv.connectionType === 'agent' && srv.agentMode === 'recon-only';
+          const isExplicitlyMissing = Boolean(
+            !isReconOnlyAgent && toolState && toolState.installed === false,
+          );
+          const isOutdated = Boolean(
+            toolState?.installed === true &&
+              recipe?.minVersion &&
+              isVersionBelowMin(toolState.version, recipe.minVersion),
+          );
+          if (isExplicitlyMissing || isOutdated) {
+            let entry = missingOrOldByServer.get(srv.id);
+            if (!entry) {
+              entry = {
+                serverName: srv.name,
+                missing: new Set<string>(),
+                outdated: new Set<string>(),
+                firstNodeId: node.id,
+                firstNodeLabel: node.data.label,
+              };
+              missingOrOldByServer.set(srv.id, entry);
+            }
+            if (isExplicitlyMissing) entry.missing.add(manifest.binary);
+            if (isOutdated) entry.outdated.add(`${manifest.binary} (${toolState?.version} < ${recipe?.minVersion})`);
+          }
+        }
+      }
+
+      if (usesToolbox && !toolboxAllowsInternal) {
+        const candidateTargets: string[] = [...(graph.scope?.inScope ?? [])];
+        for (const n of graph.nodes) {
+          if (n.data.type === 'target' && typeof n.data.config?.targets === 'string') {
+            candidateTargets.push(...parseTargetList(n.data.config.targets, n.id).map((item) => item.value));
+          }
+        }
+        const guard = validateToolboxTargets(candidateTargets, false);
+        if (!guard.ok) {
+          const targetNode = graph.nodes.find((n) => n.data.type === 'target') ?? graph.nodes[0];
+          preflightFailure = {
+            nodeId: targetNode?.id ?? 'workflow',
+            nodeLabel: targetNode?.data.label ?? 'Workflow',
+            reason: guard.reason,
+          };
+        }
+      }
+
+      if (!preflightFailure && missingOrOldByServer.size > 0) {
+        const parts: string[] = [];
+        let firstEntry: { firstNodeId: string; firstNodeLabel: string; serverName: string } | null = null;
+        for (const info of missingOrOldByServer.values()) {
+          if (!firstEntry) firstEntry = info;
+          const segments: string[] = [];
+          if (info.missing.size > 0) {
+            segments.push(`missing: ${sortToolsByDependencyOrder(Array.from(info.missing)).join(', ')}`);
+          }
+          if (info.outdated.size > 0) {
+            segments.push(`outdated: ${Array.from(info.outdated).join(', ')}`);
+          }
+          parts.push(`${info.serverName} (${segments.join('; ')})`);
+        }
+        preflightFailure = {
+          nodeId: firstEntry!.firstNodeId,
+          nodeLabel: firstEntry!.firstNodeLabel,
+          serverName: firstEntry!.serverName,
+          reason: `Preflight tool check failed — ${parts.join(' | ')}. Install or update them in the Issues panel or Servers before running.`,
+        };
       }
     }
 

@@ -1,0 +1,90 @@
+# Optional self-host-only Kali toolbox overlay for ReconFlow.
+# NEVER enable this with PUBLIC_MODE=true (ReconFlow refuses to start if both are true).
+#
+# Usage:
+#   TOOLBOX_ENABLED=true docker compose -f docker-compose.yml -f docker-compose.toolbox.yml up -d
+#
+# Security design:
+#   - Runs as non-root UID/GID 10001 (recon)
+#   - read_only root filesystem with capped tmpfs mounts
+#   - All Linux capabilities dropped (cap_drop: [ALL]), no-new-privileges:true
+#   - NO Docker socket, NO privileged mode, NO host network mode, NO host bind mounts
+#   - Attached ONLY to `toolbox_net` (isolated from `postgres` on the default network)
+#   - Shares `reconflow-toolbox-bootstrap` read-only for one-time enrollment credentials
+#   - Pair with scripts/toolbox-egress-iptables.sh on Linux hosts to block RFC1918 & cloud metadata egress
+
+services:
+  reconflow:
+    environment:
+      - TOOLBOX_ENABLED=${TOOLBOX_ENABLED:-true}
+      - TOOLBOX_IMAGE=${TOOLBOX_IMAGE:-ghcr.io/reconflow/kali-toolbox:latest}
+      - TOOLBOX_ALLOW_RAW_SOCKETS=${TOOLBOX_ALLOW_RAW_SOCKETS:-false}
+      - TOOLBOX_ALLOW_INTERNAL_TARGETS=${TOOLBOX_ALLOW_INTERNAL_TARGETS:-false}
+      - TOOLBOX_BOOTSTRAP_DIR=/bootstrap
+      - TOOLBOX_DATA_DIR=/toolbox-data
+    networks:
+      - default
+      - toolbox_net
+    volumes:
+      - reconflow-data:/data
+      - reconflow-toolbox-bootstrap:/bootstrap
+      - reconflow-toolbox-data:/toolbox-data
+
+  toolbox:
+    image: ${TOOLBOX_IMAGE:-ghcr.io/reconflow/kali-toolbox:latest}
+    build:
+      context: .
+      dockerfile: docker/kali-toolbox/Dockerfile
+      args:
+        KALI_TAG: ${KALI_TAG:-kali-rolling}
+        WITH_SCREENSHOTS: ${WITH_SCREENSHOTS:-false}
+    container_name: reconflow-toolbox
+    depends_on:
+      reconflow:
+        condition: service_healthy
+    user: "10001:10001"
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=256m
+      - /var/tmp:rw,noexec,nosuid,size=128m
+      - /run:rw,noexec,nosuid,size=16m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: ${TOOLBOX_PIDS:-256}
+    mem_limit: ${TOOLBOX_MEMORY:-2g}
+    cpus: ${TOOLBOX_CPUS:-2}
+    environment:
+      - TOOLBOX_BOOTSTRAP_FILE=/bootstrap/toolbox-bootstrap.json
+      - TOOLBOX_DATA_DIR=/data
+      - TOOLBOX_IMAGE=${TOOLBOX_IMAGE:-ghcr.io/reconflow/kali-toolbox:latest}
+      - TOOLBOX_ALLOW_RAW_SOCKETS=${TOOLBOX_ALLOW_RAW_SOCKETS:-false}
+      - TOOLBOX_ALLOW_INTERNAL_TARGETS=${TOOLBOX_ALLOW_INTERNAL_TARGETS:-false}
+      - HOME=/data/home
+    volumes:
+      - reconflow-toolbox-bootstrap:/bootstrap:ro
+      - reconflow-toolbox-data:/data
+    networks:
+      - toolbox_net
+    command: ["toolbox"]
+    restart: unless-stopped
+    stop_grace_period: 15s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+networks:
+  toolbox_net:
+    name: reconflow-toolbox-net
+    driver: bridge
+    internal: false
+
+volumes:
+  reconflow-toolbox-bootstrap:
+    name: reconflow-toolbox-bootstrap
+  reconflow-toolbox-data:
+    name: reconflow-toolbox-data

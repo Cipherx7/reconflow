@@ -31,9 +31,12 @@ type Config struct {
 	WorkspaceKeyFingerprint    string `json:"workspaceKeyFingerprint"`
 	AgentReleaseBaseURL        string `json:"agentReleaseBaseUrl,omitempty"`
 	AllowSelfUpdate            bool   `json:"allowSelfUpdate"`
-	MaxConcurrentJobs          int    `json:"maxConcurrentJobs"`
-	DefaultJobTimeoutSec       int    `json:"defaultJobTimeoutSec"`
-	MaxJobOutputBytes          int64  `json:"maxJobOutputBytes"`
+	MaxConcurrentJobs           int    `json:"maxConcurrentJobs"`
+	DefaultJobTimeoutSec        int    `json:"defaultJobTimeoutSec"`
+	MaxJobOutputBytes           int64  `json:"maxJobOutputBytes"`
+	ToolboxImage                string `json:"toolboxImage,omitempty"`
+	ToolboxAllowRawSockets      bool   `json:"toolboxAllowRawSockets,omitempty"`
+	ToolboxAllowInternalTargets bool   `json:"toolboxAllowInternalTargets,omitempty"`
 }
 
 func DefaultPaths(userOnly bool) (configPath, stateDir string) {

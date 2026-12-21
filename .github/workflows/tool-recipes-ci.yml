@@ -32,6 +32,8 @@ jobs:
         run: npm test
       - name: Secret leakage static check
         run: npm run check:secrets
+      - name: Verify recipe catalog & generated outputs have zero drift
+        run: npm run recipes:check
       - name: Verify generated docs are up to date
         run: |
           npx tsx scripts/generate-docs.mjs

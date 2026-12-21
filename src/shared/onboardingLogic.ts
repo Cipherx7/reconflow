@@ -1,5 +1,10 @@
 import { redactSecrets } from './safeCommand';
 import {
+  GENERATED_GF_PATTERNS_COMMIT,
+  GENERATED_TOOL_RECIPES,
+  getGeneratedRecipe,
+} from './generatedRecipes';
+import {
   buildPostInstallEnvCheckSnippet,
   buildSystemGoProfileSnippet,
   buildUserProfilePathUpdateSnippet,
@@ -12,6 +17,55 @@ import type {
   OnboardingStepState,
   PrivilegeLevel,
 } from './types';
+
+export type InstallableToolId = string;
+
+export interface AllInstallableToolInfo {
+  id: string;
+  label: string;
+  binary: string;
+  purpose: string;
+  sizeEstimate: string;
+  timeEstimate: string;
+  category: 'toolchain' | 'go_tool' | 'python_uv_tool' | 'script_tool' | 'apt_tool';
+  githubRepo?: string;
+  versionArgs: string[];
+  versionRegex: string;
+  compileWarning?: boolean;
+  needsRoot: boolean;
+  needsRawSockets: boolean;
+  requiresBrowser: boolean;
+  coreTool: boolean;
+  notes?: string | null;
+}
+
+export const ALL_INSTALLABLE_TOOLS: AllInstallableToolInfo[] = GENERATED_TOOL_RECIPES.map((r) => ({
+  id: r.binary,
+  label: r.label,
+  binary: r.binary,
+  purpose: r.description,
+  sizeEstimate: r.sizeEstimate,
+  timeEstimate: r.timeEstimate,
+  category:
+    r.method === 'go-install'
+      ? 'go_tool'
+      : r.method === 'uv-tool'
+        ? 'python_uv_tool'
+        : r.method === 'apt'
+          ? 'apt_tool'
+          : 'script_tool',
+  githubRepo: r.releaseFallback?.githubRepo,
+  versionArgs: r.versionArgs,
+  versionRegex: r.versionRegex,
+  compileWarning: r.method === 'go-install',
+  needsRoot: r.needsRoot,
+  needsRawSockets: r.needsRawSockets,
+  requiresBrowser: r.requiresBrowser,
+  coreTool: r.coreTool,
+  notes: r.notes,
+}));
+
+export const ALL_CATALOG_TOOL_BINARIES: string[] = GENERATED_TOOL_RECIPES.map((r) => r.binary);
 
 export interface SelectableToolInfo {
   id: 'go' | 'subfinder' | 'amass' | 'gau' | 'nuclei' | 'dnsrecon' | 'httpx' | 'theHarvester';
@@ -780,7 +834,7 @@ export function buildGithubReleaseFallbackScript(
  * ZERO tool binaries, Go toolchains, virtualenvs, or repos are ever placed under ~/reconflow.
  */
 export function buildToolInstallScript(
-  toolId: SelectableToolInfo['id'],
+  toolId: SelectableToolInfo['id'] | string,
   options?: { mode?: OnboardingMode; useSudo?: boolean },
 ): {
   primaryScript: string;
@@ -788,6 +842,7 @@ export function buildToolInstallScript(
   verifyScript: string;
   expectedBinaryPath: string;
   scope: InstallTargetScope;
+  needsRoot?: boolean;
 } {
   const mode: OnboardingMode = options?.mode ?? 'user_only';
   const scope: InstallTargetScope = mode === 'full' ? 'system' : 'user';
@@ -844,165 +899,226 @@ export function buildToolInstallScript(
     ];
   };
 
-  const buildPythonUvToolScript = (tool: 'dnsrecon' | 'theHarvester', repoUrl: string): string => {
+  const buildPythonUvToolScript = (tool: string, packageSpec: string, entryPoint: string): string => {
+    const isGitRepo = packageSpec.endsWith('.git') && !packageSpec.startsWith('git+');
     const repoDir = std.pythonRepoDir(tool);
     const launcherPath = std.pythonLauncherPath(tool);
     const lines: string[] = [baseSetup, ...ensureUvSnippet(), buildPathPrefix({ includeGobin: true, mode })];
 
-    if (mode === 'full') {
-      lines.push(`echo "[phase:downloading] Cloning/updating ${tool} in ${repoDir}..."`);
-      lines.push(`if [ -d "${repoDir}/.git" ]; then`);
-      lines.push(`  ${sudo}git -C "${repoDir}" pull --ff-only`);
-      lines.push('else');
-      lines.push(`  ${sudo}rm -rf "${repoDir}"`);
-      lines.push(`  ${sudo}git clone --depth 1 "${repoUrl}" "${repoDir}"`);
-      lines.push('fi');
-      lines.push(`echo "[phase:installing] Syncing ${tool} environment with uv in ${repoDir}..."`);
-      lines.push(`${sudo}env PATH="/usr/local/bin:$PATH" uv sync --project "${repoDir}"`);
-      lines.push(`${sudo}chmod -R a+rX "${repoDir}"`);
-      lines.push(`printf '%s\\n' '#!/usr/bin/env sh' 'export PATH="/usr/local/bin:$PATH"' 'exec /usr/local/bin/uv run --no-sync --project "${repoDir}" ${tool} "$@"' | ${sudo}tee "${launcherPath}" >/dev/null`);
-      lines.push(`${sudo}chmod 755 "${launcherPath}"`);
+    if (isGitRepo) {
+      if (mode === 'full') {
+        lines.push(`echo "[phase:downloading] Cloning/updating ${tool} in ${repoDir}..."`);
+        lines.push(`if [ -d "${repoDir}/.git" ]; then`);
+        lines.push(`  ${sudo}git -C "${repoDir}" pull --ff-only`);
+        lines.push('else');
+        lines.push(`  ${sudo}rm -rf "${repoDir}"`);
+        lines.push(`  ${sudo}git clone --depth 1 "${packageSpec}" "${repoDir}"`);
+        lines.push('fi');
+        lines.push(`echo "[phase:installing] Syncing ${tool} environment with uv in ${repoDir}..."`);
+        lines.push(`${sudo}env PATH="/usr/local/bin:$PATH" uv sync --project "${repoDir}"`);
+        lines.push(`${sudo}chmod -R a+rX "${repoDir}"`);
+        lines.push(`printf '%s\\n' '#!/usr/bin/env sh' 'export PATH="/usr/local/bin:$PATH"' 'exec /usr/local/bin/uv run --no-sync --project "${repoDir}" ${entryPoint} "$@"' | ${sudo}tee "${launcherPath}" >/dev/null`);
+        lines.push(`${sudo}chmod 755 "${launcherPath}"`);
+      } else {
+        lines.push(`echo "[phase:downloading] Cloning/updating ${tool} in ${repoDir}..."`);
+        lines.push(`if [ -d "${repoDir}/.git" ]; then`);
+        lines.push(`  git -C "${repoDir}" pull --ff-only`);
+        lines.push('else');
+        lines.push(`  rm -rf "${repoDir}"`);
+        lines.push(`  git clone --depth 1 "${packageSpec}" "${repoDir}"`);
+        lines.push('fi');
+        lines.push(`echo "[phase:installing] Syncing ${tool} environment with uv in ${repoDir}..."`);
+        lines.push(`(cd "${repoDir}" && uv sync)`);
+        lines.push(`cat <<'EOF' > "${launcherPath}"`);
+        lines.push('#!/usr/bin/env sh');
+        lines.push('export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"');
+        lines.push(`exec uv run --no-sync --project "$HOME/.local/share/${tool}" ${entryPoint} "$@"`);
+        lines.push('EOF');
+        lines.push(`chmod 755 "${launcherPath}"`);
+        lines.push(buildUserProfilePathUpdateSnippet());
+      }
     } else {
-      lines.push(`echo "[phase:downloading] Cloning/updating ${tool} in ${repoDir}..."`);
-      lines.push(`if [ -d "${repoDir}/.git" ]; then`);
-      lines.push(`  git -C "${repoDir}" pull --ff-only`);
-      lines.push('else');
-      lines.push(`  rm -rf "${repoDir}"`);
-      lines.push(`  git clone --depth 1 "${repoUrl}" "${repoDir}"`);
-      lines.push('fi');
-      lines.push(`echo "[phase:installing] Syncing ${tool} environment with uv in ${repoDir}..."`);
-      lines.push(`(cd "${repoDir}" && uv sync)`);
-      lines.push(`cat <<'EOF' > "${launcherPath}"`);
-      lines.push('#!/usr/bin/env sh');
-      lines.push('export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"');
-      lines.push(`exec uv run --no-sync --project "$HOME/.local/share/${tool}" ${tool} "$@"`);
-      lines.push('EOF');
-      lines.push(`chmod 755 "${launcherPath}"`);
-      lines.push(buildUserProfilePathUpdateSnippet());
+      const venvDir = `${repoDir}/.venv`;
+      if (mode === 'full') {
+        lines.push(`${sudo}mkdir -p "${repoDir}"`);
+        lines.push(`${sudo}env PATH="/usr/local/bin:$PATH" uv venv --clear "${venvDir}"`);
+        lines.push(`${sudo}env PATH="/usr/local/bin:$PATH" uv pip install --python "${venvDir}/bin/python" "${packageSpec}"`);
+        lines.push(`${sudo}chmod -R a+rX "${repoDir}"`);
+        lines.push(`printf '%s\\n' '#!/usr/bin/env sh' 'exec "${venvDir}/bin/${entryPoint}" "$@"' | ${sudo}tee "${launcherPath}" >/dev/null`);
+        lines.push(`${sudo}chmod 755 "${launcherPath}"`);
+      } else {
+        lines.push(`mkdir -p "${repoDir}"`);
+        lines.push(`uv venv --clear "${venvDir}"`);
+        lines.push(`uv pip install --python "${venvDir}/bin/python" "${packageSpec}"`);
+        lines.push(`printf '%s\\n' '#!/usr/bin/env sh' 'exec "${venvDir}/bin/${entryPoint}" "$@"' > "${launcherPath}"`);
+        lines.push(`chmod 755 "${launcherPath}"`);
+        lines.push(buildUserProfilePathUpdateSnippet());
+      }
     }
     lines.push(buildPostInstallEnvCheckSnippet(tool, launcherPath, scope, useSudo));
     return lines.join('\n');
   };
 
-  switch (toolId) {
-    case 'subfinder': {
-      const target = std.toolBinaryPath('subfinder');
-      return {
-        primaryScript: [
-          baseSetup,
-          'echo "[phase:compiling] Compiling subfinder from source (Go modules may take 1–2 minutes)..."',
-          'go install -v github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest',
-          finalizeGoBinary('subfinder'),
-        ].join('\n'),
-        fallbackScript: buildGithubReleaseFallbackScript('projectdiscovery/subfinder', 'subfinder', { mode, useSudo }),
-        verifyScript: `${buildPathPrefix({ mode })} echo "[phase:verifying] Checking subfinder -version..."; subfinder -version 2>&1`,
-        expectedBinaryPath: target,
-        scope,
-      };
+  const buildScriptRepoToolScript = (
+    tool: string,
+    repoUrl: string,
+    scriptPath: string,
+    runtime: 'python' | 'perl',
+  ): string => {
+    const repoDir = std.pythonRepoDir(tool);
+    const launcherPath = std.pythonLauncherPath(tool);
+    const lines: string[] = [baseSetup];
+    if (runtime === 'python') {
+      lines.push(...ensureUvSnippet(), buildPathPrefix({ includeGobin: true, mode }));
     }
-
-    case 'nuclei': {
-      const target = std.toolBinaryPath('nuclei');
-      return {
-        primaryScript: [
-          baseSetup,
-          'echo "[phase:compiling] Compiling nuclei v3 from source (may take 2–4 minutes)..."',
-          'go install -v github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest',
-          finalizeGoBinary('nuclei'),
-          'echo "[phase:installing] Updating nuclei templates in ~/nuclei-templates..."',
-          `"${target}" -update-templates`,
-        ].join('\n'),
-        fallbackScript: [
-          buildGithubReleaseFallbackScript('projectdiscovery/nuclei', 'nuclei', { mode, useSudo }),
-          'echo "[phase:installing] Updating nuclei templates in ~/nuclei-templates..."',
-          `"${target}" -update-templates`,
-        ].join('\n'),
-        verifyScript: `${buildPathPrefix({ mode })} echo "[phase:verifying] Checking nuclei -version..."; nuclei -version 2>&1`,
-        expectedBinaryPath: target,
-        scope,
-      };
+    const pfx = mode === 'full' ? sudo : '';
+    lines.push(`if [ -d "${repoDir}/.git" ]; then`);
+    lines.push(`  ${pfx}git -C "${repoDir}" pull --ff-only`);
+    lines.push('else');
+    lines.push(`  ${pfx}rm -rf "${repoDir}"`);
+    lines.push(`  ${pfx}git clone --depth 1 "${repoUrl}" "${repoDir}"`);
+    lines.push('fi');
+    if (runtime === 'python') {
+      const venvDir = `${repoDir}/.venv`;
+      lines.push(`${pfx}uv venv --clear "${venvDir}"`);
+      lines.push(`if [ -f "${repoDir}/requirements.txt" ]; then ${pfx}uv pip install --python "${venvDir}/bin/python" -r "${repoDir}/requirements.txt"; fi`);
+      if (mode === 'full') {
+        lines.push(`${sudo}chmod -R a+rX "${repoDir}"`);
+        lines.push(`printf '%s\\n' '#!/usr/bin/env sh' 'exec "${venvDir}/bin/python" "${repoDir}/${scriptPath}" "$@"' | ${sudo}tee "${launcherPath}" >/dev/null`);
+        lines.push(`${sudo}chmod 755 "${launcherPath}"`);
+      } else {
+        lines.push(`printf '%s\\n' '#!/usr/bin/env sh' 'exec "${venvDir}/bin/python" "${repoDir}/${scriptPath}" "$@"' > "${launcherPath}"`);
+        lines.push(`chmod 755 "${launcherPath}"`);
+        lines.push(buildUserProfilePathUpdateSnippet());
+      }
+    } else {
+      if (mode === 'full') {
+        lines.push(`${sudo}chmod -R a+rX "${repoDir}"`);
+        lines.push(`printf '%s\\n' '#!/usr/bin/env sh' 'exec perl "${repoDir}/${scriptPath}" "$@"' | ${sudo}tee "${launcherPath}" >/dev/null`);
+        lines.push(`${sudo}chmod 755 "${launcherPath}"`);
+      } else {
+        lines.push(`printf '%s\\n' '#!/usr/bin/env sh' 'exec perl "${repoDir}/${scriptPath}" "$@"' > "${launcherPath}"`);
+        lines.push(`chmod 755 "${launcherPath}"`);
+        lines.push(buildUserProfilePathUpdateSnippet());
+      }
     }
+    lines.push(buildPostInstallEnvCheckSnippet(tool, launcherPath, scope, useSudo));
+    return lines.join('\n');
+  };
 
-    case 'httpx': {
-      const target = std.toolBinaryPath('httpx');
-      return {
-        primaryScript: [
-          baseSetup,
-          'echo "[phase:compiling] Compiling ProjectDiscovery httpx (may take 1–2 minutes)..."',
-          'go install -v github.com/projectdiscovery/httpx/cmd/httpx@latest',
-          finalizeGoBinary('httpx'),
-        ].join('\n'),
-        fallbackScript: buildGithubReleaseFallbackScript('projectdiscovery/httpx', 'httpx', { mode, useSudo }),
-        verifyScript: [
-          'set -eu',
-          buildPathPrefix({ mode }),
-          `echo "[phase:verifying] Checking ${target} -version (verifying ProjectDiscovery binary)..."`,
-          `OUT=$("${target}" -version 2>&1 || httpx -version 2>&1)`,
-          'echo "$OUT"',
-          'echo "$OUT" | grep -qi "projectdiscovery" || { echo "Installed httpx binary is not ProjectDiscovery httpx (possible Python httpx conflict)" >&2; exit 1; }',
-        ].join('\n'),
-        expectedBinaryPath: target,
-        scope,
-      };
-    }
-
-    case 'gau': {
-      const target = std.toolBinaryPath('gau');
-      return {
-        primaryScript: [
-          baseSetup,
-          'echo "[phase:compiling] Compiling gau v2..."',
-          'go install github.com/lc/gau/v2/cmd/gau@latest',
-          finalizeGoBinary('gau'),
-        ].join('\n'),
-        fallbackScript: buildGithubReleaseFallbackScript('lc/gau', 'gau', { mode, useSudo }),
-        verifyScript: `${buildPathPrefix({ mode })} echo "[phase:verifying] Checking gau --version..."; gau --version 2>&1`,
-        expectedBinaryPath: target,
-        scope,
-      };
-    }
-
-    case 'amass': {
-      const target = std.toolBinaryPath('amass');
-      return {
-        primaryScript: [
-          baseSetup,
-          'echo "[phase:compiling] Compiling OWASP Amass v5 (CGO_ENABLED=0; compiling can take 2–5 minutes)..."',
-          'CGO_ENABLED=0 go install -v github.com/owasp-amass/amass/v5/cmd/amass@main',
-          finalizeGoBinary('amass'),
-        ].join('\n'),
-        fallbackScript: buildGithubReleaseFallbackScript('owasp-amass/amass', 'amass', { mode, useSudo }),
-        verifyScript: `${buildPathPrefix({ mode })} echo "[phase:verifying] Checking amass -version..."; amass -version 2>&1`,
-        expectedBinaryPath: target,
-        scope,
-      };
-    }
-
-    case 'dnsrecon':
-      return {
-        primaryScript: buildPythonUvToolScript('dnsrecon', 'https://github.com/darkoperator/dnsrecon.git'),
-        verifyScript: `${buildPathPrefix({ mode })} echo "[phase:verifying] Checking dnsrecon --version..."; dnsrecon --version 2>&1`,
-        expectedBinaryPath: std.pythonLauncherPath('dnsrecon'),
-        scope,
-      };
-
-    case 'theHarvester':
-      return {
-        primaryScript: buildPythonUvToolScript('theHarvester', 'https://github.com/laramies/theHarvester.git'),
-        verifyScript: `${buildPathPrefix({ mode })} echo "[phase:verifying] Checking theHarvester -h..."; theHarvester -h 2>&1 | head -n 15`,
-        expectedBinaryPath: std.pythonLauncherPath('theHarvester'),
-        scope,
-      };
-
-    case 'go':
-    default:
-      return {
-        primaryScript: buildGoInstallScript({ mode, useSudo }),
-        verifyScript: `${buildPathPrefix({ mode })} go version`,
-        expectedBinaryPath: `${std.goBinDir}/go`,
-        scope,
-      };
+  if (toolId === 'go') {
+    return {
+      primaryScript: buildGoInstallScript({ mode, useSudo }),
+      verifyScript: `${buildPathPrefix({ mode })} go version`,
+      expectedBinaryPath: `${std.goBinDir}/go`,
+      scope,
+    };
   }
+
+  // Legacy dedicated high-detail cases preserve exact existing behavior/tests
+  const recipe = getGeneratedRecipe(toolId);
+  if (recipe) {
+    if (recipe.method === 'go-install') {
+      const target = std.toolBinaryPath(recipe.binary);
+      const cgoPrefix = recipe.cgoEnabled ? '' : 'CGO_ENABLED=0 ';
+      const postLines: string[] = [];
+      for (const step of recipe.postInstallSteps) {
+        if (step.kind === 'run_tool_flag') {
+          postLines.push(`echo "[phase:installing] ${step.label}..."`);
+          postLines.push(`"${target}" ${step.args.join(' ')} || echo "[WARN] optional post-install step ${step.id} skipped"`);
+        } else if (step.kind === 'git_clone_pinned' && step.repoUrl && step.pinnedCommit) {
+          postLines.push(`echo "[phase:installing] ${step.label} (${step.pinnedCommit.slice(0, 10)})..."`);
+          postLines.push('TMPGF=$(mktemp -d "${TMPDIR:-/tmp}/rf-gf-XXXXXX")');
+          postLines.push(`if git clone --no-checkout "${step.repoUrl}" "$TMPGF" && git -C "$TMPGF" checkout "${step.pinnedCommit || GENERATED_GF_PATTERNS_COMMIT}"; then mkdir -p "$HOME/.gf" && cp "$TMPGF"/*.json "$HOME/.gf/" || true; fi`);
+          postLines.push('rm -rf "$TMPGF"');
+        }
+      }
+      const sysPkgHint =
+        recipe.systemPackages.length > 0 && mode === 'full'
+          ? [`echo "[phase:installing] Ensuring system packages: ${recipe.systemPackages.join(' ')}..."`, `${sudo}env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -y ${recipe.systemPackages.join(' ')} || true`]
+          : [];
+      const fallback = recipe.releaseFallback
+        ? [
+            buildGithubReleaseFallbackScript(recipe.releaseFallback.githubRepo, recipe.releaseFallback.binaryName, { mode, useSudo }),
+            ...postLines,
+          ].join('\n')
+        : undefined;
+      const verifyScript =
+        recipe.binary === 'httpx'
+          ? [
+              'set -eu',
+              buildPathPrefix({ mode }),
+              `echo "[phase:verifying] Checking ${target} -version (verifying ProjectDiscovery binary)..."`,
+              `OUT=$("${target}" -version 2>&1 || httpx -version 2>&1)`,
+              'echo "$OUT"',
+              'echo "$OUT" | grep -qi "projectdiscovery" || { echo "Installed httpx binary is not ProjectDiscovery httpx (possible Python httpx conflict)" >&2; exit 1; }',
+            ].join('\n')
+          : `${buildPathPrefix({ mode })} echo "[phase:verifying] Checking ${recipe.verifyCommand}..."; ${recipe.verifyCommand} 2>&1 | head -n 15`;
+
+      return {
+        primaryScript: [
+          baseSetup,
+          ...sysPkgHint,
+          `echo "[phase:compiling] Compiling ${recipe.label} from source..."`,
+          `${cgoPrefix}go install -v ${recipe.packageSpec}`,
+          finalizeGoBinary(recipe.binary),
+          ...postLines,
+        ].join('\n'),
+        fallbackScript: fallback,
+        verifyScript,
+        expectedBinaryPath: target,
+        scope,
+        needsRoot: recipe.needsRoot,
+      };
+    }
+
+    if (recipe.method === 'uv-tool') {
+      const entry = recipe.entryPoint ?? recipe.binary;
+      return {
+        primaryScript: buildPythonUvToolScript(recipe.binary, recipe.packageSpec, entry),
+        verifyScript: `${buildPathPrefix({ mode })} echo "[phase:verifying] Checking ${recipe.verifyCommand}..."; ${recipe.verifyCommand} 2>&1 | head -n 15`,
+        expectedBinaryPath: std.pythonLauncherPath(recipe.binary),
+        scope,
+        needsRoot: recipe.needsRoot,
+      };
+    }
+
+    if (recipe.method === 'git-clone-venv') {
+      const entry = recipe.entryPoint ?? `${recipe.binary}.py`;
+      const rt = recipe.scriptRuntime ?? 'python';
+      return {
+        primaryScript: buildScriptRepoToolScript(recipe.binary, recipe.packageSpec, entry, rt),
+        verifyScript: `${buildPathPrefix({ mode })} echo "[phase:verifying] Checking ${recipe.verifyCommand}..."; ${recipe.verifyCommand} 2>&1 | head -n 15`,
+        expectedBinaryPath: std.pythonLauncherPath(recipe.binary),
+        scope,
+        needsRoot: recipe.needsRoot,
+      };
+    }
+
+    if (recipe.method === 'apt') {
+      const aptSudo = useSudo ? "sudo -S -p '' " : mode === 'full' ? '' : 'sudo ';
+      return {
+        primaryScript: [
+          'set -eu',
+          `echo "[phase:installing] Installing ${recipe.binary} via apt-get (requires sudo/root)..."`,
+          `${aptSudo}env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 update`,
+          `${aptSudo}env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -y ${recipe.packageSpec}`,
+          buildPostInstallEnvCheckSnippet(recipe.binary, `/usr/bin/${recipe.binary}`, 'system', useSudo),
+        ].join('\n'),
+        verifyScript: `${buildPathPrefix({ mode })} echo "[phase:verifying] Checking ${recipe.verifyCommand}..."; ${recipe.verifyCommand} 2>&1 | head -n 10`,
+        expectedBinaryPath: `/usr/bin/${recipe.binary}`,
+        scope: 'system',
+        needsRoot: true,
+      };
+    }
+  }
+
+  return {
+    primaryScript: buildGoInstallScript({ mode, useSudo }),
+    verifyScript: `${buildPathPrefix({ mode })} go version`,
+    expectedBinaryPath: `${std.goBinDir}/go`,
+    scope,
+  };
 }
 
 /**
@@ -1010,7 +1126,7 @@ export function buildToolInstallScript(
  * from its standard or legacy install location.
  */
 export function buildToolUninstallScript(params: {
-  toolId: Exclude<SelectableToolInfo['id'], 'go'>;
+  toolId: Exclude<SelectableToolInfo['id'], 'go'> | string;
   installedPath?: string | null;
   useSudo?: boolean;
 }): string {
@@ -1018,10 +1134,13 @@ export function buildToolUninstallScript(params: {
   const sudo = useSudo ? "sudo -S -p '' " : '';
   const lines = ['set -eu'];
 
-  const isSystem = installedPath?.startsWith('/usr/local/') || installedPath?.startsWith('/opt/');
+  const isSystem = installedPath?.startsWith('/usr/local/') || installedPath?.startsWith('/opt/') || installedPath?.startsWith('/usr/bin/');
   const rmPrefix = isSystem && useSudo ? sudo : '';
+  const recipe = getGeneratedRecipe(toolId);
 
-  if (toolId === 'dnsrecon' || toolId === 'theHarvester') {
+  if (recipe?.method === 'apt') {
+    lines.push(`${useSudo ? sudo : ''}env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 remove -y ${recipe.packageSpec}`);
+  } else if (recipe?.method === 'uv-tool' || recipe?.method === 'git-clone-venv') {
     if (installedPath?.startsWith('/usr/local/bin/')) {
       lines.push(`${rmPrefix}rm -f "/usr/local/bin/${toolId}"`);
       lines.push(`${rmPrefix}rm -rf "/opt/${toolId}"`);

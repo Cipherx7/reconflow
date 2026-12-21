@@ -21,6 +21,12 @@ export interface ClientRuntimeConfig {
   agentBinariesBundled: boolean;
   minAgentVersion: string;
   latestAgentVersion: string;
+  toolbox?: {
+    enabled: boolean;
+    image: string;
+    allowRawSockets: boolean;
+    allowInternalTargets: boolean;
+  };
   features: {
     directTransport: boolean;
     unauthenticatedExposureWarning: boolean;

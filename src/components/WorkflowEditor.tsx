@@ -50,7 +50,9 @@ import {
   Hash,
   GitBranch,
   Info,
+  Folder,
 } from 'lucide-react';
+import { WorkflowExplorerModal } from './WorkflowExplorerModal';
 import { effectiveRisk } from '../../packages/nodes/risk';
 import {
   CANVAS_MAX_ZOOM,
@@ -72,7 +74,7 @@ import {
   getNodeManifest,
   getNodePlugin,
 } from '../shared/nodes';
-import type { ReconNodePlugin, WorkflowEdgeInstance, WorkflowNodeInstance } from '../shared/types';
+import type { ReconNodePlugin, ServerRecord, WorkflowEdgeInstance, WorkflowNodeInstance } from '../shared/types';
 import { useReconStore, type QuickAddAnchor } from '../store/useReconStore';
 import { DeletableEdge } from './DeletableEdge';
 import { ReconNodeCard } from './ReconNodeCard';
@@ -85,6 +87,7 @@ import { WorkflowSettingsPanel } from './WorkflowSettingsPanel';
 import { WorkflowVersionsTab } from './WorkflowVersionsTab';
 import { JavaScriptInspectorModal } from './JavaScriptInspectorModal';
 import { NodeDocsModal } from './NodeDocsModal';
+import { ToolInstallDrawer } from './ToolInstallDrawer';
 
 const COMING_SOON_TRIGGER_TILES = [
   { id: 'trigger_email', label: 'Email', desc: 'Start from an inbound email address', icon: Mail },
@@ -1049,7 +1052,12 @@ export function WorkflowEditor() {
   const [triggersSectionOpen, setTriggersSectionOpen] = useState(false);
   const [jsDocsPlugin, setJsDocsPlugin] = useState<ReconNodePlugin | null>(null);
   const [bulkServerId, setBulkServerId] = useState<string>('');
+  const [installDrawerState, setInstallDrawerState] = useState<{
+    server: ServerRecord;
+    tools: string[];
+  } | null>(null);
   const [editingName, setEditingName] = useState(false);
+  const [explorerOpen, setExplorerOpen] = useState(false);
   const [draftName, setDraftName] = useState('');
   const nameInputRef = useRef<HTMLInputElement>(null);
   const canvasContainerRef = useRef<HTMLElement>(null);
@@ -1758,11 +1766,9 @@ export function WorkflowEditor() {
         return;
       }
       if (action.type === 'install_tools') {
-        const srvId = action.serverId ?? servers[0]?.id;
-        if (srvId) {
-          for (const tool of action.tools) {
-            void updateServerTool(srvId, tool);
-          }
+        const srv = (action.serverId ? servers.find((s) => s.id === action.serverId) : undefined) ?? servers[0];
+        if (srv) {
+          setInstallDrawerState({ server: srv, tools: action.tools });
           setLogicMenuOpen(false);
         }
         return;
@@ -1789,7 +1795,6 @@ export function WorkflowEditor() {
       setLogicMenuOpen,
       setSelectedServerId,
       setView,
-      updateServerTool,
       setWorkflowTab,
       setSelectedNodeId,
       inspectorCollapsed,
@@ -1844,6 +1849,17 @@ export function WorkflowEditor() {
               return;
             }
             addNode(p.type);
+            if (manifest?.binary && p.requiresServer) {
+              const defSrvId = workflow?.settings?.defaultServerId;
+              const targetSrv = defSrvId ? servers.find((s) => s.id === defSrvId) : undefined;
+              const toolState = targetSrv?.tools?.[manifest.binary];
+              if (targetSrv && toolState && toolState.installed === false) {
+                setToast({
+                  kind: 'info',
+                  message: `${manifest.binary} is not installed on "${targetSrv.name}". Open the inspector to install it before running.`,
+                });
+              }
+            }
           }}
           data-testid={isPeek ? `peek-palette-node-${p.type}` : `palette-node-${p.type}`}
           className="w-full text-left px-2 py-1.5 group"
@@ -2108,6 +2124,18 @@ export function WorkflowEditor() {
                 className="p-1.5 rounded text-[var(--rf-mut)] hover:text-[var(--rf-fg)] hover:bg-[var(--rf-panel2)] transition-colors"
               >
                 <Download className="w-3.5 h-3.5" aria-hidden="true" />
+              </button>
+
+              {/* Icon-Only Workflow File Explorer Button (Section G) */}
+              <button
+                type="button"
+                onClick={() => setExplorerOpen(true)}
+                aria-label="Explorer"
+                title="Explorer"
+                data-testid="editor-explorer-btn"
+                className="p-1.5 rounded text-[var(--rf-mut)] hover:text-[var(--rf-fg)] hover:bg-[var(--rf-panel2)] transition-colors"
+              >
+                <Folder className="w-3.5 h-3.5" aria-hidden="true" />
               </button>
             </>
           )}
@@ -2781,6 +2809,21 @@ export function WorkflowEditor() {
                     </select>
                   </label>
 
+                  {(() => {
+                    const toolboxSrv = servers.find((s) => s.isBuiltinToolbox);
+                    if (!toolboxSrv) return null;
+                    return (
+                      <button
+                        type="button"
+                        data-testid="bulk-use-toolbox-btn"
+                        onClick={() => bulkAssignServerToUnassignedNodes(toolboxSrv.id)}
+                        className="w-full py-1.5 rounded border border-[var(--rf-accent)]/50 bg-[var(--rf-accent)]/10 text-[var(--rf-accent)] font-mono text-[11.5px] font-medium hover:bg-[var(--rf-accent)]/20"
+                      >
+                        Use the Kali toolbox for all nodes
+                      </button>
+                    );
+                  })()}
+
                   <div className="flex items-center justify-end gap-2 pt-2">
                     <button
                       type="button"
@@ -2819,6 +2862,20 @@ export function WorkflowEditor() {
         />
       )}
       <NodeDocsModal plugin={jsDocsPlugin} onClose={() => setJsDocsPlugin(null)} />
+      {installDrawerState && (
+        <ToolInstallDrawer
+          server={installDrawerState.server}
+          tools={installDrawerState.tools}
+          onClose={() => setInstallDrawerState(null)}
+        />
+      )}
+      {explorerOpen && workflow && (
+        <WorkflowExplorerModal
+          workflowId={workflow.id}
+          workflowName={workflow.name}
+          onClose={() => setExplorerOpen(false)}
+        />
+      )}
     </div>
   );
 }

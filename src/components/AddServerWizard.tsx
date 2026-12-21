@@ -157,12 +157,14 @@ export function AddServerWizard({
   initialStep,
   initialDraft,
   onClose,
+  onSwitchToSsh,
 }: {
   initialServer?: ServerRecord | null;
   initialEnroll?: AgentEnrollResponse | null;
   initialStep?: WizardStep;
   initialDraft?: ServerSetupDraft | null;
   onClose: () => void;
+  onSwitchToSsh?: () => void;
 }) {
   const createAgentServer = useReconStore((s) => s.createAgentServer);
   const regenerateAgentEnrollToken = useReconStore((s) => s.regenerateAgentEnrollToken);
@@ -1144,6 +1146,74 @@ export function AddServerWizard({
             {/* STEP 1: Name and system */}
             {step === 1 && (
               <div className="space-y-5" data-testid="wizard-step-1">
+                {!runtimeConfig?.publicMode && !initialServer && !serverId && (
+                  <div className="space-y-2" data-testid="wizard-execution-choices">
+                    <div className="text-[12px] font-medium text-[var(--rf-fg)]">
+                      Where should recon tools run?
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const existingTb = servers.find((s) => s.isBuiltinToolbox);
+                          if (existingTb) {
+                            setToast({ kind: 'ok', message: 'Kali toolbox (container) is already attached.' });
+                            onClose();
+                          } else {
+                            setToast({
+                              kind: 'info',
+                              message:
+                                'Enable the Kali toolbox container with: TOOLBOX_ENABLED=true docker compose -f docker-compose.yml -f docker-compose.toolbox.yml up -d',
+                            });
+                          }
+                        }}
+                        data-testid="wizard-choice-toolbox"
+                        className="text-left rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-3 py-2.5 hover:border-[var(--rf-accent)] transition-colors"
+                      >
+                        <div className="text-[12.5px] font-semibold text-[var(--rf-fg)] flex items-center justify-between gap-1.5">
+                          <span>Kali toolbox</span>
+                          <span className="font-mono text-[10px] font-normal text-[var(--rf-accent)]">recommended</span>
+                        </div>
+                        <div className="mt-0.5 text-[11px] text-[var(--rf-mut)]">
+                          Pre-installed Docker container, isolated UID 10001. Zero SSH keys.
+                        </div>
+                      </button>
+
+                      <div
+                        data-testid="wizard-choice-agent"
+                        className="text-left rounded-md border border-[var(--rf-accent)] bg-[var(--rf-accent)]/10 px-3 py-2.5"
+                      >
+                        <div className="text-[12.5px] font-semibold text-[var(--rf-fg)]">
+                          My own server (agent)
+                        </div>
+                        <div className="mt-0.5 text-[11px] text-[var(--rf-mut)]">
+                          Outbound-only Go agent on your VPS or WSL2. No inbound ports.
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        disabled={!runtimeConfig?.allowBackendSsh || !onSwitchToSsh}
+                        onClick={() => {
+                          onClose();
+                          onSwitchToSsh?.();
+                        }}
+                        data-testid="wizard-choice-ssh"
+                        className="text-left rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-3 py-2.5 hover:border-[var(--rf-accent)] disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+                      >
+                        <div className="text-[12.5px] font-semibold text-[var(--rf-fg)]">
+                          My own server (SSH)
+                        </div>
+                        <div className="mt-0.5 text-[11px] text-[var(--rf-mut)]">
+                          {runtimeConfig?.allowBackendSsh
+                            ? 'Direct SSH credentials (self-host only).'
+                            : 'Requires ALLOW_BACKEND_SSH=true.'}
+                        </div>
+                      </button>
+                    </div>
+                  </div>
+                )}
+
                 <div className="space-y-1">
                   <h3 className="text-[15px] font-semibold text-[var(--rf-fg)]">
                     Name your server &amp; choose its platform

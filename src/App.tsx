@@ -7,6 +7,8 @@ import { ServersView } from './components/ServersView';
 import { RunsView } from './components/RunsView';
 import { TemplatesView } from './components/TemplatesView';
 import { SettingsView } from './components/SettingsView';
+import { PricingView } from './components/PricingView';
+import { VendorAdminView } from './components/VendorAdminView';
 import { OnboardingWizard } from './components/OnboardingWizard';
 import { CommandPalette } from './components/CommandPalette';
 import { AuthAckModal } from './components/AuthAckModal';
@@ -261,6 +263,8 @@ function AppShell() {
       {view === 'runs' && <RunsView />}
       {view === 'templates' && <TemplatesView />}
       {view === 'settings' && <SettingsView />}
+      {view === 'pricing' && <PricingView />}
+      {view === 'admin' && <VendorAdminView />}
 
       <OnboardingWizard />
       <CommandPalette />

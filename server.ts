@@ -40,6 +40,7 @@ import {
   type AuthenticatedRequest,
 } from './src/server/auth';
 import { db, isMockTransportAllowed, RevisionConflictError, type StoredServerSecrets } from './src/server/db';
+import { mountOpenCoreRoutes } from './src/server/openCoreRoutes';
 import {
   attachRealtimeHub,
   buildWorkflowSummary,
@@ -82,6 +83,12 @@ import {
 import type { SelectableToolInfo } from './src/shared/onboardingLogic';
 import { createTransport } from './src/server/transport';
 import { buildRuntimePublicConfig, loadAndValidateConfig } from './src/server/config';
+import {
+  collectToolboxDataArchiveJson,
+  getToolboxStatus,
+  syncToolboxBootstrap,
+  wipeToolboxDataDirectory,
+} from './src/server/toolbox';
 import { AdminPasswordGate } from './src/server/adminPasswordGate';
 import { agentRelay, verifyEcdsaP256Signature } from './src/server/agentRelay';
 import {
@@ -204,6 +211,12 @@ async function bootstrap() {
   // Recover any detached runs left active before a restart, then start the cron scheduler
   void recoverRunningRuns().catch((err) => console.error('[ReconFlow] recovery error:', err));
   startScheduler(30_000);
+  if (!appConfig.publicMode && appConfig.toolboxEnabled) {
+    const sync = syncToolboxBootstrap(appConfig);
+    console.log(
+      `[ReconFlow] Kali toolbox bootstrap ${sync.ready ? 'ready' : `pending (${sync.reason ?? 'waiting'})`}`,
+    );
+  }
 
   const app = express();
   app.set('trust proxy', 1);
@@ -553,6 +566,9 @@ async function bootstrap() {
       workspaceSigningKey: { publicKeyPem: wsKey.publicKeyPem, fingerprint: wsKey.fingerprint },
     });
   });
+
+  // Mount Open-Core API routes (plans, webhooks, entitlements, license, billing, orgs, engagements, approvals, explorer, vendor admin)
+  mountOpenCoreRoutes(app, { resolveWorkspaceAuth, csrfProtection });
 
   // Enforce AUTH_MODE=password gate on all /api routes (except health, admin-auth, and public /api/agent/*)
   app.use('/api', adminGate.middleware);
@@ -946,6 +962,9 @@ async function bootstrap() {
       return;
     }
     db.setWorkspaceSigningKey(req.user!.workspaceId, parsed.data);
+    if (!appConfig.publicMode && appConfig.toolboxEnabled) {
+      syncToolboxBootstrap(appConfig, req.user!.workspaceId);
+    }
     res.json({ signingKey: db.getWorkspaceSigningKey(req.user!.workspaceId) });
   });
 
@@ -2069,6 +2088,15 @@ async function bootstrap() {
       res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid server update payload' });
       return;
     }
+    const existing = db.getServer(req.user!.workspaceId, String(req.params.id));
+    if (!existing) {
+      res.status(404).json({ error: 'Server not found' });
+      return;
+    }
+    if (existing.isBuiltinToolbox) {
+      res.status(403).json({ error: 'The built-in Kali toolbox server is managed by Docker Compose and cannot be edited here. Use Settings > Toolbox.' });
+      return;
+    }
     const server = db.updateServer(req.user!.workspaceId, String(req.params.id), parsed.data);
     if (!server) {
       res.status(404).json({ error: 'Server not found' });
@@ -2128,6 +2156,10 @@ async function bootstrap() {
     const server = db.getServer(req.user!.workspaceId, String(req.params.id));
     if (!server) {
       res.status(404).json({ error: 'Server not found' });
+      return;
+    }
+    if (server.isBuiltinToolbox) {
+      res.status(403).json({ error: 'The built-in Kali toolbox container cannot be deleted from ReconFlow. Disable it in Settings > Toolbox or stop the toolbox Compose service.' });
       return;
     }
     if (server.connectionType === 'agent') {
@@ -2404,6 +2436,10 @@ async function bootstrap() {
       res.status(404).json({ error: 'Server or credentials not available' });
       return;
     }
+    if (server.isBuiltinToolbox) {
+      res.status(403).json({ error: 'Managed by the toolbox image. Rebuild or upgrade the Kali toolbox container instead.' });
+      return;
+    }
     const settings = db.getSettings(req.user!.workspaceId);
     const logs: string[] = [];
     try {
@@ -2439,6 +2475,11 @@ async function bootstrap() {
       return;
     }
     try {
+      const targetSrv = db.getServer(req.user!.workspaceId, String(req.params.id));
+      if (targetSrv?.isBuiltinToolbox) {
+        res.status(403).json({ error: 'Managed by the toolbox image. Individual tools cannot be uninstalled from the Kali toolbox container.' });
+        return;
+      }
       const settings = db.getSettings(req.user!.workspaceId);
       const out = await uninstallServerTool({
         workspaceId: req.user!.workspaceId,
@@ -2916,6 +2957,155 @@ async function bootstrap() {
 
   app.get('/api/audit-logs', (req: AuthenticatedRequest, res) => {
     res.json({ auditLogs: db.listAuditLogs(req.user!.workspaceId, 150) });
+  });
+
+  // ---- Optional Self-Host Kali Toolbox Management (never exposed in PUBLIC_MODE=true) ----
+  const requireSelfHostToolboxAdmin = (req: AuthenticatedRequest, res: express.Response): boolean => {
+    if (appConfig.publicMode) {
+      res.status(403).json({ error: 'Kali toolbox is strictly self-host only and disabled in PUBLIC_MODE=true.' });
+      return false;
+    }
+    if (appConfig.authMode === 'password' && !adminGate.isRequestUnlocked(req)) {
+      res.status(401).json({ error: 'Administrator unlock required to modify toolbox settings.' });
+      return false;
+    }
+    return true;
+  };
+
+  app.get('/api/toolbox/status', (req: AuthenticatedRequest, res) => {
+    if (appConfig.publicMode) {
+      res.status(404).json({ error: 'Toolbox is not available in public mode.' });
+      return;
+    }
+    if (appConfig.toolboxEnabled) {
+      syncToolboxBootstrap(appConfig, req.user!.workspaceId);
+    }
+    res.json(getToolboxStatus(appConfig, req.user!.workspaceId));
+  });
+
+  app.put('/api/toolbox/workspace-access', (req: AuthenticatedRequest, res) => {
+    if (!requireSelfHostToolboxAdmin(req, res)) return;
+    const parsed = z.object({ enabled: z.boolean() }).safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Boolean "enabled" field is required.' });
+      return;
+    }
+    const existing =
+      db.getBuiltinToolboxServer(req.user!.workspaceId) ??
+      (appConfig.toolboxEnabled
+        ? syncToolboxBootstrap(appConfig, req.user!.workspaceId).server
+        : null);
+    if (!existing) {
+      res.status(404).json({
+        error: 'Kali toolbox is not enabled in this deployment. Start ReconFlow with docker-compose.toolbox.yml and TOOLBOX_ENABLED=true.',
+      });
+      return;
+    }
+    const updated = db.updateToolboxServerSettings(req.user!.workspaceId, existing.id, {
+      workspaceEnabled: parsed.data.enabled,
+    });
+    db.appendAuditLog({
+      workspaceId: req.user!.workspaceId,
+      userId: req.user!.id,
+      userEmail: req.user!.email,
+      runId: null,
+      nodeId: null,
+      serverId: existing.id,
+      serverName: existing.name,
+      action: 'toolbox.workspace_access',
+      commandRedacted: `toolbox workspaceEnabled=${parsed.data.enabled}`,
+    });
+    res.json({ status: getToolboxStatus(appConfig, req.user!.workspaceId), server: updated });
+  });
+
+  app.put('/api/toolbox/settings', (req: AuthenticatedRequest, res) => {
+    if (!requireSelfHostToolboxAdmin(req, res)) return;
+    const parsed = z
+      .object({
+        allowRawSockets: z.boolean().optional(),
+        allowInternalTargets: z.boolean().optional(),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid toolbox settings payload.' });
+      return;
+    }
+    const existing =
+      db.getBuiltinToolboxServer(req.user!.workspaceId) ??
+      (appConfig.toolboxEnabled
+        ? syncToolboxBootstrap(appConfig, req.user!.workspaceId).server
+        : null);
+    if (!existing) {
+      res.status(404).json({ error: 'Kali toolbox server is not attached to this workspace yet.' });
+      return;
+    }
+    const updated = db.updateToolboxServerSettings(req.user!.workspaceId, existing.id, parsed.data);
+    db.appendAuditLog({
+      workspaceId: req.user!.workspaceId,
+      userId: req.user!.id,
+      userEmail: req.user!.email,
+      runId: null,
+      nodeId: null,
+      serverId: existing.id,
+      serverName: existing.name,
+      action: 'toolbox.settings',
+      commandRedacted: `allowRawSockets=${updated?.toolboxAllowRawSockets ?? false}, allowInternalTargets=${updated?.toolboxAllowInternalTargets ?? false}`,
+    });
+    res.json({ status: getToolboxStatus(appConfig, req.user!.workspaceId), server: updated });
+  });
+
+  app.post('/api/toolbox/restart', (req: AuthenticatedRequest, res) => {
+    if (!requireSelfHostToolboxAdmin(req, res)) return;
+    const status = getToolboxStatus(appConfig, req.user!.workspaceId);
+    res.json({
+      ok: true,
+      requiresHostCommand: true,
+      command: status.restartCommand,
+      message: 'ReconFlow never mounts the Docker socket. Run this command on your Docker host to restart the toolbox container.',
+    });
+  });
+
+  app.post('/api/toolbox/upgrade', (req: AuthenticatedRequest, res) => {
+    if (!requireSelfHostToolboxAdmin(req, res)) return;
+    const status = getToolboxStatus(appConfig, req.user!.workspaceId);
+    res.json({
+      ok: true,
+      requiresHostCommand: true,
+      command: status.upgradeCommand,
+      message: 'ReconFlow never mounts the Docker socket. Run this command on your Docker host to pull and restart the latest Kali toolbox image.',
+    });
+  });
+
+  app.post('/api/toolbox/wipe-data', (req: AuthenticatedRequest, res) => {
+    if (!requireSelfHostToolboxAdmin(req, res)) return;
+    try {
+      const result = wipeToolboxDataDirectory(appConfig);
+      db.appendAuditLog({
+        workspaceId: req.user!.workspaceId,
+        userId: req.user!.id,
+        userEmail: req.user!.email,
+        runId: null,
+        nodeId: null,
+        serverId: null,
+        serverName: 'Kali toolbox (container)',
+        action: 'toolbox.wipe_data',
+        commandRedacted: `removed=${result.removedEntries}`,
+      });
+      res.json({ ...result, status: getToolboxStatus(appConfig, req.user!.workspaceId) });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to wipe toolbox data' });
+    }
+  });
+
+  app.get('/api/toolbox/download-data', (req: AuthenticatedRequest, res) => {
+    if (!requireSelfHostToolboxAdmin(req, res)) return;
+    const archive = collectToolboxDataArchiveJson(appConfig);
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="reconflow-toolbox-data-index-${new Date().toISOString().slice(0, 10)}.json"`,
+    );
+    res.json(archive);
   });
 
   const httpServer = http.createServer(app);

@@ -26,12 +26,15 @@ import { checkOptionSupport } from '../../packages/nodes/versionProbe';
 import type { ManifestOption, OptionGroup } from '../../packages/nodes/schema';
 import { apiUrl } from '../client/apiBase';
 import { hashJsCode, TOOL_FIXED_JSON_DOCS } from '../shared/envelope';
+import { getGeneratedRecipe } from '../shared/generatedRecipes';
 import { getNodePlugin } from '../shared/nodes';
 import { renderCommandPreview } from '../shared/safeCommand';
+import { isVersionBelowMin } from '../shared/semver';
 import type { ReconItem, ReconNodePlugin } from '../shared/types';
 import { useReconStore } from '../store/useReconStore';
 import { NodeDocsModal } from './NodeDocsModal';
 import { RiskBadge } from './RiskBadge';
+import { ToolInstallDrawer } from './ToolInstallDrawer';
 
 const GROUP_META: Array<{ id: OptionGroup; label: string }> = [
   { id: 'Basic', label: 'Basic' },
@@ -81,6 +84,7 @@ export function NodeInspector({ headerAction }: { headerAction?: ReactNode }) {
     logs: Array<{ id: string; receivedAt: string; statusCode: number; accepted: boolean; reason: string; runId: string | null }>;
   } | null>(null);
   const [webhookLoading, setWebhookLoading] = useState(false);
+  const [installDrawerAction, setInstallDrawerAction] = useState<'install' | 'update' | null>(null);
 
   const node = useMemo(
     () => workflow?.nodes.find((n) => n.id === selectedNodeId) ?? null,
@@ -960,25 +964,72 @@ export function NodeInspector({ headerAction }: { headerAction?: ReactNode }) {
                 Inheriting workflow default <span className="font-mono text-[var(--rf-fg)]">{workflowDefaultServer.name}</span>. Pick another server above to override this node only.
               </p>
             )}
-            {boundServer && toolBinary && (
-              <div className="mt-1.5 flex items-start gap-1.5 text-[11.5px]">
-                {toolInfo?.installed ? (
-                  <>
+            {boundServer && toolBinary && (() => {
+              const recipe = getGeneratedRecipe(toolBinary);
+              const isInstalled = Boolean(toolInfo?.installed);
+              const isOutdated = Boolean(
+                isInstalled && recipe?.minVersion && isVersionBelowMin(toolInfo?.version, recipe.minVersion),
+              );
+              const isToolbox = Boolean(boundServer.isBuiltinToolbox);
+
+              if (isInstalled && !isOutdated) {
+                return (
+                  <div className="mt-1.5 flex items-start gap-1.5 text-[11.5px]">
                     <CheckCircle2 className="w-3.5 h-3.5 text-[var(--rf-ok)] shrink-0 mt-0.5" aria-hidden="true" />
                     <span className="text-[var(--rf-mut)]">
-                      <span className="font-mono text-[var(--rf-fg)]">{toolBinary} {toolInfo.version}</span> installed on {boundServer.name}.
+                      <span className="font-mono text-[var(--rf-fg)]">{toolBinary} {toolInfo?.version}</span> installed on {boundServer.name}.
                     </span>
-                  </>
-                ) : (
-                  <>
+                  </div>
+                );
+              }
+
+              return (
+                <div
+                  data-testid="inspector-tool-install-card"
+                  className="mt-2 rounded-md border border-[var(--rf-warn)]/45 bg-[var(--rf-warn)]/8 p-2.5 space-y-2"
+                >
+                  <div className="flex items-start gap-1.5">
                     <AlertTriangle className="w-3.5 h-3.5 text-[var(--rf-warn)] shrink-0 mt-0.5" aria-hidden="true" />
-                    <span className="text-[var(--rf-mut)]">
-                      <span className="font-mono text-[var(--rf-fg)]">{toolBinary}</span> not installed on {boundServer.name}. Auto-install will run before execution.
-                    </span>
-                  </>
-                )}
-              </div>
-            )}
+                    <div className="min-w-0 text-[11.5px]">
+                      <div className="font-mono font-semibold text-[var(--rf-fg)]">
+                        {isOutdated
+                          ? `Update available on ${boundServer.name}`
+                          : `Not installed on ${boundServer.name}`}
+                      </div>
+                      <p className="text-[var(--rf-mut)] mt-0.5">
+                        {isOutdated
+                          ? `${toolBinary} ${toolInfo?.version ?? ''} is below recommended ${recipe?.minVersion}.`
+                          : `${toolBinary} is missing on ${boundServer.name}.`}
+                        {recipe?.sizeEstimate ? ` (${recipe.sizeEstimate} · ${recipe.timeEstimate})` : ''}
+                      </p>
+                      {recipe?.needsRoot && !isToolbox && (
+                        <p className="text-[10.5px] font-mono text-[var(--rf-warn)] mt-0.5">
+                          Requires sudo/root package install.
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                  {isToolbox ? (
+                    <button
+                      type="button"
+                      disabled
+                      className="w-full py-1.5 rounded border border-[var(--rf-line)] bg-[var(--rf-bg)]/60 text-[var(--rf-mut)] font-mono text-[11px] cursor-not-allowed"
+                    >
+                      Managed by the toolbox image
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      data-testid="inspector-install-tool-btn"
+                      onClick={() => setInstallDrawerAction(isOutdated ? 'update' : 'install')}
+                      className="w-full py-1.5 rounded bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] font-mono text-[11.5px] font-medium hover:brightness-105"
+                    >
+                      {isOutdated ? `Update ${toolBinary}` : `Install ${toolBinary}`}
+                    </button>
+                  )}
+                </div>
+              );
+            })()}
           </div>
         )}
 
@@ -1164,6 +1215,14 @@ export function NodeInspector({ headerAction }: { headerAction?: ReactNode }) {
       </aside>
 
       <NodeDocsModal plugin={docsModalPlugin} onClose={() => setDocsModalPlugin(null)} />
+      {installDrawerAction && boundServer && toolBinary && (
+        <ToolInstallDrawer
+          server={boundServer}
+          tools={[toolBinary]}
+          action={installDrawerAction}
+          onClose={() => setInstallDrawerAction(null)}
+        />
+      )}
     </>
   );
 }

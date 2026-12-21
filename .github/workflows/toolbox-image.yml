@@ -1,0 +1,117 @@
+name: Kali Toolbox Image (Multi-Arch)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'packages/recipes/**'
+      - 'docker/kali-toolbox/**'
+      - 'apps/agent/**'
+      - '.github/workflows/toolbox-image.yml'
+  schedule:
+    # Weekly rebuild to pick up Kali rolling security updates
+    - cron: '0 4 * * 1'
+  workflow_dispatch:
+    inputs:
+      kali_tag:
+        description: 'Kali base tag (kali-rolling or kali-last-release)'
+        required: false
+        default: 'kali-rolling'
+      with_screenshots:
+        description: 'Include Chromium for gowitness screenshots (true/false)'
+        required: false
+        default: 'false'
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}/kali-toolbox
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify generated recipes are in sync
+        run: npm run recipes:check
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract image metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=ref,event=branch
+            type=sha,prefix=sha-
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build and push multi-arch Kali toolbox image
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/kali-toolbox/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            KALI_TAG=${{ github.event.inputs.kali_tag || 'kali-rolling' }}
+            WITH_SCREENSHOTS=${{ github.event.inputs.with_screenshots || 'false' }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Generate SPDX SBOM with Syft
+        if: github.event_name != 'pull_request'
+        uses: anchore/sbom-action@v0
+        with:
+          image: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.build.outputs.digest }}
+          format: spdx-json
+          output-file: kali-toolbox.spdx.json
+
+      - name: Upload SBOM artifact
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: kali-toolbox-sbom
+          path: kali-toolbox.spdx.json
+
+      - name: Install Cosign
+        if: github.event_name != 'pull_request'
+        uses: sigstore/cosign-installer@v3
+
+      - name: Sign image with Cosign (keyless OIDC)
+        if: github.event_name != 'pull_request'
+        env:
+          COSIGN_EXPERIMENTAL: '1'
+        run: |
+          cosign sign --yes "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.build.outputs.digest }}"
+
+      - name: Report image size in summary
+        if: github.event_name != 'pull_request'
+        run: |
+          echo "### Kali Toolbox Build Summary" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Digest: \`${{ steps.build.outputs.digest }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Platforms: \`linux/amd64, linux/arm64\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- KALI_TAG: \`${{ github.event.inputs.kali_tag || 'kali-rolling' }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- WITH_SCREENSHOTS: \`${{ github.event.inputs.with_screenshots || 'false' }}\`" >> "$GITHUB_STEP_SUMMARY"

@@ -256,6 +256,15 @@ func (c *Client) handleSignedJob(ctx context.Context, signed *protocol.SignedJob
 		facts := installer.DetectSystemFacts()
 		facts["tools"] = installer.DetectTools(c.execMgr, c.cfg.StateDir)
 		facts["dependencies"] = installer.DetectDependencies(c.cfg.StateDir)
+		if c.cfg.Mode == "toolbox" {
+			facts["isBuiltinToolbox"] = true
+			facts["toolboxImage"] = c.cfg.ToolboxImage
+			facts["toolboxAllowRawSockets"] = c.cfg.ToolboxAllowRawSockets
+			facts["toolboxAllowInternalTargets"] = c.cfg.ToolboxAllowInternalTargets
+			if tm := installer.LoadEmbeddedToolboxManifest(); tm != nil {
+				facts["toolboxManifest"] = tm
+			}
+		}
 		c.sendReliable("result", jobID, map[string]any{
 			"jobId":      jobID,
 			"exitCode":   0,
@@ -364,7 +373,52 @@ func (c *Client) handleSignedJob(ctx context.Context, signed *protocol.SignedJob
 			"data":       map[string]any{"updatedTo": p.TargetVersion},
 		})
 	case "tool_run":
-		res := c.execMgr.RunTool(ctx, jobID, p.Tool, p.Args, p.StdinLines, p.TimeoutSec, p.MaxOutputBytes, executor.StreamCallbacks{
+		runArgs := append([]string(nil), p.Args...)
+		if c.cfg.Mode == "toolbox" {
+			candidates := append([]string(nil), p.StdinLines...)
+			for _, a := range runArgs {
+				if len(a) > 0 && a[0] != '-' {
+					candidates = append(candidates, a)
+				}
+			}
+			if err := allowlist.ValidateToolboxTargets(candidates, c.cfg.ToolboxAllowInternalTargets); err != nil {
+				c.sendReliable("result", jobID, map[string]any{
+					"jobId":      jobID,
+					"exitCode":   1,
+					"durationMs": time.Since(started).Milliseconds(),
+					"error":      err.Error(),
+				})
+				return
+			}
+			if !c.cfg.ToolboxAllowRawSockets {
+				if p.Tool == "nmap" {
+					hasScanType := false
+					for i, a := range runArgs {
+						if a == "-sS" || a == "-sU" || a == "-sA" || a == "-sF" || a == "-sN" || a == "-sX" {
+							runArgs[i] = "-sT"
+							hasScanType = true
+						} else if a == "-sT" {
+							hasScanType = true
+						}
+					}
+					if !hasScanType {
+						runArgs = append([]string{"-sT"}, runArgs...)
+					}
+				} else if p.Tool == "naabu" {
+					hasScanType := false
+					for i, a := range runArgs {
+						if (a == "-scan-type" || a == "-s") && i+1 < len(runArgs) {
+							runArgs[i+1] = "c"
+							hasScanType = true
+						}
+					}
+					if !hasScanType {
+						runArgs = append([]string{"-scan-type", "c"}, runArgs...)
+					}
+				}
+			}
+		}
+		res := c.execMgr.RunTool(ctx, jobID, p.Tool, runArgs, p.StdinLines, p.TimeoutSec, p.MaxOutputBytes, executor.StreamCallbacks{
 			OnStdout: func(line string) {
 				c.sendReliable("log", jobID, map[string]any{"jobId": jobID, "stream": "stdout", "line": line})
 			},
