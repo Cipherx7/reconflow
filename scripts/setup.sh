@@ -19,7 +19,11 @@
 
 set -eu
 
-OUT_FILE=".env"
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+REPO_ROOT="$(CDPATH= cd -- "${SCRIPT_DIR}/.." && pwd)"
+CALLER_PWD="$(pwd)"
+
+OUT_FILE=""
 NO_START="false"
 SKIP_DNS="false"
 
@@ -64,6 +68,25 @@ while [ "$#" -gt 0 ]; do
       ;;
   esac
 done
+
+# Default OUT_FILE to <repo>/.env so running `bash reconflow/scripts/setup.sh` from another
+# directory writes .env next to docker-compose.yml instead of the caller's directory.
+if [ -z "$OUT_FILE" ]; then
+  if [ -f "${REPO_ROOT}/docker-compose.yml" ]; then
+    OUT_FILE="${REPO_ROOT}/.env"
+  else
+    OUT_FILE=".env"
+  fi
+else
+  case "$OUT_FILE" in
+    /*) ;;
+    *) OUT_FILE="${CALLER_PWD}/${OUT_FILE}" ;;
+  esac
+fi
+
+if [ -f "${REPO_ROOT}/docker-compose.yml" ] && [ "$(pwd)" != "$REPO_ROOT" ]; then
+  cd "$REPO_ROOT"
+fi
 
 # --- ANSI colors (only when stderr is an interactive TTY and NO_COLOR is unset) ---
 if [ -t 2 ] && [ -z "${NO_COLOR:-}" ]; then
@@ -374,8 +397,12 @@ elif [ -r /dev/urandom ]; then
   ok_msg "/dev/urandom detected for secret generation"
 fi
 
-if [ ! -f "docker-compose.yml" ]; then
-  warn_msg "docker-compose.yml not found in current directory ($(pwd)). Run this script from the repository root."
+if [ -f "${REPO_ROOT}/docker-compose.yml" ]; then
+  if [ "$CALLER_PWD" != "$REPO_ROOT" ]; then
+    ok_msg "Switched to repository root: ${REPO_ROOT} (env: ${OUT_FILE})"
+  fi
+else
+  warn_msg "docker-compose.yml not found in ${REPO_ROOT} or $(pwd). Run this script from the repository root."
 fi
 
 # --- Existing .env Handling (Zero Data Loss Guard) ---
@@ -926,10 +953,15 @@ fi
 
 # --- Optional End-to-End Docker Launch & Live Health Check ---
 if [ "$COMPOSE_AVAILABLE" = "true" ] && [ "$DAEMON_RUNNING" = "true" ]; then
+  if [ ! -f "docker-compose.yml" ]; then
+    err_msg "Cannot start Docker Compose: docker-compose.yml not found in $(pwd)."
+    info_msg "Move ${OUT_FILE} into your ReconFlow repository root and run: ${START_CMD}"
+    exit 1
+  fi
   if ask_yes_no "Build and start ReconFlow with Docker Compose now?" "y"; then
     echo ""
     info_msg "Validating docker-compose.yml with ${OUT_FILE}..."
-    docker compose --env-file "$OUT_FILE" config --quiet
+    docker compose -f "${REPO_ROOT}/docker-compose.yml" --env-file "$OUT_FILE" config --quiet
     ok_msg "Compose configuration is valid."
 
     info_msg "Launching containers (${START_CMD})..."
