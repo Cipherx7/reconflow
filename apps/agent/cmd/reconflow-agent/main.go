@@ -266,10 +266,34 @@ type toolboxBootstrapFile struct {
 	ServerURL            string `json:"serverUrl"`
 	RelayURL             string `json:"relayUrl"`
 	EnrollmentToken      string `json:"enrollmentToken"`
+	EnrollTokenAlt       string `json:"enrollToken"`
 	TrustKeyFingerprint  string `json:"trustKeyFingerprint"`
+	TrustFingerprintAlt  string `json:"trustFingerprint"`
 	AllowRawSockets      bool   `json:"allowRawSockets"`
 	AllowInternalTargets bool   `json:"allowInternalTargets"`
 	ToolboxImage         string `json:"toolboxImage"`
+	ImageAlt             string `json:"image"`
+}
+
+func (b *toolboxBootstrapFile) resolvedToken() string {
+	if strings.TrimSpace(b.EnrollmentToken) != "" {
+		return strings.TrimSpace(b.EnrollmentToken)
+	}
+	return strings.TrimSpace(b.EnrollTokenAlt)
+}
+
+func (b *toolboxBootstrapFile) resolvedTrustKey() string {
+	if strings.TrimSpace(b.TrustKeyFingerprint) != "" {
+		return strings.TrimSpace(b.TrustKeyFingerprint)
+	}
+	return strings.TrimSpace(b.TrustFingerprintAlt)
+}
+
+func (b *toolboxBootstrapFile) resolvedImage() string {
+	if strings.TrimSpace(b.ToolboxImage) != "" {
+		return strings.TrimSpace(b.ToolboxImage)
+	}
+	return strings.TrimSpace(b.ImageAlt)
 }
 
 func cmdToolbox(args []string) error {
@@ -293,7 +317,7 @@ func cmdToolbox(args []string) error {
 				return ctx.Err()
 			}
 			raw, readErr := os.ReadFile(*bootstrapPath)
-			if readErr == nil && json.Unmarshal(raw, &bs) == nil && bs.Ready && bs.EnrollmentToken != "" {
+			if readErr == nil && json.Unmarshal(raw, &bs) == nil && bs.Ready && bs.resolvedToken() != "" {
 				break
 			}
 			select {
@@ -311,8 +335,8 @@ func cmdToolbox(args []string) error {
 		}
 		enrollArgs := []string{
 			"--server", serverURL,
-			"--token", bs.EnrollmentToken,
-			"--trust-key", bs.TrustKeyFingerprint,
+			"--token", bs.resolvedToken(),
+			"--trust-key", bs.resolvedTrustKey(),
 			"--mode", "allow-installs",
 			"--config", cfgPath,
 			"--state-dir", *stateDirFlag,
@@ -326,7 +350,7 @@ func cmdToolbox(args []string) error {
 		}
 		cfg.Mode = "toolbox"
 		cfg.AllowSelfUpdate = false
-		cfg.ToolboxImage = bs.ToolboxImage
+		cfg.ToolboxImage = bs.resolvedImage()
 		cfg.ToolboxAllowRawSockets = bs.AllowRawSockets
 		cfg.ToolboxAllowInternalTargets = bs.AllowInternalTargets
 		if bs.RelayURL != "" {

@@ -69,6 +69,10 @@ var BlockedFlagPrefixes = []string{
 func isSafeStdoutOutputFlag(tool, flag, nextVal string) bool {
 	lower := strings.ToLower(flag)
 	switch {
+	case tool == "subfinder" && (flag == "-oJ" || lower == "-oj"):
+		return true
+	case tool == "wafw00f" && lower == "-o" && nextVal == "-":
+		return true
 	case tool == "secretfinder" && lower == "-o" && nextVal == "cli":
 		return true
 	case tool == "linkfinder" && lower == "-o" && nextVal == "cli":

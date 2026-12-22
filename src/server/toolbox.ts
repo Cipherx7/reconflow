@@ -26,10 +26,13 @@ export interface ToolboxBootstrapPayload {
   workspaceId?: string;
   serverId?: string;
   enrollToken?: string;
+  enrollmentToken?: string;
   trustFingerprint?: string;
+  trustKeyFingerprint?: string;
   allowRawSockets: boolean;
   allowInternalTargets: boolean;
   image: string;
+  toolboxImage?: string;
   updatedAt: string;
   reason?: string;
 }
@@ -66,7 +69,9 @@ function writeBootstrapFileAtomic(dir: string, payload: ToolboxBootstrapPayload)
     fs.mkdirSync(dir, { recursive: true });
     const target = path.join(dir, BOOTSTRAP_FILENAME);
     const tmp = path.join(dir, `.${BOOTSTRAP_FILENAME}.${process.pid}.tmp`);
-    fs.writeFileSync(tmp, JSON.stringify(payload, null, 2) + '\n', { mode: 0o640 });
+    // Mode 0644 so reconflow-toolbox (UID 10001) can read the file mounted :ro from reconflow (UID 1001).
+    fs.writeFileSync(tmp, JSON.stringify(payload, null, 2) + '\n', { mode: 0o644 });
+    fs.chmodSync(tmp, 0o644);
     fs.renameSync(tmp, target);
     return true;
   } catch (err) {
@@ -177,13 +182,15 @@ export function syncToolboxBootstrap(
       relayUrl: INTERNAL_RELAY_URL,
       workspaceId: targetWs.id,
       serverId: ensured.server.id,
-      ...(enrollToken ? { enrollToken } : {}),
+      ...(enrollToken ? { enrollToken, enrollmentToken: enrollToken } : {}),
       trustFingerprint: wsKey.fingerprint,
+      trustKeyFingerprint: wsKey.fingerprint,
       allowRawSockets: Boolean(ensured.server.toolboxAllowRawSockets ?? cfg.toolboxAllowRawSockets),
       allowInternalTargets: Boolean(
         ensured.server.toolboxAllowInternalTargets ?? cfg.toolboxAllowInternalTargets,
       ),
       image: cfg.toolboxImage,
+      toolboxImage: cfg.toolboxImage,
       updatedAt: new Date().toISOString(),
     });
   }

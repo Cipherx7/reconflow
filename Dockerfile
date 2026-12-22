@@ -69,11 +69,11 @@ ENV NODE_ENV=production \
     RECONFLOW_TRANSPORT=agent \
     RECONFLOW_ALLOW_MOCK=false
 
-# Create non-root runtime user and persistent /data volume directory (compatible with read-only rootfs)
+# Create non-root runtime user and persistent volume directories (compatible with read-only rootfs)
 RUN groupadd -g "${GID}" reconflow \
   && useradd -u "${UID}" -g reconflow -m -d /home/reconflow -s /usr/sbin/nologin reconflow \
-  && mkdir -p /data /data/backups \
-  && chown -R reconflow:reconflow /data /home/reconflow
+  && mkdir -p /data /data/backups /bootstrap /toolbox-data \
+  && chown -R reconflow:reconflow /data /bootstrap /toolbox-data /home/reconflow
 
 COPY --from=builder --chown=reconflow:reconflow /app/package.json ./package.json
 COPY --from=builder --chown=reconflow:reconflow /app/tsconfig.json ./tsconfig.json
