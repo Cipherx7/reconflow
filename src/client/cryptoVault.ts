@@ -13,6 +13,8 @@
  *        before upload. The server stores ONLY ciphertext and can never decrypt secrets.
  */
 
+import { gcm } from '@noble/ciphers/aes.js';
+import { pbkdf2Async } from '@noble/hashes/pbkdf2.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 
 export interface ClientSecretPayload {
@@ -87,6 +89,18 @@ export function isSubtleCryptoAvailable(): boolean {
   return typeof crypto !== 'undefined' && typeof crypto.subtle !== 'undefined';
 }
 
+/**
+ * Returns true when client-side cryptography can run — either via native WebCrypto
+ * (HTTPS / localhost) or via the WebCrypto-compatible @noble fallback using CSPRNG
+ * `crypto.getRandomValues` (plain HTTP IP origins).
+ */
+export function isClientCryptoAvailable(): boolean {
+  return (
+    isSubtleCryptoAvailable() ||
+    (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function')
+  );
+}
+
 export function generateClientRandomId(prefix: string, byteLength = 6): string {
   const bytes = new Uint8Array(byteLength);
   crypto.getRandomValues(bytes);
@@ -112,12 +126,17 @@ export async function deriveAuthVerifier(recoveryKey: string): Promise<string> {
   return bytesToHex(digest);
 }
 
-async function deriveAesKey(recoveryKey: string, salt: Uint8Array, iterations: number): Promise<CryptoKey> {
-  if (!isSubtleCryptoAvailable()) {
-    throw new Error(
-      'Browser WebCrypto (crypto.subtle) is unavailable on plain HTTP IP addresses. Open ReconFlow over HTTPS (Caddy/Nginx UI) or http://127.0.0.1 to encrypt client vault secrets.',
-    );
+function requireClientCsprng(): void {
+  if (!isClientCryptoAvailable()) {
+    throw new Error('Browser CSPRNG (crypto.getRandomValues) is unavailable in this environment.');
   }
+}
+
+async function deriveAesKeySubtle(
+  recoveryKey: string,
+  salt: Uint8Array,
+  iterations: number,
+): Promise<CryptoKey> {
   const keyMaterial = await crypto.subtle.importKey(
     'raw',
     new TextEncoder().encode(`reconflow-vault-v1:${recoveryKey}`),
@@ -139,25 +158,43 @@ async function deriveAesKey(recoveryKey: string, salt: Uint8Array, iterations: n
   );
 }
 
+async function deriveAesKeyBytesFallback(
+  recoveryKey: string,
+  salt: Uint8Array,
+  iterations: number,
+): Promise<Uint8Array> {
+  const keyInput = new TextEncoder().encode(`reconflow-vault-v1:${recoveryKey}`);
+  return pbkdf2Async(sha256, keyInput, salt, { c: iterations, dkLen: 32 });
+}
+
 /**
  * Encrypt SSH credentials and optional provider API YAML in the browser with PBKDF2-SHA256 + AES-256-GCM.
+ * Uses native WebCrypto on HTTPS/localhost and a bit-for-bit compatible @noble fallback on plain HTTP IP origins.
  */
 export async function encryptSecretsForCloud(
   recoveryKey: string,
   payload: ClientSecretPayload,
 ): Promise<string> {
+  requireClientCsprng();
   const salt = new Uint8Array(16);
   const iv = new Uint8Array(12);
   crypto.getRandomValues(salt);
   crypto.getRandomValues(iv);
 
-  const aesKey = await deriveAesKey(recoveryKey, salt, PBKDF2_ITERATIONS);
   const plaintext = new TextEncoder().encode(JSON.stringify(payload));
-  const encrypted = await crypto.subtle.encrypt(
-    { name: 'AES-GCM', iv: iv as BufferSource },
-    aesKey,
-    plaintext,
-  );
+  let ciphertextBytes: Uint8Array;
+  if (isSubtleCryptoAvailable()) {
+    const aesKey = await deriveAesKeySubtle(recoveryKey, salt, PBKDF2_ITERATIONS);
+    const encrypted = await crypto.subtle.encrypt(
+      { name: 'AES-GCM', iv: iv as BufferSource },
+      aesKey,
+      plaintext,
+    );
+    ciphertextBytes = new Uint8Array(encrypted);
+  } else {
+    const keyBytes = await deriveAesKeyBytesFallback(recoveryKey, salt, PBKDF2_ITERATIONS);
+    ciphertextBytes = gcm(keyBytes, iv).encrypt(plaintext);
+  }
 
   const envelope: ClientCiphertextEnvelope = {
     v: 1,
@@ -166,13 +203,14 @@ export async function encryptSecretsForCloud(
     iter: PBKDF2_ITERATIONS,
     salt: bytesToBase64Url(salt),
     iv: bytesToBase64Url(iv),
-    ct: bytesToBase64Url(new Uint8Array(encrypted)),
+    ct: bytesToBase64Url(ciphertextBytes),
   };
   return JSON.stringify(envelope);
 }
 
 /**
  * Decrypt browser-encrypted server secrets using the local recovery key.
+ * Uses native WebCrypto on HTTPS/localhost and a bit-for-bit compatible @noble fallback on plain HTTP IP origins.
  */
 export async function decryptSecretsFromCloud(
   recoveryKey: string,
@@ -185,13 +223,23 @@ export async function decryptSecretsFromCloud(
   const salt = base64UrlToBytes(envelope.salt);
   const iv = base64UrlToBytes(envelope.iv);
   const ct = base64UrlToBytes(envelope.ct);
-  const aesKey = await deriveAesKey(recoveryKey, salt, envelope.iter || PBKDF2_ITERATIONS);
-  const decrypted = await crypto.subtle.decrypt(
-    { name: 'AES-GCM', iv: iv as BufferSource },
-    aesKey,
-    ct as BufferSource,
-  );
-  return JSON.parse(new TextDecoder().decode(decrypted)) as ClientSecretPayload;
+  const iter = envelope.iter || PBKDF2_ITERATIONS;
+
+  let plaintextBytes: Uint8Array;
+  if (isSubtleCryptoAvailable()) {
+    const aesKey = await deriveAesKeySubtle(recoveryKey, salt, iter);
+    const decrypted = await crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv: iv as BufferSource },
+      aesKey,
+      ct as BufferSource,
+    );
+    plaintextBytes = new Uint8Array(decrypted);
+  } else {
+    requireClientCsprng();
+    const keyBytes = await deriveAesKeyBytesFallback(recoveryKey, salt, iter);
+    plaintextBytes = gcm(keyBytes, iv).decrypt(ct);
+  }
+  return JSON.parse(new TextDecoder().decode(plaintextBytes)) as ClientSecretPayload;
 }
 
 /**

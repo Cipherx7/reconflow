@@ -62,6 +62,8 @@
 | `@fontsource/ibm-plex-mono` | `^5.3.0` | See node_modules/@fontsource/ibm-plex-mono/LICENSE |
 | `@fontsource/ibm-plex-sans` | `^5.3.0` | See node_modules/@fontsource/ibm-plex-sans/LICENSE |
 | `@monaco-editor/react` | `^4.7.0` | See node_modules/@monaco-editor/react/LICENSE |
+| `@noble/ciphers` | `^2.5.0` | See node_modules/@noble/ciphers/LICENSE |
+| `@noble/curves` | `^2.5.2` | See node_modules/@noble/curves/LICENSE |
 | `@noble/hashes` | `^2.4.0` | See node_modules/@noble/hashes/LICENSE |
 | `@xyflow/react` | `^13.0.3` | MIT (maintainers ask for React Flow Pro subscription to remove attribution badge) |
 | `better-sqlite3` | `^13.2.0` | See node_modules/better-sqlite3/LICENSE |

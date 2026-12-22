@@ -9,9 +9,17 @@ import { isSelfHostedMode, ReconDatabase, resolveStorageConfig } from '../../ser
 import { formatPgStartupErrorHint } from '../../server/pg/pool';
 import {
   computeClientFingerprint,
+  decryptSecretsFromCloud,
   deriveAuthVerifier,
+  encryptSecretsForCloud,
   generateClientRandomId,
 } from '../../client/cryptoVault';
+import {
+  generateWorkspaceSigningKeyPair,
+  signCanonicalPayload,
+  unlockWorkspaceSigningKey,
+} from '../../client/signingVault';
+import { canonicalJson } from '../../../packages/core/agentProtocol';
 
 const ROOT_DIR = process.cwd();
 
@@ -835,4 +843,112 @@ test('client cryptoVault works identically on plain HTTP IP origins where crypto
       value: originalCrypto,
     });
   }
+});
+
+test('plain-HTTP @noble vault and ECDSA P-256 signing are bidirectionally compatible with native WebCrypto', async () => {
+  const recoveryKey = 'rf_interop_test_recovery_key_0123456789abcdef';
+  const wrongKey = 'rf_wrong_recovery_key_0123456789abcdef_xxxx';
+  const secretPayload = {
+    secret: '-----BEGIN OPENSSH PRIVATE KEY-----\ntest\n-----END OPENSSH PRIVATE KEY-----',
+    passphrase: 'correct-horse-battery-staple',
+    providerConfigYaml: 'shodan: [test]',
+  };
+  const jobPayload = { jobId: 'job-1', serverId: 'srv-1', tool: 'subfinder', nonce: 'n1' };
+
+  const b64ToBytes = (b64: string) => new Uint8Array(Buffer.from(b64, 'base64'));
+  const b64uToBytes = (b64u: string) => new Uint8Array(Buffer.from(b64u, 'base64url'));
+  const unwrapPublicSpki = (pem: string) =>
+    b64ToBytes(pem.replace(/-----BEGIN [^-]+-----/g, '').replace(/-----END [^-]+-----/g, '').replace(/\s+/g, ''));
+
+  const originalCrypto = globalThis.crypto;
+  const subtle = originalCrypto.subtle;
+
+  // 1. Encrypt & generate signing key with native WebCrypto
+  const webCipher = await encryptSecretsForCloud(recoveryKey, secretPayload);
+  const webKeyBundle = await generateWorkspaceSigningKeyPair(recoveryKey);
+
+  // 2. Switch to plain-HTTP environment (subtle undefined)
+  Object.defineProperty(globalThis, 'crypto', {
+    configurable: true,
+    value: {
+      getRandomValues: originalCrypto.getRandomValues.bind(originalCrypto),
+      subtle: undefined,
+    },
+  });
+
+  let httpCipher = '';
+  let httpKeyBundle: Awaited<ReturnType<typeof generateWorkspaceSigningKeyPair>>;
+  let httpSigForWebKey = '';
+  let httpSigForHttpKey = '';
+  try {
+    // Decrypt WebCrypto ciphertext on plain HTTP
+    const decryptedFromWeb = await decryptSecretsFromCloud(recoveryKey, webCipher);
+    assert.deepEqual(decryptedFromWeb, secretPayload);
+    await assert.rejects(() => decryptSecretsFromCloud(wrongKey, webCipher));
+
+    // Encrypt on plain HTTP
+    httpCipher = await encryptSecretsForCloud(recoveryKey, secretPayload);
+    assert.deepEqual(await decryptSecretsFromCloud(recoveryKey, httpCipher), secretPayload);
+
+    // Reject tampered ciphertext in plain-HTTP GCM mode
+    const parsedEnv = JSON.parse(httpCipher) as { ct: string };
+    const tampered = Buffer.from(parsedEnv.ct, 'base64url');
+    tampered[0] = (tampered[0] ?? 0) ^ 0xff;
+    await assert.rejects(() =>
+      decryptSecretsFromCloud(recoveryKey, JSON.stringify({ ...parsedEnv, ct: tampered.toString('base64url') })),
+    );
+
+    // Unlock WebCrypto-generated signing key on plain HTTP and sign
+    const unlockedWebOnHttp = await unlockWorkspaceSigningKey(recoveryKey, webKeyBundle);
+    httpSigForWebKey = await signCanonicalPayload(unlockedWebOnHttp.privateKeyCrypto, jobPayload);
+
+    // Generate brand-new signing key on plain HTTP and sign
+    httpKeyBundle = await generateWorkspaceSigningKeyPair(recoveryKey);
+    assert.match(httpKeyBundle.fingerprint, /^sha256:[a-f0-9]{64}$/);
+    const unlockedHttpOnHttp = await unlockWorkspaceSigningKey(recoveryKey, httpKeyBundle);
+    httpSigForHttpKey = await signCanonicalPayload(unlockedHttpOnHttp.privateKeyCrypto, jobPayload);
+  } finally {
+    Object.defineProperty(globalThis, 'crypto', {
+      configurable: true,
+      value: originalCrypto,
+    });
+  }
+
+  // 3. Back on HTTPS/WebCrypto: decrypt plain-HTTP ciphertext, unlock plain-HTTP key, verify both signatures
+  assert.deepEqual(await decryptSecretsFromCloud(recoveryKey, httpCipher), secretPayload);
+
+  const webPubCrypto = await subtle.importKey(
+    'spki',
+    unwrapPublicSpki(webKeyBundle.publicKeyPem),
+    { name: 'ECDSA', namedCurve: 'P-256' },
+    false,
+    ['verify'],
+  );
+  const canonicalBytes = new TextEncoder().encode(canonicalJson(jobPayload));
+  assert.equal(
+    await subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, webPubCrypto, b64uToBytes(httpSigForWebKey), canonicalBytes),
+    true,
+    'Plain-HTTP signature using WebCrypto-generated key must verify in WebCrypto',
+  );
+
+  const httpPubCrypto = await subtle.importKey(
+    'spki',
+    unwrapPublicSpki(httpKeyBundle.publicKeyPem),
+    { name: 'ECDSA', namedCurve: 'P-256' },
+    false,
+    ['verify'],
+  );
+  assert.equal(
+    await subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, httpPubCrypto, b64uToBytes(httpSigForHttpKey), canonicalBytes),
+    true,
+    'Plain-HTTP signature using plain-HTTP-generated key must verify in WebCrypto',
+  );
+
+  const unlockedHttpOnWeb = await unlockWorkspaceSigningKey(recoveryKey, httpKeyBundle);
+  const webSigForHttpKey = await signCanonicalPayload(unlockedHttpOnWeb.privateKeyCrypto, jobPayload);
+  assert.equal(
+    await subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, httpPubCrypto, b64uToBytes(webSigForHttpKey), canonicalBytes),
+    true,
+    'WebCrypto signature using unlocked plain-HTTP-generated key must verify in WebCrypto',
+  );
 });

@@ -23,7 +23,7 @@ import {
 } from 'lucide-react';
 import { ALL_TOOL_BINARIES } from '../shared/nodes';
 import type { AllowlistedTool } from '../../packages/core/agentProtocol';
-import { isSubtleCryptoAvailable } from '../client/cryptoVault';
+import { isClientCryptoAvailable } from '../client/cryptoVault';
 import {
   loadCachedEnrollResponse,
   markServerSetupCompleted,
@@ -364,7 +364,7 @@ export function AddServerWizard({
   }, [enrollData, activeOrigin, workspaceSigningKey?.fingerprint, agentMode, runtimeConfig?.latestAgentVersion]);
 
   const activeTrustFingerprint = enrollData?.workspaceTrustFingerprint ?? workspaceSigningKey?.fingerprint ?? null;
-  const subtleCryptoReady = isSubtleCryptoAvailable();
+  const subtleCryptoReady = isClientCryptoAvailable();
 
   const sshTunnelHelper = useMemo(() => {
     try {
@@ -1505,8 +1505,8 @@ docker run -d --name reconflow-agent --restart unless-stopped \\
                         </div>
                         {subtleCryptoReady ? (
                           <p className="text-[var(--rf-mut)] leading-relaxed">
-                            Your browser supports WebCrypto, but the workspace ECDSA P-256 signing key has not been uploaded yet. Click{' '}
-                            <strong className="text-[var(--rf-fg)]">Initialize trust key</strong> above before running the enroll command.
+                            The workspace ECDSA P-256 signing key has not been uploaded yet. Click{' '}
+                            <strong className="text-[var(--rf-fg)]">Initialize trust key</strong> above before running the enroll command (works on both HTTPS and plain HTTP IP origins).
                           </p>
                         ) : (
                           <div className="space-y-2 text-[var(--rf-mut)] leading-relaxed">

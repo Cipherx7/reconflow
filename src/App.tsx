@@ -200,9 +200,9 @@ function InsecureHttpContextBanner() {
       className="shrink-0 border-b border-[var(--rf-warn)]/40 bg-[var(--rf-warn)]/10 px-4 py-2 text-[12px] text-[var(--rf-fg)] flex items-center justify-between gap-3"
     >
       <span>
-        <strong className="text-[var(--rf-warn)]">Plain HTTP mode:</strong> Browsers disable{' '}
-        <code className="font-mono">crypto.subtle</code> on non-HTTPS IP addresses, so browser-side ECDSA agent job signing &amp; vault encryption require HTTPS (run{' '}
-        <code className="font-mono">sh scripts/setup.sh</code> with Caddy or Nginx UI) or an SSH tunnel to{' '}
+        <strong className="text-[var(--rf-warn)]">Plain HTTP mode:</strong> Vault encryption and ECDSA job signing are active via built-in fallback, but traffic on this connection is{' '}
+        <strong className="text-[var(--rf-fg)]">not encrypted by TLS</strong>. For public IPs or production use, enable HTTPS (run{' '}
+        <code className="font-mono">sh scripts/setup.sh</code> with Caddy or Nginx UI) or connect over an SSH tunnel to{' '}
         <code className="font-mono">http://127.0.0.1</code>.
       </span>
     </div>

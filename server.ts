@@ -521,7 +521,7 @@ async function bootstrap() {
     if (!wsKey) {
       res.status(412).json({
         error:
-          'Workspace trust key is not initialized yet. Open this workspace in your browser over HTTPS (or via an SSH tunnel at http://127.0.0.1:<port>) so WebCrypto can generate your ECDSA P-256 signing key, then retry enrollment. Your enrollment token was not consumed.',
+          'Workspace trust key is not initialized yet. Open this workspace in your browser and click "Initialize trust key" (HTTPS or an SSH tunnel to http://127.0.0.1:<port> is recommended for TLS transport security), then retry enrollment. Your enrollment token was not consumed.',
       });
       return;
     }
