@@ -68,7 +68,6 @@ services:
       - reconflow-toolbox-data:/data
     networks:
       - toolbox_net
-    command: ["toolbox"]
     restart: unless-stopped
     stop_grace_period: 15s
     logging:

@@ -201,7 +201,7 @@ export const subfinderManifest: NodeManifest = validateNodeManifest({
   },
   buildCommand(cfg, input, ctx) {
     const domains = extractValidDomains(input, 'subfinder');
-    const args: string[] = ['-oJ'];
+    const args: string[] = ['-json'];
     if (cfg.silent !== false) args.push('-silent');
     if (cfg.allSources) args.push('-all');
     if (cfg.recursive) args.push('-recursive');

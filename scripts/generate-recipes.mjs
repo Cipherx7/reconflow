@@ -738,7 +738,7 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \\
   CMD ["/usr/local/bin/reconflow-tools", "--health"]
 
 ENTRYPOINT ["/usr/bin/tini", "-s", "--"]
-CMD ["/usr/local/bin/reconflow-agent", "toolbox", "--bootstrap-dir", "/bootstrap", "--data-dir", "/data", "--manifest", "/etc/reconflow/tool-manifest.json"]
+CMD ["/usr/local/bin/reconflow-agent", "toolbox", "--bootstrap", "/bootstrap/toolbox-bootstrap.json", "--state-dir", "/data/agent"]
 `;
 }
 

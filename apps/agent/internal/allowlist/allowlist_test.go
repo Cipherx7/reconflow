@@ -32,9 +32,20 @@ func TestAllowlistRejectsArbitraryAndIntrusiveJobs(t *testing.T) {
 		t.Fatal("expected tool_install to be rejected in recon-only mode")
 	}
 
-	// Valid subfinder job passes
-	if err := ValidateJob(&protocol.JobPayload{Type: "tool_run", Tool: "subfinder", Args: []string{"-d", "example.com", "-silent"}}, "recon-only"); err != nil {
-		t.Fatalf("expected valid subfinder job to pass, got: %v", err)
+	// Valid subfinder jobs pass (both -json and legacy boolean -oJ followed by -silent)
+	if err := ValidateJob(&protocol.JobPayload{Type: "tool_run", Tool: "subfinder", Args: []string{"-json", "-silent", "-rl", "50", "-t", "10"}}, "recon-only"); err != nil {
+		t.Fatalf("expected valid subfinder -json job to pass, got: %v", err)
+	}
+	if err := ValidateJob(&protocol.JobPayload{Type: "tool_run", Tool: "subfinder", Args: []string{"-oJ", "-silent", "-rl", "50", "-t", "10"}}, "recon-only"); err != nil {
+		t.Fatalf("expected valid subfinder -oJ -silent job to pass, got: %v", err)
+	}
+
+	// wafw00f stdout JSON output (-o -) allowed; file output blocked
+	if err := ValidateJob(&protocol.JobPayload{Type: "tool_run", Tool: "wafw00f", Args: []string{"-f", "json", "-o", "-", "https://example.com"}}, "recon-only"); err != nil {
+		t.Fatalf("expected wafw00f -o - to pass, got: %v", err)
+	}
+	if err := ValidateJob(&protocol.JobPayload{Type: "tool_run", Tool: "wafw00f", Args: []string{"-f", "json", "-o", "/tmp/out.json", "https://example.com"}}, "recon-only"); err == nil {
+		t.Fatal("expected wafw00f arbitrary -o path to be rejected")
 	}
 
 	// Excluded Part A1 tools must be rejected
