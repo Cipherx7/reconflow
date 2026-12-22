@@ -211,14 +211,12 @@ export const amassManifest: NodeManifest = validateNodeManifest({
     }
 
     const domains = extractValidDomains(input, 'amass');
+    // Amass v5 runs passively by default and removed legacy -passive and -noalts flags.
     const args: string[] = ['enum', '-d', domains.join(','), '-timeout', String(Number(cfg.timeoutMin ?? 10)), '-nocolor'];
-    if (cfg.mode === 'passive') {
-      args.push('-passive');
-    } else {
+    if (cfg.mode === 'active') {
       args.push('-active');
       if (cfg.maxDnsQps) args.push('-max-dns-queries', String(Number(cfg.maxDnsQps)));
     }
-    if (cfg.noAlts !== false) args.push('-noalts');
 
     return finalizeManifestCommand({
       manifest: amassManifest,

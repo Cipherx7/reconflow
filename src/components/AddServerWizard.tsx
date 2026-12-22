@@ -22,6 +22,7 @@ import {
   X,
 } from 'lucide-react';
 import { ALL_TOOL_BINARIES } from '../shared/nodes';
+import { GENERATED_TOOL_RECIPES, type GeneratedToolRecipe } from '../shared/generatedRecipes';
 import type { AllowlistedTool } from '../../packages/core/agentProtocol';
 import { isClientCryptoAvailable } from '../client/cryptoVault';
 import {
@@ -69,50 +70,54 @@ const LINUX_DISTROS: Array<{ id: ServerSystemFamily; label: string }> = [
   { id: 'alpine', label: 'Alpine Linux' },
 ];
 
-const INSTALLABLE_TOOLS: Array<{ id: AllowlistedTool; name: string; desc: string; manualCmd: string }> = [
-  {
-    id: 'subfinder',
-    name: 'subfinder',
-    desc: 'Fast passive subdomain enumeration (ProjectDiscovery)',
-    manualCmd: 'go install -v github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest',
-  },
-  {
-    id: 'httpx',
-    name: 'httpx',
-    desc: 'HTTP probing & tech fingerprinting (ProjectDiscovery)',
-    manualCmd: 'go install -v github.com/projectdiscovery/httpx/cmd/httpx@latest',
-  },
-  {
-    id: 'nuclei',
-    name: 'nuclei',
-    desc: 'Template-based non-intrusive recon & misconfig checks',
-    manualCmd: 'go install -v github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest && nuclei -update-templates',
-  },
-  {
-    id: 'gau',
-    name: 'gau',
-    desc: 'Historical URL discovery (Wayback, CommonCrawl, OTX)',
-    manualCmd: 'go install -v github.com/lc/gau/v2/cmd/gau@latest',
-  },
-  {
-    id: 'amass',
-    name: 'amass',
-    desc: 'OWASP Amass v5 attack surface enumeration',
-    manualCmd: 'go install -v github.com/owasp-amass/amass/v5/cmd/amass@main',
-  },
-  {
-    id: 'dnsrecon',
-    name: 'dnsrecon',
-    desc: 'DNS record enumeration (installed isolated via uv)',
-    manualCmd: 'uv tool install dnsrecon',
-  },
-  {
-    id: 'theHarvester',
-    name: 'theHarvester',
-    desc: 'OSINT domain, subdomain, and email discovery (via uv)',
-    manualCmd: 'uv tool install git+https://github.com/laramies/theHarvester.git',
-  },
-];
+function buildManualInstallCommand(r: GeneratedToolRecipe): string {
+  switch (r.method) {
+    case 'go-install': {
+      const base = `go install -v ${r.packageSpec}`;
+      if (r.tool === 'nuclei') return `${base} && nuclei -update-templates`;
+      if (r.tool === 'webanalyze') return `${base} && webanalyze -update`;
+      return base;
+    }
+    case 'uv-tool': {
+      const spec = r.packageSpec.endsWith('.git') && !r.packageSpec.startsWith('git+')
+        ? `git+${r.packageSpec}`
+        : r.packageSpec;
+      return `uv tool install ${spec}`;
+    }
+    case 'apt':
+      return `sudo apt-get install -y ${r.packageSpec}`;
+    case 'git-clone-venv':
+      return r.scriptRuntime === 'perl'
+        ? `git clone --depth 1 ${r.packageSpec} /opt/${r.tool}`
+        : `git clone --depth 1 ${r.packageSpec} /opt/${r.tool} && uv venv /opt/${r.tool}/.venv && uv pip install --python /opt/${r.tool}/.venv/bin/python -r /opt/${r.tool}/requirements.txt`;
+    default:
+      return `# Install from ${r.sourceUrl}`;
+  }
+}
+
+interface WizardInstallableTool {
+  id: AllowlistedTool;
+  name: string;
+  desc: string;
+  category: string;
+  method: string;
+  coreTool: boolean;
+  sizeEstimate: string;
+  manualCmd: string;
+}
+
+const INSTALLABLE_TOOLS: WizardInstallableTool[] = GENERATED_TOOL_RECIPES.map((r) => ({
+  id: r.tool as AllowlistedTool,
+  name: r.label,
+  desc: r.description,
+  category: r.category,
+  method: r.method,
+  coreTool: r.coreTool,
+  sizeEstimate: r.sizeEstimate,
+  manualCmd: buildManualInstallCommand(r),
+}));
+
+const CORE_TOOL_IDS: AllowlistedTool[] = INSTALLABLE_TOOLS.filter((t) => t.coreTool).map((t) => t.id);
 
 const otherWorkflowTools = ALL_TOOL_BINARIES.filter((name) => !INSTALLABLE_TOOLS.some((tool) => tool.id === name)).sort();
 
@@ -263,6 +268,7 @@ export function AddServerWizard({
     return [];
   });
   const [toolStates, setToolStates] = useState<Record<string, ToolInstallState>>({});
+  const [toolFilter, setToolFilter] = useState('');
   const [installingTools, setInstallingTools] = useState(false);
   const [checkingInstalledTools, setCheckingInstalledTools] = useState(false);
   const [activeInstallTool, setActiveInstallTool] = useState<string | null>(null);
@@ -1817,8 +1823,73 @@ docker run -d --name reconflow-agent --restart unless-stopped \\
                   </div>
                 )}
 
-                <div className="divide-y divide-[var(--rf-line)] rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] overflow-hidden" data-testid="installable-tools-list">
-                  {INSTALLABLE_TOOLS.map((t) => {
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <input
+                    type="search"
+                    value={toolFilter}
+                    onChange={(e) => setToolFilter(e.target.value)}
+                    placeholder={`Filter ${INSTALLABLE_TOOLS.length} allowlisted tools...`}
+                    aria-label="Filter installable tools"
+                    data-testid="filter-installable-tools-input"
+                    className="w-full sm:w-64 rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-2.5 py-1.5 text-[12px] text-[var(--rf-fg)] focus:border-[var(--rf-accent)] focus:outline-none"
+                  />
+                  {agentMode === 'allow-installs' && (
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11.5px]">
+                      <button
+                        type="button"
+                        disabled={installingTools}
+                        onClick={() => setSelectedTools(INSTALLABLE_TOOLS.map((t) => t.id))}
+                        data-testid="select-all-tools-btn"
+                        className="px-2.5 py-1 rounded border border-[var(--rf-line)] bg-[var(--rf-bg)] text-[var(--rf-fg)] hover:border-[var(--rf-accent)] disabled:opacity-45"
+                      >
+                        Select all ({INSTALLABLE_TOOLS.length})
+                      </button>
+                      <button
+                        type="button"
+                        disabled={installingTools}
+                        onClick={() => setSelectedTools(CORE_TOOL_IDS)}
+                        data-testid="select-core-tools-btn"
+                        className="px-2.5 py-1 rounded border border-[var(--rf-line)] bg-[var(--rf-bg)] text-[var(--rf-fg)] hover:border-[var(--rf-accent)] disabled:opacity-45"
+                      >
+                        Core ({CORE_TOOL_IDS.length})
+                      </button>
+                      <button
+                        type="button"
+                        disabled={installingTools}
+                        onClick={() =>
+                          setSelectedTools(
+                            INSTALLABLE_TOOLS.filter((t) => currentServer?.tools?.[t.id]?.installed !== true).map((t) => t.id),
+                          )
+                        }
+                        data-testid="select-missing-tools-btn"
+                        className="px-2.5 py-1 rounded border border-[var(--rf-line)] bg-[var(--rf-bg)] text-[var(--rf-fg)] hover:border-[var(--rf-accent)] disabled:opacity-45"
+                      >
+                        Missing
+                      </button>
+                      <button
+                        type="button"
+                        disabled={installingTools || selectedTools.length === 0}
+                        onClick={() => setSelectedTools([])}
+                        data-testid="clear-selected-tools-btn"
+                        className="px-2.5 py-1 rounded border border-[var(--rf-line)] bg-[var(--rf-bg)] text-[var(--rf-mut)] hover:text-[var(--rf-fg)] disabled:opacity-45"
+                      >
+                        Clear
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                <div className="divide-y divide-[var(--rf-line)] rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] overflow-y-auto max-h-[420px]" data-testid="installable-tools-list">
+                  {INSTALLABLE_TOOLS.filter((t) => {
+                    const q = toolFilter.trim().toLowerCase();
+                    if (!q) return true;
+                    return (
+                      t.name.toLowerCase().includes(q) ||
+                      t.desc.toLowerCase().includes(q) ||
+                      t.category.toLowerCase().includes(q) ||
+                      t.method.toLowerCase().includes(q)
+                    );
+                  }).map((t) => {
                     const checked = selectedTools.includes(t.id);
                     const st = toolStates[t.id];
                     const toolInfo = currentServer?.tools?.[t.id];
@@ -1842,6 +1913,9 @@ docker run -d --name reconflow-agent --restart unless-stopped \\
                             <div className="min-w-0">
                               <div className="flex items-center gap-2 text-[12.5px] flex-wrap">
                                 <span className="font-mono font-semibold text-[var(--rf-fg)]">{t.name}</span>
+                                <span className="font-mono text-[10.5px] text-[var(--rf-mut)]">
+                                  {t.method} · {t.sizeEstimate}
+                                </span>
                                 <span className="text-[11px] text-[var(--rf-mut)]">
                                   Last report · {formatToolReport(toolInfo)}
                                 </span>
@@ -1908,22 +1982,24 @@ docker run -d --name reconflow-agent --restart unless-stopped \\
                   })}
                 </div>
 
-                <details open className="rounded-md border border-[var(--rf-line)] p-3 text-[12px]">
-                  <summary className="cursor-pointer font-medium text-[var(--rf-fg)]">
-                    Other workflow tools ({otherWorkflowTools.length})
-                  </summary>
-                  <p className="my-2 text-[var(--rf-mut)]">
-                    These tools have no install option in this wizard. Status comes from the last server report.
-                  </p>
-                  <ul className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                    {otherWorkflowTools.map((name) => (
-                      <li key={name} className="flex flex-wrap items-baseline justify-between gap-x-2 border-b border-[var(--rf-line)] py-1">
-                        <span className="font-mono">{name}</span>
-                        <span className="text-[var(--rf-mut)]">{formatToolReport(currentServer?.tools?.[name])}</span>
-                      </li>
-                    ))}
-                  </ul>
-                </details>
+                {otherWorkflowTools.length > 0 && (
+                  <details open className="rounded-md border border-[var(--rf-line)] p-3 text-[12px]">
+                    <summary className="cursor-pointer font-medium text-[var(--rf-fg)]">
+                      Other workflow tools ({otherWorkflowTools.length})
+                    </summary>
+                    <p className="my-2 text-[var(--rf-mut)]">
+                      These tools have no install option in this wizard. Status comes from the last server report.
+                    </p>
+                    <ul className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      {otherWorkflowTools.map((name) => (
+                        <li key={name} className="flex flex-wrap items-baseline justify-between gap-x-2 border-b border-[var(--rf-line)] py-1">
+                          <span className="font-mono">{name}</span>
+                          <span className="text-[var(--rf-mut)]">{formatToolReport(currentServer?.tools?.[name])}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  </details>
+                )}
 
                 {/* Live Install Terminal — placed at the BOTTOM and persisted on server */}
                 <LiveInstallTerminal

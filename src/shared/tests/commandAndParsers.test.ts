@@ -13,6 +13,7 @@ import { subfinderNode, amassNode, dnsreconNode, theHarvesterNode, gauNode } fro
 import { nucleiNode } from '../nodes/scanNodes';
 import { httpxNode, applyFilterConfig, applyMergeAndDedupe } from '../nodes/transformNodes';
 import { encryptSecretEnvelope, decryptSecretEnvelope, validateSafeWebhookUrl } from '../../server/crypto';
+import { amassManifest } from '../../../packages/nodes/amass';
 import type { ReconItem, ScopeConfig } from '../types';
 
 async function* linesOf(lines: string[]): AsyncIterable<string> {
@@ -120,6 +121,20 @@ test('amass v5 buildCommand (passive by default, active opt-in) and relationship
 
   const activeCmd = amassNode.buildCommand!({ ...amassNode.defaultConfig, mode: 'active' }, sampleDomainInput);
   assert.ok(activeCmd.args.includes('-active'));
+
+  const manifestCmd = amassManifest.buildCommand!(
+    { subcommand: 'enum', mode: 'passive', timeoutMin: 10, noAlts: true, noBrute: true },
+    sampleDomainInput,
+    {},
+  );
+  assert.ok(!manifestCmd.args.includes('-passive'), 'amassManifest must omit removed v5 flag -passive');
+  assert.ok(!manifestCmd.args.includes('-noalts'), 'amassManifest must omit removed v5 flag -noalts');
+  const manifestActiveCmd = amassManifest.buildCommand!(
+    { subcommand: 'enum', mode: 'active', timeoutMin: 10, noAlts: true, maxDnsQps: 200 },
+    sampleDomainInput,
+    {},
+  );
+  assert.ok(manifestActiveCmd.args.includes('-active'));
 
   const parsed = await collect(
     amassNode.parseOutput!(
