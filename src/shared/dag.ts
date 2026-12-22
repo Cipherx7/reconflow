@@ -337,7 +337,7 @@ export function validateAndPlanDag(
                 ? `${manifest.binary} (${toolState?.version ?? 'old'}) is below recommended ${recipe?.minVersion} on "${srv.name}".`
                 : `${manifest.binary} is not installed on "${srv.name}".`,
               fixHint: srv.isBuiltinToolbox
-                ? `Managed by the Kali toolbox image. Upgrade the toolbox image in Settings > Toolbox.`
+                ? `Managed by the Kali toolbox image. Upgrade the toolbox image in Servers > Kali toolbox.`
                 : isOutdated
                   ? `Update ${manifest.binary} on "${srv.name}" from the inspector or Issues panel.`
                   : `Install ${manifest.binary} on "${srv.name}" from the inspector or Issues panel.`,
@@ -578,7 +578,7 @@ export function validateAndPlanDag(
         : `Tool not installed on ${bucket.serverName}: ${nodeCount} ${nodeCount === 1 ? 'node' : 'nodes'}`,
       description: `Missing or outdated (in install order): ${orderedTools.join(', ')}.`,
       fixHint: bucket.isToolbox
-        ? 'Managed by the Kali toolbox image. Upgrade the toolbox container in Settings > Toolbox.'
+        ? 'Managed by the Kali toolbox image. Upgrade the toolbox container in Servers > Kali toolbox.'
         : `Click Fix to install ${orderedTools.join(', ')} sequentially in dependency order on "${bucket.serverName}".`,
       nodeIds: bucket.nodeIds,
       edgeIds: [],

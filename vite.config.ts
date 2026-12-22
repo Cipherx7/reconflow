@@ -6,6 +6,8 @@ import { defineConfig } from 'vite';
 
 export default defineConfig(() => {
   return {
+    // dist is shared with separately packaged files. Only the explicit clean script owns the whole directory.
+    build: { emptyOutDir: false },
     plugins: [
       react(),
       tailwindcss(),

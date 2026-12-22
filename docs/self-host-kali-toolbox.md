@@ -50,7 +50,7 @@ The `docker-compose.toolbox.yml` overlay enforces:
 - Resource caps: `pids_limit: 256`, `mem_limit: 2g`, `cpus: 2`
 - No `privileged`, no `network_mode: host`, no Docker socket, no host bind mounts
 - Isolated `reconflow-toolbox-net` bridge (cannot reach `postgres` on the default network)
-- Built-in private-range guard blocking RFC 1918, loopback, link-local, cloud metadata (`169.254.169.254`), IPv6 ULA/loopback, and Compose service names unless **Allow internal targets** is toggled on in **Settings > Toolbox**
+- Built-in private-range guard blocking RFC 1918, loopback, link-local, cloud metadata (`169.254.169.254`), IPv6 ULA/loopback, and Compose service names unless **Allow internal targets** is toggled on in **Servers > Kali toolbox**
 
 For kernel-level egress filtering on Linux Docker hosts, run:
 
@@ -64,7 +64,7 @@ Remove those rules anytime with `sudo sh scripts/toolbox-egress-iptables.sh --re
 
 Without `NET_RAW`, ReconFlow automatically forces TCP connect scans (`nmap -sT`, `naabu -scan-type c`). To enable SYN scans:
 
-1. Toggle **Allow raw-socket scans** in **Settings > Toolbox** (or set `TOOLBOX_ALLOW_RAW_SOCKETS=true`).
+1. Toggle **Allow raw-socket scans** in **Servers > Kali toolbox** (or set `TOOLBOX_ALLOW_RAW_SOCKETS=true`).
 2. Add `cap_add: [NET_RAW]` to the `toolbox` service in `docker-compose.toolbox.yml`.
 3. Restart the container.
 
@@ -79,7 +79,7 @@ Without `NET_RAW`, ReconFlow automatically forces TCP connect scans (`nmap -sT`,
   ```bash
   docker compose -f docker-compose.yml -f docker-compose.toolbox.yml restart toolbox
   ```
-- **Wipe scan output (keeps enrolled identity):** use **Settings > Toolbox > Wipe toolbox data**, or remove the volume entirely with `docker volume rm reconflow-toolbox-data`.
+- **Wipe scan output (keeps enrolled identity):** use **Servers > Kali toolbox > Wipe toolbox data**, or remove the volume entirely with `docker volume rm reconflow-toolbox-data`.
 
 ## Standalone `docker run` (Inspection / Tool List)
 
@@ -94,7 +94,7 @@ docker run --rm --entrypoint reconflow-tools ghcr.io/reconflow/kali-toolbox:late
 
 ## Honest Limitations
 
-- ReconFlow never mounts the Docker socket, so Restart/Upgrade buttons in **Settings > Toolbox** show the exact Docker host command instead of mutating containers directly.
+- ReconFlow never mounts the Docker socket, so Restart/Upgrade buttons in **Servers > Kali toolbox** show the exact Docker host command instead of mutating containers directly.
 - Image rebuilds and `apt` updates happen at image build time (weekly CI rebuild on Mondays), not inside the running immutable container.
 - Tools that depend on external API keys (e.g., Shodan, Chaos) still need workspace API keys added in **Settings > Provider API keys**.
 
@@ -102,4 +102,4 @@ docker run --rm --entrypoint reconflow-tools ghcr.io/reconflow/kali-toolbox:late
 
 - **Status stuck on "awaiting container":** open ReconFlow once in your browser so your workspace initializes its ECDSA P-256 signing key, then check `docker compose -f docker-compose.yml -f docker-compose.toolbox.yml logs toolbox`.
 - **Startup fails with `TOOLBOX_ENABLED=true is forbidden when PUBLIC_MODE=true`:** set `PUBLIC_MODE=false` for self-hosted deployments or disable `TOOLBOX_ENABLED=false`.
-- **Cannot scan local lab IPs (`10.x.x.x` / `192.168.x.x`):** enable **Allow internal targets** in **Settings > Toolbox** only for authorized local lab ranges.
+- **Cannot scan local lab IPs (`10.x.x.x` / `192.168.x.x`):** enable **Allow internal targets** in **Servers > Kali toolbox** only for authorized local lab ranges.

@@ -132,6 +132,8 @@ export interface AgentJobRunResponse {
   server?: ServerRecord | null;
 }
 
+export const settingsCategories = ['API keys', 'Appearance', 'Recovery', 'Storage & retention', 'Execution', 'Audit log', 'Plan & usage', 'About'] as const;
+type SettingsCategory = (typeof settingsCategories)[number];
 export type AppView = 'workspace' | 'workflow' | 'servers' | 'runs' | 'templates' | 'settings' | 'admin';
 export type WorkflowEditorTab = 'graph' | 'settings' | 'runs' | 'versions';
 export type EdgeLineStyle = 'straight' | 'curved';
@@ -261,6 +263,8 @@ function isBackendUnavailableErr(err: unknown): boolean {
 interface ReconStoreState {
   // Navigation & Theme
   view: AppView;
+  settingsCategory: SettingsCategory;
+  setSettingsCategory: (category: SettingsCategory) => void;
   workflowTab: WorkflowEditorTab;
   theme: 'dark' | 'light';
   edgeStyle: EdgeLineStyle;
@@ -361,7 +365,7 @@ interface ReconStoreState {
   selectedLogNodeId: string | 'all';
 
   // Actions
-  setView: (v: AppView) => void;
+  setView: (v: AppView, category?: SettingsCategory) => void;
   setWorkflowTab: (tab: WorkflowEditorTab) => void;
   setFocusedVersionId: (versionId: string | null) => void;
   setTheme: (t: 'dark' | 'light', origin?: ThemeTransitionOrigin) => void;
@@ -1267,6 +1271,8 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
 
   return {
     view: 'workspace',
+    settingsCategory: 'API keys',
+    setSettingsCategory: (settingsCategory) => set({ settingsCategory }),
     workflowTab: 'graph',
     theme: initialTheme,
     edgeStyle: loadInitialEdgeStyle(),
@@ -1370,11 +1376,11 @@ export const useReconStore = create<ReconStoreState>((set, get) => {
     consoleTab: 'logs',
     selectedLogNodeId: 'all',
 
-    setView: (view) => {
+    setView: (view, settingsCategory = 'API keys') => {
       if (get().view === 'workflow' && view !== 'workflow') {
         void get().flushWorkflowAutosaveNow();
       }
-      set({ view });
+      set({ view, settingsCategory });
       if (view === 'workflow' && get().workflow) {
         const tab = get().workflowTab;
         updateUrlHash(tab === 'graph' ? `#workflow/${get().workflow!.id}` : `#workflow/${get().workflow!.id}/${tab}`);

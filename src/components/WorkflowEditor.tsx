@@ -2293,9 +2293,6 @@ export function WorkflowEditor() {
                   >
                     <div>
                       <h2 className="text-[14.5px] font-semibold text-[var(--rf-fg)]">Add a trigger to start</h2>
-                      <p className="mt-0.5 text-[12px] text-[var(--rf-mut)]">
-                        Choose how this reconnaissance workflow is triggered.
-                      </p>
                     </div>
 
                     <div className="mt-3.5 grid grid-cols-2 gap-2">

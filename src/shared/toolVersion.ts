@@ -30,6 +30,15 @@ export function cleanToolVersion(raw?: string | null): string | null {
   return firstLine || null;
 }
 
+export function formatToolReport(info?: { installed?: boolean; version?: string | null } | null): string {
+  if (info?.installed === false) return 'Not installed';
+  if (info?.installed !== true) return 'Not reported';
+  const version = cleanToolVersion(info.version);
+  return version && !/^(installed|unknown)$/i.test(version)
+    ? `Installed (${version})`
+    : 'Installed (version not reported)';
+}
+
 import { classifyToolInstallScope } from './toolInstallPaths';
 import type { ToolInstallScope } from './types';
 

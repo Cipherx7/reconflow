@@ -164,9 +164,6 @@ export function App({ initialPath = '/' }: { initialPath?: string }) {
               <div className="brand-name" style={{ marginBottom: '6px' }}>
                 {SITE.name}
               </div>
-              <p style={{ margin: '0 0 12px 0', fontSize: '0.86rem', color: 'var(--muted)', maxWidth: '30ch' }}>
-                Visual recon workflows ({CATALOG_STATS.toolCount} nodes, {CATALOG_STATS.templateCount} templates). Tools execute on your own infrastructure.
-              </p>
               <p className="mono" style={{ margin: 0, fontSize: '0.75rem', color: 'var(--text)' }}>
                 {FOOTER.privacyNote}
               </p>

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -21,6 +21,7 @@ import {
   Wrench,
   X,
 } from 'lucide-react';
+import { ALL_TOOL_BINARIES } from '../shared/nodes';
 import type { AllowlistedTool } from '../../packages/core/agentProtocol';
 import { isSubtleCryptoAvailable } from '../client/cryptoVault';
 import {
@@ -49,7 +50,7 @@ import {
   evaluateToolDependencies,
   type AgentDependencySnapshot,
 } from '../shared/toolDependencies';
-import { cleanToolVersion } from '../shared/toolVersion';
+import { formatToolReport } from '../shared/toolVersion';
 import type { ServerRecord, ServerSystemFamily } from '../shared/types';
 import { useReconStore, type AgentEnrollResponse } from '../store/useReconStore';
 import { AgentConnectionFlow } from './AgentConnectionFlow';
@@ -113,6 +114,8 @@ const INSTALLABLE_TOOLS: Array<{ id: AllowlistedTool; name: string; desc: string
   },
 ];
 
+const otherWorkflowTools = ALL_TOOL_BINARIES.filter((name) => !INSTALLABLE_TOOLS.some((tool) => tool.id === name)).sort();
+
 interface ToolInstallState {
   status: 'pending' | 'running' | 'done' | 'failed' | 'skipped';
   logs: string[];
@@ -157,14 +160,12 @@ export function AddServerWizard({
   initialStep,
   initialDraft,
   onClose,
-  onSwitchToSsh,
 }: {
   initialServer?: ServerRecord | null;
   initialEnroll?: AgentEnrollResponse | null;
   initialStep?: WizardStep;
   initialDraft?: ServerSetupDraft | null;
   onClose: () => void;
-  onSwitchToSsh?: () => void;
 }) {
   const createAgentServer = useReconStore((s) => s.createAgentServer);
   const regenerateAgentEnrollToken = useReconStore((s) => s.regenerateAgentEnrollToken);
@@ -259,7 +260,7 @@ export function AddServerWizard({
     if (saved && saved.length > 0) {
       return saved.filter((t): t is AllowlistedTool => INSTALLABLE_TOOLS.some((item) => item.id === t));
     }
-    return ['subfinder', 'httpx', 'nuclei', 'gau'];
+    return [];
   });
   const [toolStates, setToolStates] = useState<Record<string, ToolInstallState>>({});
   const [installingTools, setInstallingTools] = useState(false);
@@ -277,8 +278,8 @@ export function AddServerWizard({
   const autoCheckedServerRef = useRef<string | null>(null);
 
   const currentServer = useMemo(
-    () => (serverId ? servers.find((s) => s.id === serverId) ?? enrollData?.server ?? null : null),
-    [serverId, servers, enrollData],
+    () => (serverId ? servers.find((s) => s.id === serverId) ?? enrollData?.server ?? (initialServer?.id === serverId ? initialServer : null) : null),
+    [serverId, servers, enrollData, initialServer],
   );
 
   // Hydrate terminal logs from server record when available and not locally cleared
@@ -414,11 +415,7 @@ export function AddServerWizard({
     Boolean(currentServer?.agentOnline) ||
     Boolean(currentServer?.agentPublicKey);
   const agentAuthenticated = liveState === 'authenticated' || Boolean(currentServer?.agentOnline);
-  const anyToolInstalled = useMemo(() => {
-    const fromRun = Object.values(toolStates).some((s) => s.status === 'done');
-    const fromServer = Object.values(currentServer?.tools ?? {}).some((t) => t?.installed);
-    return fromRun || fromServer;
-  }, [toolStates, currentServer?.tools]);
+  const anyToolInstalled = Object.values(currentServer?.tools ?? {}).some((tool) => tool?.installed === true);
 
   const progressSnapshot: WizardProgressSnapshot = useMemo(
     () => ({
@@ -548,20 +545,24 @@ export function AddServerWizard({
     onClose();
   };
 
-  const handleClosePausedRef = useRef(handleClosePaused);
-  handleClosePausedRef.current = handleClosePaused;
-
-  // Escape key always closes modal cleanly and keeps draft resumable
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        handleClosePausedRef.current();
-      }
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const nameInputRef = useRef<HTMLInputElement>(null);
+  const stepPanelRef = useRef<HTMLDivElement>(null);
+  const previousStep = useRef(step);
+  useLayoutEffect(() => {
+    const opener = document.activeElement;
+    const dialog = dialogRef.current;
+    dialog?.showModal();
+    (nameInputRef.current ?? stepPanelRef.current)?.focus();
+    return () => {
+      dialog?.close();
+      if (opener instanceof HTMLElement && opener.isConnected) opener.focus();
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
+  useEffect(() => {
+    if (previousStep.current !== step) stepPanelRef.current?.focus();
+    previousStep.current = step;
+  }, [step]);
 
   // Live SSE subscription once a server record exists
   useEffect(() => {
@@ -729,7 +730,7 @@ export function AddServerWizard({
     setCheckingInstalledTools(true);
     setActiveInstallTool('version-check');
     setInstallStartedAtMs(Date.now());
-    appendTerminalEntry('check', 'system', 'Checking installed recon tools on server using version commands (-v)...');
+    appendTerminalEntry('check', 'system', 'Requesting the tool inventory from the server…');
     try {
       const res = await runSignedAgentJob(serverId, {
         type: 'system_info',
@@ -745,7 +746,7 @@ export function AddServerWizard({
         );
         return;
       }
-      const detectedTools = (res.result?.data?.tools ?? res.server?.tools ?? currentServer?.tools ?? {}) as Record<
+      const detectedTools = (res.result?.data?.tools ?? {}) as Record<
         string,
         { installed?: boolean; version?: string | null; path?: string }
       >;
@@ -753,25 +754,20 @@ export function AddServerWizard({
       const missingIds: AllowlistedTool[] = [];
       for (const tool of INSTALLABLE_TOOLS) {
         const info = detectedTools[tool.id];
-        if (info?.installed) {
-          installedCount += 1;
-          const ver = cleanToolVersion(info.version) || 'installed';
-          appendTerminalEntry('check', 'ok', `[INSTALLED] ${tool.name} (${ver})${info.path ? ` — ${info.path}` : ''}`);
-        } else {
-          missingIds.push(tool.id);
-          appendTerminalEntry('check', 'system', `[MISSING]   ${tool.name} — not installed`);
-        }
+        if (info?.installed === true) installedCount += 1;
+        if (info?.installed === false) missingIds.push(tool.id);
+        appendTerminalEntry('check', info?.installed === true ? 'ok' : 'system', `${tool.name} · ${formatToolReport(info)}`);
       }
       appendTerminalEntry(
         'check',
         installedCount > 0 ? 'ok' : 'system',
-        `Tool check complete: ${installedCount}/${INSTALLABLE_TOOLS.length} installed (${missingIds.length} missing).`,
+        `Tool check complete: ${installedCount}/${INSTALLABLE_TOOLS.length} installed (${missingIds.length} missing, ${INSTALLABLE_TOOLS.length - installedCount - missingIds.length} not reported).`,
         new Date().toISOString(),
         true,
       );
       if (opts?.autoSelectMissing) {
         setSelectedTools((prev) => {
-          const remaining = prev.filter((id) => !detectedTools[id]?.installed);
+          const remaining = prev.filter((id) => missingIds.includes(id));
           if (remaining.length > 0) return remaining;
           return missingIds;
         });
@@ -895,11 +891,12 @@ export function AddServerWizard({
           ? streamedLines
           : (res.logs ?? []).map((l) => l.line);
       if (res.ok) {
-        const secs = res.latencyMs ? `${(res.latencyMs / 1000).toFixed(1)}s` : 'done';
-        appendTerminalEntry(tool, 'ok', `Installed ${tool} cleanly (${secs}).`, new Date().toISOString(), true);
+        const reports = res.result?.data?.tools as Record<string, { installed?: boolean; version?: string | null }> | undefined;
+        const summary = `Install job completed. Status returned for ${tool}: ${formatToolReport(reports?.[tool])}.`;
+        appendTerminalEntry(tool, 'ok', summary, new Date().toISOString(), true);
         setToolStates((prev) => ({
           ...prev,
-          [tool]: { status: 'done', logs: finalLines.length > 0 ? finalLines : [`Installed ${tool} cleanly.`] },
+          [tool]: { status: 'done', logs: [...finalLines, summary] },
         }));
       } else {
         const errText = res.error || res.result?.error || `Install of ${tool} failed`;
@@ -968,12 +965,13 @@ export function AddServerWizard({
   const currentStepMeta = WIZARD_STEPS.find((s) => s.num === step)!;
 
   return (
-    <div
-      className="fixed inset-0 z-[60] bg-black/75 flex items-center justify-center p-2 sm:p-5"
+    <dialog
+      ref={dialogRef}
+      onCancel={(event) => { event.preventDefault(); handleClosePaused(); }}
+      className="fixed inset-0 m-0 h-dvh w-full max-h-none max-w-none border-0 bg-transparent text-[var(--rf-fg)] backdrop:bg-black/75 open:flex items-center justify-center p-2 sm:p-5"
       onClick={(e) => {
         if (e.target === e.currentTarget) handleClosePaused();
       }}
-      role="dialog"
       aria-modal="true"
       aria-label="Add server"
       data-testid="add-server-wizard"
@@ -998,9 +996,6 @@ export function AddServerWizard({
                   · Step {step} of {TOTAL_WIZARD_STEPS}
                 </span>
               </div>
-              <p className="text-[12px] text-[var(--rf-mut)] truncate">
-                Outbound BYOS agent setup — zero inbound ports and zero stored SSH keys.
-              </p>
             </div>
           </div>
           <button
@@ -1030,7 +1025,7 @@ export function AddServerWizard({
           {/* Left Vertical Stepper Sidebar (md+) */}
           <aside
             aria-label="Server setup steps"
-            className="hidden md:flex w-60 shrink-0 flex-col justify-between border-r border-[var(--rf-line)] bg-[var(--rf-bg)]/65 p-3.5 overflow-y-auto"
+            className="hidden md:flex w-48 shrink-0 flex-col justify-between border-r border-[var(--rf-line)] bg-[var(--rf-bg)]/65 p-3.5 overflow-y-auto"
           >
             <ol className="space-y-1">
               {WIZARD_STEPS.map((item) => {
@@ -1090,49 +1085,10 @@ export function AddServerWizard({
               })}
             </ol>
 
-            {/* Quiet Session Summary at bottom of sidebar */}
-            <div className="mt-4 pt-3.5 border-t border-[var(--rf-line)] space-y-2 text-[11.5px]">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[var(--rf-mut)]">Target</span>
-                <span className="font-mono text-[var(--rf-fg)] truncate max-w-[130px]">
-                  {name.trim() || 'Not set'}
-                </span>
-              </div>
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[var(--rf-mut)]">Mode</span>
-                <span className="font-mono text-[var(--rf-fg)] whitespace-nowrap">
-                  {agentMode}
-                </span>
-              </div>
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[var(--rf-mut)]">Binary source</span>
-                <span className="font-mono text-[var(--rf-fg)] whitespace-nowrap">
-                  {effectiveCommands?.releaseSource === 'custom-mirror' ? 'Custom mirror' : 'Self-hosted'}
-                </span>
-              </div>
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[var(--rf-mut)]">Agent</span>
-                <span
-                  className={`font-mono whitespace-nowrap ${
-                    agentAuthenticated
-                      ? 'text-[var(--rf-ok)]'
-                      : liveState === 'connected'
-                        ? 'text-[var(--rf-accent)]'
-                        : 'text-[var(--rf-mut)]'
-                  }`}
-                >
-                  {agentAuthenticated
-                    ? 'Authenticated'
-                    : liveState === 'connected'
-                      ? 'Verifying key'
-                      : 'Not connected'}
-                </span>
-              </div>
-            </div>
           </aside>
 
           {/* Right Active Step Content */}
-          <div className="flex-1 min-w-0 overflow-y-auto p-5 sm:p-6 space-y-5">
+          <div key={step} ref={stepPanelRef} tabIndex={-1} role="region" aria-label={currentStepMeta.title} className="flex-1 min-w-0 overflow-y-auto p-5 sm:p-6 space-y-5">
             {errorMsg && (
               <div
                 role="alert"
@@ -1146,88 +1102,12 @@ export function AddServerWizard({
             {/* STEP 1: Name and system */}
             {step === 1 && (
               <div className="space-y-5" data-testid="wizard-step-1">
-                {!runtimeConfig?.publicMode && !initialServer && !serverId && (
-                  <div className="space-y-2" data-testid="wizard-execution-choices">
-                    <div className="text-[12px] font-medium text-[var(--rf-fg)]">
-                      Where should recon tools run?
-                    </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const existingTb = servers.find((s) => s.isBuiltinToolbox);
-                          if (existingTb) {
-                            setToast({ kind: 'ok', message: 'Kali toolbox (container) is already attached.' });
-                            onClose();
-                          } else {
-                            setToast({
-                              kind: 'info',
-                              message:
-                                'Enable the Kali toolbox container with: TOOLBOX_ENABLED=true docker compose -f docker-compose.yml -f docker-compose.toolbox.yml up -d',
-                            });
-                          }
-                        }}
-                        data-testid="wizard-choice-toolbox"
-                        className="text-left rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-3 py-2.5 hover:border-[var(--rf-accent)] transition-colors"
-                      >
-                        <div className="text-[12.5px] font-semibold text-[var(--rf-fg)] flex items-center justify-between gap-1.5">
-                          <span>Kali toolbox</span>
-                          <span className="font-mono text-[10px] font-normal text-[var(--rf-accent)]">recommended</span>
-                        </div>
-                        <div className="mt-0.5 text-[11px] text-[var(--rf-mut)]">
-                          Pre-installed Docker container, isolated UID 10001. Zero SSH keys.
-                        </div>
-                      </button>
-
-                      <div
-                        data-testid="wizard-choice-agent"
-                        className="text-left rounded-md border border-[var(--rf-accent)] bg-[var(--rf-accent)]/10 px-3 py-2.5"
-                      >
-                        <div className="text-[12.5px] font-semibold text-[var(--rf-fg)]">
-                          My own server (agent)
-                        </div>
-                        <div className="mt-0.5 text-[11px] text-[var(--rf-mut)]">
-                          Outbound-only Go agent on your VPS or WSL2. No inbound ports.
-                        </div>
-                      </div>
-
-                      <button
-                        type="button"
-                        disabled={!runtimeConfig?.allowBackendSsh || !onSwitchToSsh}
-                        onClick={() => {
-                          onClose();
-                          onSwitchToSsh?.();
-                        }}
-                        data-testid="wizard-choice-ssh"
-                        className="text-left rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-3 py-2.5 hover:border-[var(--rf-accent)] disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
-                      >
-                        <div className="text-[12.5px] font-semibold text-[var(--rf-fg)]">
-                          My own server (SSH)
-                        </div>
-                        <div className="mt-0.5 text-[11px] text-[var(--rf-mut)]">
-                          {runtimeConfig?.allowBackendSsh
-                            ? 'Direct SSH credentials (self-host only).'
-                            : 'Requires ALLOW_BACKEND_SSH=true.'}
-                        </div>
-                      </button>
-                    </div>
-                  </div>
-                )}
-
-                <div className="space-y-1">
-                  <h3 className="text-[15px] font-semibold text-[var(--rf-fg)]">
-                    Name your server &amp; choose its platform
-                  </h3>
-                  <p className="text-[12.5px] text-[var(--rf-mut)]">
-                    Give this recon worker a clear label you will recognize in workflow node inspectors.
-                  </p>
-                </div>
-
+                <h3 className="text-base font-semibold">Server details</h3>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <label className="block text-[12px] font-medium text-[var(--rf-fg)]">
                     Server name
                     <input
-                      autoFocus
+                      ref={nameInputRef}
                       required
                       value={name}
                       onChange={(e) => {
@@ -1390,7 +1270,7 @@ docker run -d --name reconflow-agent --restart unless-stopped \\
                     <span className="text-[12px] text-[var(--rf-mut)]">· Optional · Read-only</span>
                   </div>
                   <p className="text-[12.5px] text-[var(--rf-mut)] leading-relaxed">
-                    Run this read-only script on your target server to inspect OS, CPU architecture, init system, disk/RAM, and outbound connectivity to ReconFlow. It makes zero system changes.
+                    This read-only check reports system details and connectivity.
                   </p>
                 </div>
 
@@ -1532,7 +1412,7 @@ docker run -d --name reconflow-agent --restart unless-stopped \\
                   <div className="space-y-1">
                     <h3 className="text-[15px] font-semibold text-[var(--rf-fg)]">Install &amp; connect agent</h3>
                     <p className="text-[12.5px] text-[var(--rf-mut)]">
-                      Run the one-line installer on your target server. Connection status below updates live as soon as the agent authenticates.
+                      Run the installer on the server you’re adding.
                     </p>
                   </div>
                   <div className="flex items-center gap-2 font-mono text-[11.5px] shrink-0">
@@ -1672,13 +1552,9 @@ docker run -d --name reconflow-agent --restart unless-stopped \\
                     )}
 
                     {effectiveCommands.releaseSource === 'self-hosted' && !binariesBundled && (
-                      <div className="rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] px-3.5 py-2.5 text-[11.5px] text-[var(--rf-mut)] flex items-start gap-2">
-                        <Info className="w-3.5 h-3.5 text-[var(--rf-accent)] shrink-0 mt-0.5" aria-hidden="true" />
-                        <span>
-                          Docker builds bundle both <code className="font-mono text-[var(--rf-fg)]">linux/amd64</code> and{' '}
-                          <code className="font-mono text-[var(--rf-fg)]">linux/arm64</code> binaries automatically. If running directly without Docker, run{' '}
-                          <code className="font-mono text-[var(--rf-fg)]">sh scripts/build-agent.sh</code> on your ReconFlow host first.
-                        </span>
+                      <div role="alert" className="rounded-md border border-[var(--rf-bad)]/50 bg-[var(--rf-bad)]/10 p-3 text-[12px] text-[var(--rf-fg)]">
+                        <strong>Agent download unavailable.</strong> This server is missing the agent package or its checksum file (SHA256SUMS).
+                        The command below cannot complete, even on the same laptop. Changing your terminal folder won’t help.
                       </div>
                     )}
 
@@ -1886,11 +1762,11 @@ docker run -d --name reconflow-agent --restart unless-stopped \\
               <div className="space-y-4" data-testid="wizard-step-6">
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div className="space-y-1">
-                    <h3 className="text-[15px] font-semibold text-[var(--rf-fg)]">Install recon tools</h3>
+                    <h3 className="text-[15px] font-semibold text-[var(--rf-fg)]">Install options ({INSTALLABLE_TOOLS.length})</h3>
                     <p className="text-[12.5px] text-[var(--rf-mut)]">
                       {agentMode === 'allow-installs'
-                        ? 'Checks installed tools via version commands first, then installs missing tools via signed agent jobs. Logs are saved on the server.'
-                        : 'Recon-only mode disables remote tool installation. Copy any manual install command below to run directly on your server.'}
+                        ? 'Version checks preselect missing tools. Review the selection before installing.'
+                        : 'Remote installation is disabled in recon-only mode.'}
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -1937,7 +1813,7 @@ docker run -d --name reconflow-agent --restart unless-stopped \\
                     className="rounded-md border border-[var(--rf-accent)]/40 bg-[var(--rf-accent)]/[0.06] px-3.5 py-2.5 text-[12px] text-[var(--rf-fg)] flex items-center gap-2"
                   >
                     <Loader2 className="w-3.5 h-3.5 text-[var(--rf-accent)] animate-spin shrink-0" aria-hidden="true" />
-                    Detecting already-installed tools on your server using version commands (<code className="font-mono">-v</code>)...
+                    Waiting for the server’s tool inventory…
                   </div>
                 )}
 
@@ -1946,8 +1822,6 @@ docker run -d --name reconflow-agent --restart unless-stopped \\
                     const checked = selectedTools.includes(t.id);
                     const st = toolStates[t.id];
                     const toolInfo = currentServer?.tools?.[t.id];
-                    const alreadyInstalled = Boolean(toolInfo?.installed);
-                    const cleanedVersion = cleanToolVersion(toolInfo?.version);
                     return (
                       <div key={t.id} className="px-3.5 py-3 space-y-1.5">
                         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1968,11 +1842,9 @@ docker run -d --name reconflow-agent --restart unless-stopped \\
                             <div className="min-w-0">
                               <div className="flex items-center gap-2 text-[12.5px] flex-wrap">
                                 <span className="font-mono font-semibold text-[var(--rf-fg)]">{t.name}</span>
-                                {alreadyInstalled && (
-                                  <span className="font-mono text-[11px] text-[var(--rf-ok)]">
-                                    · installed{cleanedVersion ? ` (${cleanedVersion})` : ''}
-                                  </span>
-                                )}
+                                <span className="text-[11px] text-[var(--rf-mut)]">
+                                  Last report · {formatToolReport(toolInfo)}
+                                </span>
                                 {st && (
                                   <span
                                     className={`font-mono text-[11px] ${
@@ -1985,7 +1857,7 @@ docker run -d --name reconflow-agent --restart unless-stopped \\
                                             : 'text-[var(--rf-mut)]'
                                     }`}
                                   >
-                                    · {st.status}
+                                    · Install job {st.status === 'done' ? 'completed' : st.status}
                                   </span>
                                 )}
                               </div>
@@ -2035,6 +1907,23 @@ docker run -d --name reconflow-agent --restart unless-stopped \\
                     );
                   })}
                 </div>
+
+                <details open className="rounded-md border border-[var(--rf-line)] p-3 text-[12px]">
+                  <summary className="cursor-pointer font-medium text-[var(--rf-fg)]">
+                    Other workflow tools ({otherWorkflowTools.length})
+                  </summary>
+                  <p className="my-2 text-[var(--rf-mut)]">
+                    These tools have no install option in this wizard. Status comes from the last server report.
+                  </p>
+                  <ul className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    {otherWorkflowTools.map((name) => (
+                      <li key={name} className="flex flex-wrap items-baseline justify-between gap-x-2 border-b border-[var(--rf-line)] py-1">
+                        <span className="font-mono">{name}</span>
+                        <span className="text-[var(--rf-mut)]">{formatToolReport(currentServer?.tools?.[name])}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </details>
 
                 {/* Live Install Terminal — placed at the BOTTOM and persisted on server */}
                 <LiveInstallTerminal
@@ -2201,7 +2090,7 @@ docker run -d --name reconflow-agent --restart unless-stopped \\
           </div>
         </div>
       </div>
-    </div>
+    </dialog>
   );
 }
 

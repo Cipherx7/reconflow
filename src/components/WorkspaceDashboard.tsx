@@ -559,12 +559,11 @@ export function WorkspaceDashboard() {
         {/* Workspace Header Row */}
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
-            <h1 className="text-[19px] font-semibold tracking-tight text-[var(--rf-fg)] truncate">
-              {workspace?.name ?? 'Recon workspace'}
-            </h1>
-            <span className="font-mono text-[11px] text-[var(--rf-mut)] border border-[var(--rf-line)] rounded px-2 py-0.5">
-              {workflows.length} {workflows.length === 1 ? 'workflow' : 'workflows'}
-            </span>
+            <div className="min-w-0">
+              <h1 className="text-[19px] font-semibold tracking-tight text-[var(--rf-fg)] truncate">
+                {workspace?.name ?? 'Recon workspace'}
+              </h1>
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -744,12 +743,12 @@ export function WorkspaceDashboard() {
               <div className="p-10 text-center space-y-2" data-testid="workspace-empty-state">
                 <div className="text-[14px] font-medium text-[var(--rf-fg)]">
                   {workflows.length === 0
-                    ? 'No workflows yet.'
+                    ? 'Create your first workflow'
                     : 'No workflows match your filter'}
                 </div>
                 <p className="text-[12.5px] text-[var(--rf-mut)]">
                   {workflows.length === 0
-                    ? 'Use New workflow above to start a blank graph, pick a template, or import JSON.'
+                    ? 'Choose New workflow for a blank canvas. The arrow beside it opens templates and JSON import.'
                     : 'Try clearing the search query or switching to the All filter.'}
                 </p>
               </div>

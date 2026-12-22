@@ -221,7 +221,7 @@ export function NodeInspector({ headerAction }: { headerAction?: ReactNode }) {
           {headerAction}
         </div>
         <p className="mt-1.5 text-[12.5px] text-[var(--rf-mut)] leading-relaxed">
-          Select a node on the canvas to configure its parameters, open its manual, bind a server credential, or preview its redacted SafeCommand.
+          Select a node on the canvas to see its settings.
         </p>
         <div className="mt-5 pt-4 border-t border-[var(--rf-line)] space-y-2 text-[12px] text-[var(--rf-mut)]">
           <div className="font-mono text-[11px] uppercase tracking-wider">Shortcuts</div>
@@ -348,9 +348,6 @@ export function NodeInspector({ headerAction }: { headerAction?: ReactNode }) {
             <Code2 className="w-4 h-4" aria-hidden="true" />
             Open editor
           </button>
-          <p className="text-[11px] text-[var(--rf-mut)] text-center">
-            Opens in a floating window over the canvas (or double-click the node).
-          </p>
         </aside>
 
         <NodeDocsModal plugin={docsModalPlugin} onClose={() => setDocsModalPlugin(null)} />

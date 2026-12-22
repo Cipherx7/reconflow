@@ -1,3 +1,4 @@
+import { ServerToolbox } from './ServerToolbox';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
@@ -41,7 +42,7 @@ import {
   evaluateToolUninstallSafety,
   planRepairInstall,
 } from '../shared/toolInstallPaths';
-import { cleanToolVersion } from '../shared/toolVersion';
+import { formatToolReport } from '../shared/toolVersion';
 import type { ServerRecord, ToolInstallScope } from '../shared/types';
 import { useReconStore } from '../store/useReconStore';
 import { AddServerWizard } from './AddServerWizard';
@@ -320,6 +321,7 @@ function ServerCredsModal({
 }
 
 export function ServersView() {
+  const addServerButton = useRef<HTMLButtonElement>(null);
   const servers = useReconStore((s) => s.servers);
   const workspaceId = useReconStore((s) => s.workspaceId);
   const serversHealth = useReconStore((s) => s.serversHealth);
@@ -1095,7 +1097,7 @@ export function ServersView() {
               <div className="flex flex-wrap items-center gap-2">
                 {isToolbox ? (
                   <span className="font-mono text-[11px] text-[var(--rf-mut)]">
-                    Managed by the toolbox image — upgrade in Settings &gt; Toolbox
+                    Managed by the toolbox image — upgrade in Servers &gt; Kali toolbox
                   </span>
                 ) : (
                   <>
@@ -1271,7 +1273,7 @@ export function ServersView() {
                         </div>
                       </div>
                       <div className={`font-mono text-[11px] flex items-center gap-1.5 flex-wrap ${installed ? (outdated ? 'text-[var(--rf-warn)]' : 'text-[var(--rf-ok)]') : 'text-[var(--rf-mut)]'}`}>
-                        <span>{installed ? cleanToolVersion(info?.version) ?? 'installed' : 'not installed'}</span>
+                        <span>{formatToolReport(info)}</span>
                         {outdated && recipe?.minVersion && (
                           <span className="text-[10px] text-[var(--rf-warn)]">(min {recipe.minVersion})</span>
                         )}
@@ -1390,9 +1392,7 @@ export function ServersView() {
       <div className="shrink-0 px-6 py-4 border-b border-[var(--rf-line)] bg-[var(--rf-panel)] flex flex-wrap items-center justify-between gap-4">
         <div>
           <h1 className="text-[18px] font-semibold text-[var(--rf-fg)]">Servers</h1>
-          <p className="mt-0.5 text-[12.5px] text-[var(--rf-mut)]">
-            Bring Your Own Server (BYOS). Connect servers you own via the outbound ReconFlow agent — zero inbound ports or stored SSH keys.
-          </p>
+          <a className="text-xs text-[var(--rf-accent)] underline" href="https://github.com/Cipherx7/reconflow/blob/main/docs/self-hosting.md" target="_blank" rel="noreferrer">Self-hosting guide</a>
         </div>
         <div className="flex items-center gap-2 flex-wrap">
           {sshAllowed && (
@@ -1417,6 +1417,7 @@ export function ServersView() {
               setWizardInitialDraft(null);
               setAddServerWizardOpen(true);
             }}
+            ref={addServerButton}
             data-testid="add-server-btn"
             className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md bg-[var(--rf-accent)] text-[var(--rf-accent-fg)] text-[13px] font-medium hover:brightness-105 whitespace-nowrap"
           >
@@ -1425,6 +1426,8 @@ export function ServersView() {
           </button>
         </div>
       </div>
+
+      <ServerToolbox />
 
       {/* Paused / Unfinished Setup Resume Bar */}
       {firstResumable && !addServerWizardOpen && (
@@ -1463,9 +1466,6 @@ export function ServersView() {
             <h2 className="text-[15px] font-semibold text-[var(--rf-fg)]">
               No servers yet. Add a server to run any node.
             </h2>
-            <p className="text-[12.5px] text-[var(--rf-mut)]">
-              Install the lightweight outbound agent on your Linux host (or Windows WSL2). ReconFlow never runs scanning tools on its own host and never needs your SSH keys.
-            </p>
             <div className="pt-1 flex items-center justify-center gap-2 flex-wrap">
               <button
                 type="button"
@@ -1587,20 +1587,15 @@ export function ServersView() {
           initialDraft={wizardInitialDraft}
           onClose={() => {
             setAddServerWizardOpen(false);
+            requestAnimationFrame(() => {
+              if (document.activeElement === document.body) addServerButton.current?.focus();
+            });
             setWizardInitialServer(null);
             setWizardInitialEnroll(null);
             setWizardInitialStep(undefined);
             setWizardInitialDraft(null);
             setDraftRevision((r) => r + 1);
           }}
-          onSwitchToSsh={
-            sshAllowed
-              ? () => {
-                  setEditingServer(null);
-                  setCredsModalOpen(true);
-                }
-              : undefined
-          }
         />
       )}
 

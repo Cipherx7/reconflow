@@ -18,7 +18,6 @@ import {
   X,
 } from 'lucide-react';
 import { useReconStore, type AppView, type WorkflowEditorTab } from '../store/useReconStore';
-import { ThemeToggleButton } from './ThemeToggleButton';
 
 const NAV_ITEMS: Array<{ id: AppView; label: string; icon: typeof LayoutGrid }> = [
   { id: 'workspace', label: 'Workspace', icon: LayoutGrid },
@@ -57,8 +56,6 @@ export function TopBar() {
   const runWorkflow = useReconStore((s) => s.runWorkflow);
   const stopActiveRun = useReconStore((s) => s.stopActiveRun);
   const setCommandPaletteOpen = useReconStore((s) => s.setCommandPaletteOpen);
-  const theme = useReconStore((s) => s.theme);
-  const toggleTheme = useReconStore((s) => s.toggleTheme);
 
   const backendAvailable = useReconStore((s) => s.backendAvailable);
   const deploymentMode = useReconStore((s) => s.deploymentMode);
@@ -149,7 +146,7 @@ export function TopBar() {
         </button>
         <button
           type="button"
-          onClick={() => (inWorkflow ? requestWorkflowExit('settings') : setView('settings'))}
+          onClick={() => setView('settings', 'Plan & usage')}
           title="Open edition, license, and billing settings"
           data-testid="topbar-edition-badge"
           className="hidden sm:inline-flex items-center font-mono text-[10px] uppercase tracking-wider text-[var(--rf-mut)] hover:text-[var(--rf-fg)] transition-colors"
@@ -375,11 +372,6 @@ export function TopBar() {
           )
         ) : (
           <div className="flex items-center gap-1.5 shrink-0">
-            <ThemeToggleButton
-              theme={theme}
-              onToggle={toggleTheme}
-              className="p-1.5 rounded-md border border-[var(--rf-line)] bg-[var(--rf-bg)] text-[var(--rf-mut)] hover:text-[var(--rf-fg)] hover:border-[var(--rf-accent)]/60 transition-colors"
-            />
             <button
               type="button"
               onClick={() => setCommandPaletteOpen(true)}

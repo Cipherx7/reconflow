@@ -347,9 +347,6 @@ export function PlanBillingSettingsPanel() {
               <CreditCard className="w-4 h-4 text-[var(--rf-accent)]" aria-hidden="true" />
               Billing &amp; license
             </h2>
-            <p className="text-[12.5px] text-[var(--rf-mut)] mt-0.5">
-              Manage your active subscription, invoices, and offline Ed25519 license key.
-            </p>
           </div>
           <a
             href={pricingUrl}
@@ -554,7 +551,7 @@ export function PlanBillingSettingsPanel() {
             </button>
           </div>
           {invoices.length === 0 ? (
-            <p className="text-[12px] text-[var(--rf-mut)]">No invoices yet. Card data never touches ReconFlow servers.</p>
+            <p className="text-[12px] text-[var(--rf-mut)]">No invoices yet.</p>
           ) : (
             <div className="overflow-x-auto">
               <table className="w-full text-[12px] text-left">

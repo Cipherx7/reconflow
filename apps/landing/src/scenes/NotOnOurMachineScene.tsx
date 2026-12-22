@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useState } from 'react';
-import { REMOTE_CHAPTER } from '../content';
+import { LINKS, REMOTE_CHAPTER } from '../content';
 import { CopyBlock } from '../components/CopyBlock';
 
 export interface NotOnOurMachineSceneProps {
@@ -17,7 +17,6 @@ export function NotOnOurMachineScene(_props: NotOnOurMachineSceneProps) {
         <div style={{ maxWidth: '720px', marginBottom: '28px', display: 'flex', flexDirection: 'column', gap: '12px' }}>
           <p className="chapter-kicker">{REMOTE_CHAPTER.kicker}</p>
           <h2 className="display-lg">{REMOTE_CHAPTER.heading}</h2>
-          <p className="lead">{REMOTE_CHAPTER.body}</p>
         </div>
 
         <div className="infra-modes-grid">
@@ -45,45 +44,7 @@ export function NotOnOurMachineScene(_props: NotOnOurMachineSceneProps) {
 
         <div style={{ marginTop: '20px', maxWidth: '820px', display: 'flex', flexDirection: 'column', gap: '14px' }}>
           <CopyBlock label={`${activeMode.title} · setup command`} code={activeMode.command} />
-          <p className="mono" style={{ margin: 0, fontSize: '0.78rem', color: 'var(--muted)' }}>
-            {REMOTE_CHAPTER.normalInstallNote}
-          </p>
-
-          <details
-            style={{
-              border: '1px solid var(--line)',
-              borderRadius: 'var(--radius-md)',
-              background: 'var(--panel)',
-              padding: '12px 16px',
-            }}
-          >
-            <summary
-              style={{
-                cursor: 'pointer',
-                fontWeight: 500,
-                color: 'var(--accent)',
-                fontSize: '0.9rem',
-              }}
-            >
-              {REMOTE_CHAPTER.safetyLinkLabel}
-            </summary>
-            <ul
-              style={{
-                margin: '12px 0 0 0',
-                paddingLeft: '18px',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: '8px',
-                fontSize: '0.87rem',
-                color: 'var(--muted)',
-                lineHeight: 1.55,
-              }}
-            >
-              {REMOTE_CHAPTER.safetySummary.map((line) => (
-                <li key={line}>{line}</li>
-              ))}
-            </ul>
-          </details>
+          <a href={LINKS.docsUrl}>Self-hosting and security documentation</a>
         </div>
 
         <p className="open-question">{REMOTE_CHAPTER.openQuestion}</p>

@@ -28,7 +28,7 @@ const ROUTES = [
     canonical: 'https://YOUR-LANDING-URL/',
     requiredPhrases: [
       'Visual recon workflows for security testing',
-      'How much of a company can you see from one word?',
+      'Map your attack surface with visual workflows.',
       'Wire triggers, sources, and checks left to right.',
       'Not on our machine. Always on yours.',
       'Simulated demo. No network requests are made.',

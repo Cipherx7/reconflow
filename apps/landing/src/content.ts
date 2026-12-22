@@ -12,7 +12,7 @@ const env =
     ? (import.meta.env as Record<string, string | undefined>)
     : ({} as Record<string, string | undefined>);
 
-const REPO_URL = env.VITE_REPO_URL?.trim() || 'https://github.com/YOUR-ORG/reconflow';
+const REPO_URL = env.VITE_REPO_URL?.trim() || 'https://github.com/Cipherx7/reconflow';
 const APP_URL = env.VITE_APP_URL?.trim() || 'https://app.YOUR-DOMAIN';
 const DOCS_URL = env.VITE_DOCS_URL?.trim() || `${REPO_URL}/tree/main/docs`;
 const LANDING_URL = env.VITE_LANDING_URL?.trim() || 'https://YOUR-LANDING-URL';
@@ -64,9 +64,9 @@ export const SITE = {
 export const COLD_OPEN = {
   domain: 'example.com',
   triggers: ['Manual', 'Schedule', 'Webhook', 'Telegram'] as const,
-  question: 'How much of a company can you see from one word?',
-  subline: `Start every graph from a trigger. Wire ${CATALOG_STATS.toolCount} nodes across ${CATALOG_STATS.categoryCount} categories. Run everything on your own infrastructure.`,
-  cue: 'Follow the flow',
+  question: 'Map your attack surface with visual workflows.',
+  subline: 'ReconFlow helps security teams connect tools on a canvas, run checks on their own servers, and review the assets they find.',
+  cue: 'See how it works',
 } as const;
 
 export const ONE_WORD = {
@@ -139,7 +139,6 @@ export const TABLE_CHAPTER = {
 export const REMOTE_CHAPTER = {
   kicker: 'Your infrastructure',
   heading: 'Not on our machine. Always on yours.',
-  body: 'ReconFlow never runs scanning tools on a shared cloud host. Choose whichever execution path fits your environment — every tool installs to normal system or user paths with zero hidden folders.',
   modes: [
     {
       id: 'agent',
@@ -162,14 +161,6 @@ export const REMOTE_CHAPTER = {
       summary: 'An isolated Docker Compose companion with catalog CLI tools pre-installed. Runs as non-root UID 10001 with read-only rootfs, no Docker socket, and refuses PUBLIC_MODE=true.',
       command: 'TOOLBOX_ENABLED=true docker compose -f docker-compose.yml -f docker-compose.toolbox.yml up -d',
     },
-  ],
-  normalInstallNote: 'Normal installs: tools live in standard locations (/usr/local/bin, ~/go/bin, pipx/uv tool paths) — easy to inspect, update, or uninstall.',
-  safetyLinkLabel: 'How job signing and isolation work',
-  safetySummary: [
-    'Outbound-only agent connection: your server never needs an open SSH port to the internet.',
-    'Fixed recipe IDs and allowlisted binaries only — zero arbitrary shell strings from user input.',
-    'Browser-signed jobs: the platform relay cannot forge or alter a command without your workspace signing key.',
-    'Kali toolbox runs without privileged mode, without host networking, and drops all Linux capabilities by default.',
   ],
   openQuestion: 'Want to watch a workflow run right now?',
 } as const;

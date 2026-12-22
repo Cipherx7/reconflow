@@ -268,7 +268,7 @@ export function WorkflowSettingsPanel() {
           <div>
             <h2 className="text-[16px] font-semibold text-[var(--rf-fg)]">Workflow settings</h2>
             <p className="mt-0.5 text-[12.5px] text-[var(--rf-mut)]">
-              Changes save automatically to cloud and are snapshotted into every run so in-flight jobs stay isolated.
+              Changes save automatically and apply to future runs.
             </p>
           </div>
           <span className="font-mono text-[11px] text-[var(--rf-mut)]">Autosaves on change</span>

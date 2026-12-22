@@ -98,7 +98,7 @@ export function ToolInstallDrawer({
 
       try {
         if (isToolbox) {
-          const msg = 'Managed by the toolbox image. Upgrade the Kali toolbox container in Settings > Toolbox.';
+          const msg = 'Managed by the toolbox image. Upgrade the Kali toolbox container in Servers > Kali toolbox.';
           appendLog(tool, msg);
           setSteps((prev) =>
             prev.map((st) => (st.tool === tool ? { ...st, status: 'failed', error: msg, finishedAt: Date.now() } : st)),
@@ -292,7 +292,7 @@ export function ToolInstallDrawer({
           <div className="mx-4 mt-3 rounded-md border border-[var(--rf-accent)]/40 bg-[var(--rf-accent)]/10 px-3 py-2.5 text-[12px] text-[var(--rf-fg)]">
             <div className="font-mono font-semibold mb-0.5">Managed by the toolbox image</div>
             <p className="text-[var(--rf-mut)] text-[11.5px]">
-              All recon tools are baked into the Kali toolbox container image and cannot be modified at runtime. Use Settings &gt; Toolbox to upgrade the image.
+              All recon tools are baked into the Kali toolbox container image and cannot be modified at runtime. Use Servers &gt; Kali toolbox to upgrade the image.
             </p>
           </div>
         )}

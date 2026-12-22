@@ -424,9 +424,7 @@ export function TemplatesView() {
         <div className="border-b border-[var(--rf-line)] pb-4 flex flex-wrap items-start justify-between gap-4">
           <div>
             <h1 className="text-[18px] font-semibold text-[var(--rf-fg)]">Reconnaissance templates</h1>
-            <p className="mt-1 text-[13px] text-[var(--rf-mut)] max-w-2xl">
-              Versioned, schema-validated recon pipelines. Every template ships with Nuclei Safe Mode ON, third-party cloud checks OFF by default, and zero hardcoded targets or secrets.
-            </p>
+            <a className="text-xs text-[var(--rf-accent)] underline" href="https://github.com/Cipherx7/reconflow/blob/main/docs/README.md#workflow-templates" target="_blank" rel="noreferrer">Template reference</a>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             {activeWorkflow && (

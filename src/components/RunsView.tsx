@@ -481,11 +481,6 @@ export function RunsView({
                 </button>
               )}
             </div>
-            <p className="mt-0.5 text-[12.5px] text-[var(--rf-mut)]">
-              {resolvedLockedWorkflowName
-                ? 'Filtered to this workflow. Every run snapshots the workflow graph, scope rules, and per-node timings.'
-                : 'Every workflow run with version provenance, per-node timings, failure reasons, and item diffs.'}
-            </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">

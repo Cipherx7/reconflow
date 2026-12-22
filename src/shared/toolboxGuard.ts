@@ -124,7 +124,7 @@ export function validateToolboxTargets(
       return {
         ok: false,
         target,
-        reason: `Kali toolbox private-range guard blocked "${target}": ${check.reason}. Enable "Allow internal targets" in Settings > Toolbox to override.`,
+        reason: `Kali toolbox private-range guard blocked "${target}": ${check.reason}. Enable "Allow internal targets" in Servers > Kali toolbox to override.`,
       };
     }
   }
